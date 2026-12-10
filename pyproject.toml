@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "s0-playground"
+version = "1.0.0"
+description = "System-0 Playground: modular humanoid whole-body controller suite (assets, data, training, bridge) built on mjlab and PartyMimic."
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+  "mjlab>=1.6.0",
+  "mujoco>=3.9.0",
+  "torch>=2.7.0",
+  "numpy>=2.0,<3.0",
+  "scipy>=1.13",
+  "PyYAML>=6.0",
+  "tqdm>=4.66",
+  "onnx>=1.16",
+  "onnxruntime>=1.19",
+  "pyzmq>=26.0",
+  "matplotlib>=3.9",
+  "pillow>=10.0",
+  "pytest>=8.0",
+]
+
+[project.scripts]
+s0-validate-assets = "s0_assets.validate:main"
+s0-splits = "s0_data.retarget.splits:main"
+s0-synth = "s0_data.agent_synth.generator:main"
+s0-train = "s0_train.cli:main"
+s0-export-onnx = "s0_bridge.export_onnx:main"
+s0-eval-sim2sim = "s0_bridge.sim2sim.runner:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["s0_assets", "s0_data", "s0_train", "s0_bridge"]
+
+[tool.uv]
+required-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+constraint-dependencies = ["torch==2.9.0", "warp-lang==1.16.0"]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }

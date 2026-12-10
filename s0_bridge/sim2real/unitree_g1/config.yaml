@@ -1,0 +1,153 @@
+# Unitree G1 Sim2Real UDP config matching g1_sim2real C++ DDS-UDP bridge
+# Wire joint order MUST match g1_sim2real/config/g1_bridge.yaml's `policy_joint_names`
+# (interleaved policy order). Gains & standing targets are mapped by joint name at runtime.
+robot: unitree_g1
+control_freq_hz: 50.0
+dds_interface_env: G1_NET
+
+udp:
+  state_bind_host: "0.0.0.0"
+  state_port: 55001
+  cmd_host: "127.0.0.1"
+  cmd_port: 55002
+
+agent_api:
+  cmd_endpoint: "tcp://*:5555"
+  feedback_endpoint: "tcp://*:5556"
+  drift_kp: 1.0
+  drift_vmax: 0.4
+  timeout_s: 0.25
+
+safety:
+  transition_duration_s: 2.0
+  fade_out_duration_s: 2.0
+  feedback_timeout_s: 0.15
+  damping_kd: 8.0
+  max_tilt_deg: 55.0
+
+# Exact wire order of motion_tracking/g1_sim2real/config/g1_bridge.yaml:policy_joint_names (29 DoF)
+bridge_joint_names:
+  - left_hip_pitch_joint
+  - right_hip_pitch_joint
+  - waist_yaw_joint
+  - left_hip_roll_joint
+  - right_hip_roll_joint
+  - waist_roll_joint
+  - left_hip_yaw_joint
+  - right_hip_yaw_joint
+  - waist_pitch_joint
+  - left_knee_joint
+  - right_knee_joint
+  - left_shoulder_pitch_joint
+  - right_shoulder_pitch_joint
+  - left_ankle_pitch_joint
+  - right_ankle_pitch_joint
+  - left_shoulder_roll_joint
+  - right_shoulder_roll_joint
+  - left_ankle_roll_joint
+  - right_ankle_roll_joint
+  - left_shoulder_yaw_joint
+  - right_shoulder_yaw_joint
+  - left_elbow_joint
+  - right_elbow_joint
+  - left_wrist_roll_joint
+  - right_wrist_roll_joint
+  - left_wrist_pitch_joint
+  - right_wrist_pitch_joint
+  - left_wrist_yaw_joint
+  - right_wrist_yaw_joint
+
+# Named standing pose & PD gains (mapped to bridge_joint_names by name in runner.py;
+# matches s0_assets/unitree_g1/robot.yaml so wire reordering cannot silently misroute gains)
+default_qpos:
+  left_hip_pitch_joint: -0.312
+  right_hip_pitch_joint: -0.312
+  waist_yaw_joint: 0.0
+  left_hip_roll_joint: 0.0
+  right_hip_roll_joint: 0.0
+  waist_roll_joint: 0.0
+  left_hip_yaw_joint: 0.0
+  right_hip_yaw_joint: 0.0
+  waist_pitch_joint: 0.0
+  left_knee_joint: 0.669
+  right_knee_joint: 0.669
+  left_shoulder_pitch_joint: 0.2
+  right_shoulder_pitch_joint: 0.2
+  left_ankle_pitch_joint: -0.363
+  right_ankle_pitch_joint: -0.363
+  left_shoulder_roll_joint: 0.2
+  right_shoulder_roll_joint: -0.2
+  left_ankle_roll_joint: 0.0
+  right_ankle_roll_joint: 0.0
+  left_shoulder_yaw_joint: 0.0
+  right_shoulder_yaw_joint: 0.0
+  left_elbow_joint: 0.6
+  right_elbow_joint: 0.6
+  left_wrist_roll_joint: 0.0
+  right_wrist_roll_joint: 0.0
+  left_wrist_pitch_joint: 0.0
+  right_wrist_pitch_joint: 0.0
+  left_wrist_yaw_joint: 0.0
+  right_wrist_yaw_joint: 0.0
+
+joint_kp:
+  left_hip_pitch_joint: 40.179
+  right_hip_pitch_joint: 40.179
+  waist_yaw_joint: 40.179
+  left_hip_roll_joint: 99.098
+  right_hip_roll_joint: 99.098
+  waist_roll_joint: 28.501
+  left_hip_yaw_joint: 40.179
+  right_hip_yaw_joint: 40.179
+  waist_pitch_joint: 28.501
+  left_knee_joint: 99.098
+  right_knee_joint: 99.098
+  left_shoulder_pitch_joint: 14.251
+  right_shoulder_pitch_joint: 14.251
+  left_ankle_pitch_joint: 28.501
+  right_ankle_pitch_joint: 28.501
+  left_shoulder_roll_joint: 14.251
+  right_shoulder_roll_joint: 14.251
+  left_ankle_roll_joint: 28.501
+  right_ankle_roll_joint: 28.501
+  left_shoulder_yaw_joint: 14.251
+  right_shoulder_yaw_joint: 14.251
+  left_elbow_joint: 14.251
+  right_elbow_joint: 14.251
+  left_wrist_roll_joint: 14.251
+  right_wrist_roll_joint: 14.251
+  left_wrist_pitch_joint: 16.778
+  right_wrist_pitch_joint: 16.778
+  left_wrist_yaw_joint: 16.778
+  right_wrist_yaw_joint: 16.778
+
+joint_kd:
+  left_hip_pitch_joint: 2.558
+  right_hip_pitch_joint: 2.558
+  waist_yaw_joint: 2.558
+  left_hip_roll_joint: 6.309
+  right_hip_roll_joint: 6.309
+  waist_roll_joint: 1.814
+  left_hip_yaw_joint: 2.558
+  right_hip_yaw_joint: 2.558
+  waist_pitch_joint: 1.814
+  left_knee_joint: 6.309
+  right_knee_joint: 6.309
+  left_shoulder_pitch_joint: 0.907
+  right_shoulder_pitch_joint: 0.907
+  left_ankle_pitch_joint: 1.814
+  right_ankle_pitch_joint: 1.814
+  left_shoulder_roll_joint: 0.907
+  right_shoulder_roll_joint: 0.907
+  left_ankle_roll_joint: 1.814
+  right_ankle_roll_joint: 1.814
+  left_shoulder_yaw_joint: 0.907
+  right_shoulder_yaw_joint: 0.907
+  left_elbow_joint: 0.907
+  right_elbow_joint: 0.907
+  left_wrist_roll_joint: 0.907
+  right_wrist_roll_joint: 0.907
+  left_wrist_pitch_joint: 1.068
+  right_wrist_pitch_joint: 1.068
+  left_wrist_yaw_joint: 1.068
+  right_wrist_yaw_joint: 1.068

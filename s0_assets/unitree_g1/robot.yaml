@@ -1,0 +1,202 @@
+name: unitree_g1
+aliases: [g1, g1mj]
+mjcf: mjlab_g1
+eval_mjcf: null
+
+init_pos: [0.0, 0.0, 0.76]
+self_collision: true
+njmax: 500
+nconmax: 128
+
+# Unitree G1 29-DoF via mjlab/supermimic asset_zoo (capsule feet + full self-collision).
+morphology:
+  height_m: 1.29
+  standing_pelvis_z_m: 0.76
+  arm_reach_m: 0.37
+  total_mass_kg: 35.0
+  ankle_pitch_rest_offset_deg: 0.0
+  wrist_payload_kg: 1.5
+
+com_body: torso_link
+com_range:
+  - [-0.025, 0.025]
+  - [-0.05, 0.05]
+  - [-0.05, 0.05]
+
+# MJCF / Unitree SDK order (29 DoF)
+joint_names:
+  - left_hip_pitch_joint
+  - left_hip_roll_joint
+  - left_hip_yaw_joint
+  - left_knee_joint
+  - left_ankle_pitch_joint
+  - left_ankle_roll_joint
+  - right_hip_pitch_joint
+  - right_hip_roll_joint
+  - right_hip_yaw_joint
+  - right_knee_joint
+  - right_ankle_pitch_joint
+  - right_ankle_roll_joint
+  - waist_yaw_joint
+  - waist_roll_joint
+  - waist_pitch_joint
+  - left_shoulder_pitch_joint
+  - left_shoulder_roll_joint
+  - left_shoulder_yaw_joint
+  - left_elbow_joint
+  - left_wrist_roll_joint
+  - left_wrist_pitch_joint
+  - left_wrist_yaw_joint
+  - right_shoulder_pitch_joint
+  - right_shoulder_roll_joint
+  - right_shoulder_yaw_joint
+  - right_elbow_joint
+  - right_wrist_roll_joint
+  - right_wrist_pitch_joint
+  - right_wrist_yaw_joint
+
+hardware_joint_names:
+  - left_hip_pitch_joint
+  - left_hip_roll_joint
+  - left_hip_yaw_joint
+  - left_knee_joint
+  - left_ankle_pitch_joint
+  - left_ankle_roll_joint
+  - right_hip_pitch_joint
+  - right_hip_roll_joint
+  - right_hip_yaw_joint
+  - right_knee_joint
+  - right_ankle_pitch_joint
+  - right_ankle_roll_joint
+  - waist_yaw_joint
+  - waist_roll_joint
+  - waist_pitch_joint
+  - left_shoulder_pitch_joint
+  - left_shoulder_roll_joint
+  - left_shoulder_yaw_joint
+  - left_elbow_joint
+  - left_wrist_roll_joint
+  - left_wrist_pitch_joint
+  - left_wrist_yaw_joint
+  - right_shoulder_pitch_joint
+  - right_shoulder_roll_joint
+  - right_shoulder_yaw_joint
+  - right_elbow_joint
+  - right_wrist_roll_joint
+  - right_wrist_pitch_joint
+  - right_wrist_yaw_joint
+
+tracked_bodies:
+  - pelvis
+  - left_hip_roll_link
+  - left_knee_link
+  - left_ankle_roll_link
+  - right_hip_roll_link
+  - right_knee_link
+  - right_ankle_roll_link
+  - torso_link
+  - left_shoulder_roll_link
+  - left_elbow_link
+  - left_wrist_yaw_link
+  - right_shoulder_roll_link
+  - right_elbow_link
+  - right_wrist_yaw_link
+
+# Order: pelvis, torso/head, left_wrist, right_wrist, left_ankle, right_ankle
+sparse5_bodies:
+  - pelvis
+  - torso_link
+  - left_wrist_yaw_link
+  - right_wrist_yaw_link
+  - left_ankle_roll_link
+  - right_ankle_roll_link
+
+foot_bodies:
+  - left_ankle_roll_link
+  - right_ankle_roll_link
+
+wrist_bodies:
+  - left_wrist_yaw_link
+  - right_wrist_yaw_link
+
+default_joint_pos:
+  ".*_hip_pitch_joint": -0.312
+  ".*_knee_joint": 0.669
+  ".*_ankle_pitch_joint": -0.363
+  ".*_elbow_joint": 0.6
+  "left_shoulder_roll_joint": 0.2
+  "left_shoulder_pitch_joint": 0.2
+  "right_shoulder_roll_joint": -0.2
+  "right_shoulder_pitch_joint": 0.2
+
+action_scale: auto
+
+actuators:
+  # Hardware-calibrated PD gains (hip_pitch/roll/knee aligned with Unitree G1 controller.yaml kp=99.1/kd=6.31)
+  # with realistic motor frictionloss and balanced action_scale (0.22-0.37 rad/unit, matching A3/H2).
+  - pattern: ".*_hip_pitch_joint"
+    effort_limit: 88.0
+    velocity_limit: 32.0
+    armature: 0.010177520
+    stiffness: 99.10
+    damping: 6.31
+    frictionloss: 0.30
+  - pattern: ".*_hip_roll_joint"
+    effort_limit: 139.0
+    velocity_limit: 20.0
+    armature: 0.025101925
+    stiffness: 99.10
+    damping: 6.31
+    frictionloss: 0.30
+  - pattern: ".*_hip_yaw_joint"
+    effort_limit: 88.0
+    velocity_limit: 32.0
+    armature: 0.010177520
+    stiffness: 60.0
+    damping: 4.0
+    frictionloss: 0.20
+  - pattern: ".*_knee_joint"
+    effort_limit: 139.0
+    velocity_limit: 20.0
+    armature: 0.025101925
+    stiffness: 99.10
+    damping: 6.31
+    frictionloss: 0.30
+  - pattern: ".*_ankle_(pitch|roll)_joint"
+    effort_limit: 50.0
+    velocity_limit: 37.0
+    armature: 0.007219450
+    stiffness: 45.0
+    damping: 3.0
+    frictionloss: 0.15
+  - pattern: "waist_yaw_joint"
+    effort_limit: 88.0
+    velocity_limit: 32.0
+    armature: 0.010177520
+    stiffness: 60.0
+    damping: 4.0
+    frictionloss: 0.20
+  - pattern: "waist_(roll|pitch)_joint"
+    effort_limit: 50.0
+    velocity_limit: 37.0
+    armature: 0.007219450
+    stiffness: 45.0
+    damping: 3.0
+    frictionloss: 0.15
+  - pattern: ".*_(shoulder_pitch|shoulder_roll|shoulder_yaw|elbow|wrist_roll)_joint"
+    effort_limit: 25.0
+    velocity_limit: 37.0
+    armature: 0.003609725
+    stiffness: 25.0
+    damping: 1.6
+    frictionloss: 0.10
+  - pattern: ".*_wrist_(pitch|yaw)_joint"
+    effort_limit: 5.0
+    velocity_limit: 22.0
+    armature: 0.00425
+    stiffness: 16.78
+    damping: 1.07
+    frictionloss: 0.05
+
+sim2real:
+  control_freq_hz: 50

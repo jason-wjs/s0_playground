@@ -1,0 +1,269 @@
+"""Single-source-of-truth RobotSpec registry for s0_playground.
+
+Every supported robot lives under ``s0_assets/<robot_name>/robot.yaml``.
+Adding a new robot requires only creating a new folder with ``robot.yaml`` and its MJCF.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import mujoco
+import yaml
+
+ASSETS_ROOT = Path(__file__).resolve().parent
+
+
+@dataclass(frozen=True)
+class MorphologyMeta:
+    height_m: float
+    standing_pelvis_z_m: float
+    arm_reach_m: float
+    total_mass_kg: float
+    ankle_pitch_rest_offset_deg: float = 0.0
+    wrist_payload_kg: float = 2.0
+
+
+@dataclass(frozen=True)
+class ActuatorGroup:
+    pattern: str
+    effort_limit: float
+    armature: float
+    stiffness: float
+    damping: float
+    velocity_limit: float = 30.0
+    frictionloss: float = 0.0
+
+
+@dataclass(frozen=True)
+class S0RobotSpec:
+    name: str
+    aliases: tuple[str, ...]
+    root_dir: Path
+    mjcf_source: str  # "mjlab_g1" or relative path under root_dir
+    eval_mjcf_path: Path | None
+    joint_names: tuple[str, ...]
+    hardware_joint_names: tuple[str, ...]
+    tracked_bodies: tuple[str, ...]
+    sparse5_bodies: tuple[str, ...]  # (pelvis, torso/head, left_wrist, right_wrist, left_ankle, right_ankle)
+    foot_bodies: tuple[str, ...]
+    wrist_bodies: tuple[str, ...]
+    com_body: str
+    com_range: tuple[tuple[float, float], tuple[float, float], tuple[float, float]]
+    default_joint_pos: dict[str, float]
+    action_scale: dict[str, float]
+    actuators: tuple[ActuatorGroup, ...]
+    init_pos: tuple[float, float, float]
+    morphology: MorphologyMeta
+    njmax: int = 500
+    nconmax: int = 128
+    self_collision: bool = True
+    sim2real: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def num_joints(self) -> int:
+        return len(self.joint_names)
+
+    @property
+    def mjcf_path(self) -> Path:
+        if self.mjcf_source == "mjlab_g1":
+            from mjlab.asset_zoo.robots.unitree_g1.g1_constants import G1_XML
+
+            return Path(G1_XML)
+        return (self.root_dir / self.mjcf_source).resolve()
+
+    def default_joint_pos_list(self) -> list[float]:
+        out: list[float] = []
+        for j in self.joint_names:
+            val = 0.0
+            for pat, v in self.default_joint_pos.items():
+                if re.fullmatch(pat, j):
+                    val = float(v)
+            out.append(val)
+        return out
+
+    def action_scale_list(self) -> list[float]:
+        return [float(self.action_scale[j]) for j in self.joint_names]
+
+    def actuator_for_joint(self, joint_name: str) -> ActuatorGroup:
+        for grp in self.actuators:
+            if re.fullmatch(grp.pattern, joint_name):
+                return grp
+        raise KeyError(f"[{self.name}] No actuator group matches joint {joint_name!r}")
+
+    def kp_list(self) -> list[float]:
+        return [self.actuator_for_joint(j).stiffness for j in self.joint_names]
+
+    def kd_list(self) -> list[float]:
+        return [self.actuator_for_joint(j).damping for j in self.joint_names]
+
+    def effort_limit_list(self) -> list[float]:
+        return [self.actuator_for_joint(j).effort_limit for j in self.joint_names]
+
+    def build_mjlab_entity_cfg(self):
+        """Build an mjlab EntityCfg matching this spec (for PartyMimic / mjlab GPU sim)."""
+        from mjlab.actuator import BuiltinPositionActuatorCfg
+        from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
+
+        mjcf = str(self.mjcf_path)
+        acts_spec = self.actuators
+        self_col = self.self_collision
+        collisions = ()
+        if self.mjcf_source == "mjlab_g1":
+            from mjlab.asset_zoo.robots.unitree_g1.g1_constants import FULL_COLLISION
+
+            collisions = (FULL_COLLISION,)
+
+        def _spec_fn() -> mujoco.MjSpec:
+            spec = mujoco.MjSpec.from_file(mjcf)
+            for act in list(spec.actuators):
+                spec.delete(act)
+            if not self_col:
+                for geom in spec.geoms:
+                    if geom.contype or geom.conaffinity:
+                        geom.contype, geom.conaffinity = 0, 1
+            for j in spec.joints:
+                if j.type == mujoco.mjtJoint.mjJNT_HINGE:
+                    for grp in acts_spec:
+                        if re.fullmatch(grp.pattern, j.name) and grp.frictionloss > 0:
+                            j.frictionloss = grp.frictionloss
+                            break
+            return spec
+
+        acts = tuple(
+            BuiltinPositionActuatorCfg(
+                target_names_expr=(grp.pattern,),
+                stiffness=grp.stiffness,
+                damping=grp.damping,
+                effort_limit=grp.effort_limit,
+                armature=grp.armature,
+            )
+            for grp in acts_spec
+        )
+        return EntityCfg(
+            init_state=EntityCfg.InitialStateCfg(
+                pos=self.init_pos,
+                joint_pos=dict(self.default_joint_pos),
+                joint_vel={".*": 0.0},
+            ),
+            collisions=collisions,
+            spec_fn=_spec_fn,
+            articulation=EntityArticulationInfoCfg(
+                actuators=acts,
+                soft_joint_pos_limit_factor=0.9,
+            ),
+        )
+
+
+def _pd_from_armature(armature: float, freq_hz: float = 10.0, damping_ratio: float = 2.0) -> tuple[float, float]:
+    wn = freq_hz * 2.0 * math.pi
+    return armature * wn**2, 2.0 * damping_ratio * armature * wn
+
+
+def load_robot_yaml(yaml_path: Path) -> S0RobotSpec:
+    raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    root_dir = yaml_path.parent
+
+    joint_names = tuple(raw["joint_names"])
+    hw_joints = tuple(raw.get("hardware_joint_names", joint_names))
+
+    act_groups: list[ActuatorGroup] = []
+    for item in raw["actuators"]:
+        arm = float(item["armature"])
+        if "stiffness" in item and "damping" in item:
+            kp, kd = float(item["stiffness"]), float(item["damping"])
+        else:
+            kp, kd = _pd_from_armature(
+                arm,
+                freq_hz=float(item.get("natural_freq_hz", 10.0)),
+                damping_ratio=float(item.get("damping_ratio", 2.0)),
+            )
+        act_groups.append(
+            ActuatorGroup(
+                pattern=str(item["pattern"]),
+                effort_limit=float(item["effort_limit"]),
+                armature=arm,
+                stiffness=kp,
+                damping=kd,
+                velocity_limit=float(item.get("velocity_limit", 30.0)),
+                frictionloss=float(item.get("frictionloss", 0.0)),
+            )
+        )
+
+    # Resolve per-joint action_scale (explicit dict or BeyondMimic formula 0.25 * effort / kp)
+    raw_scale = raw.get("action_scale", "auto")
+    action_scale: dict[str, float] = {}
+    if raw_scale == "auto":
+        for j in joint_names:
+            grp = next(g for g in act_groups if re.fullmatch(g.pattern, j))
+            action_scale[j] = 0.25 * grp.effort_limit / grp.stiffness
+    else:
+        for j in joint_names:
+            val = None
+            for pat, v in raw_scale.items():
+                if re.fullmatch(pat, j):
+                    val = float(v)
+            if val is None:
+                raise KeyError(f"Missing action_scale for joint {j!r} in {yaml_path}")
+            action_scale[j] = val
+
+    morph = raw["morphology"]
+    eval_mjcf = raw.get("eval_mjcf")
+
+    return S0RobotSpec(
+        name=str(raw["name"]),
+        aliases=tuple(raw.get("aliases", ())),
+        root_dir=root_dir,
+        mjcf_source=str(raw["mjcf"]),
+        eval_mjcf_path=(root_dir / eval_mjcf).resolve() if eval_mjcf else None,
+        joint_names=joint_names,
+        hardware_joint_names=hw_joints,
+        tracked_bodies=tuple(raw["tracked_bodies"]),
+        sparse5_bodies=tuple(raw["sparse5_bodies"]),
+        foot_bodies=tuple(raw["foot_bodies"]),
+        wrist_bodies=tuple(raw["wrist_bodies"]),
+        com_body=str(raw["com_body"]),
+        com_range=tuple(tuple(float(x) for x in r) for r in raw["com_range"]),  # type: ignore[arg-type]
+        default_joint_pos={str(k): float(v) for k, v in raw["default_joint_pos"].items()},
+        action_scale=action_scale,
+        actuators=tuple(act_groups),
+        init_pos=tuple(float(x) for x in raw["init_pos"]),  # type: ignore[arg-type]
+        morphology=MorphologyMeta(
+            height_m=float(morph["height_m"]),
+            standing_pelvis_z_m=float(morph["standing_pelvis_z_m"]),
+            arm_reach_m=float(morph["arm_reach_m"]),
+            total_mass_kg=float(morph["total_mass_kg"]),
+            ankle_pitch_rest_offset_deg=float(morph.get("ankle_pitch_rest_offset_deg", 0.0)),
+            wrist_payload_kg=float(morph.get("wrist_payload_kg", 2.0)),
+        ),
+        njmax=int(raw.get("njmax", 500)),
+        nconmax=int(raw.get("nconmax", 128)),
+        self_collision=bool(raw.get("self_collision", True)),
+        sim2real=dict(raw.get("sim2real", {})),
+    )
+
+
+def _discover_robots() -> dict[str, S0RobotSpec]:
+    specs: dict[str, S0RobotSpec] = {}
+    for yml in sorted(ASSETS_ROOT.glob("*/robot.yaml")):
+        spec = load_robot_yaml(yml)
+        specs[spec.name] = spec
+    return specs
+
+
+def list_robots() -> list[str]:
+    return sorted(_discover_robots().keys())
+
+
+def get_robot_spec(name: str) -> S0RobotSpec:
+    specs = _discover_robots()
+    if name in specs:
+        return specs[name]
+    for spec in specs.values():
+        if name in spec.aliases:
+            return spec
+    raise KeyError(f"Unknown robot {name!r}. Available: {sorted(specs.keys())}")

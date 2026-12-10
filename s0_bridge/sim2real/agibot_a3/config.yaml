@@ -1,0 +1,167 @@
+# Generated from s0_assets/agibot_a3/robot.yaml and aimrt_mujoco_sim_a3/docs/TOPICS.md
+robot: agibot_a3
+transport: iceoryx
+control_freq_hz: 50.0
+hal_update_ms: 1
+hal_feedback_ms: 2
+
+topics:
+  waist_state: /body_drive/waist_joint_state
+  waist_cmd: /body_drive/waist_joint_command
+  neck_state: /body_drive/neck_joint_state
+  neck_cmd: /body_drive/neck_joint_command
+  arm_state: /body_drive/arm_joint_state
+  arm_cmd: /body_drive/arm_joint_command
+  leg_state: /body_drive/leg_joint_state
+  leg_cmd: /body_drive/leg_joint_command
+  pelvis_imu: /body_drive/pelvis_imu/data
+  torso_imu: /body_drive/torso_imu/data
+
+agent_api:
+  cmd_endpoint: "tcp://*:5555"
+  feedback_endpoint: "tcp://*:5556"
+  drift_kp: 1.0
+  drift_vmax: 0.4
+  timeout_s: 0.25
+
+safety:
+  transition_duration_s: 2.0
+  fade_out_duration_s: 2.0
+  feedback_timeout_s: 0.15
+  startup_timeout_s: 10.0
+  damping_kd: 8.0
+  max_tilt_deg: 55.0
+  neck_hold_kp: 20.0
+  neck_hold_kd: 2.0
+
+# 4-group on-wire joint order (hal_order: true; waist 3 + neck 2 held at 0 + arm 14 + leg 12 = 31)
+hardware_groups:
+  waist:
+    - waist_yaw_joint
+    - waist_roll_joint
+    - waist_pitch_joint
+  neck:
+    - head_yaw_joint
+    - head_pitch_joint
+  arm:
+    - left_shoulder_pitch_joint
+    - left_shoulder_roll_joint
+    - left_shoulder_yaw_joint
+    - left_elbow_joint
+    - left_wrist_roll_joint
+    - left_wrist_pitch_joint
+    - left_wrist_yaw_joint
+    - right_shoulder_pitch_joint
+    - right_shoulder_roll_joint
+    - right_shoulder_yaw_joint
+    - right_elbow_joint
+    - right_wrist_roll_joint
+    - right_wrist_pitch_joint
+    - right_wrist_yaw_joint
+  leg:
+    - left_hip_pitch_joint
+    - left_hip_roll_joint
+    - left_hip_yaw_joint
+    - left_knee_joint
+    - left_ankle_pitch_joint
+    - left_ankle_roll_joint
+    - right_hip_pitch_joint
+    - right_hip_roll_joint
+    - right_hip_yaw_joint
+    - right_knee_joint
+    - right_ankle_pitch_joint
+    - right_ankle_roll_joint
+
+# 29 active policy joints = waist[3] + arm[14] + leg[12] (from s0_assets/agibot_a3/robot.yaml)
+default_qpos:
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.3
+  - 0.12
+  - 0.0
+  - 0.8
+  - 0.0
+  - 0.0
+  - 0.0
+  - 0.3
+  - -0.12
+  - 0.0
+  - 0.8
+  - 0.0
+  - 0.0
+  - 0.0
+  - -0.1311
+  - 0.0056
+  - -0.0348
+  - 0.2468
+  - -0.1204
+  - -0.0078
+  - -0.1311
+  - -0.0056
+  - 0.0348
+  - 0.2468
+  - -0.1204
+  - 0.0078
+
+joint_kp:
+  - 236.871
+  - 67.113
+  - 67.113
+  - 33.557
+  - 33.557
+  - 16.976
+  - 16.976
+  - 16.976
+  - 2.566
+  - 2.566
+  - 33.557
+  - 33.557
+  - 16.976
+  - 16.976
+  - 16.976
+  - 2.566
+  - 2.566
+  - 236.871
+  - 236.871
+  - 236.871
+  - 434.263
+  - 67.113
+  - 67.113
+  - 236.871
+  - 236.871
+  - 236.871
+  - 434.263
+  - 67.113
+  - 67.113
+
+joint_kd:
+  - 15.08
+  - 4.273
+  - 4.273
+  - 2.136
+  - 2.136
+  - 1.081
+  - 1.081
+  - 1.081
+  - 0.163
+  - 0.163
+  - 2.136
+  - 2.136
+  - 1.081
+  - 1.081
+  - 1.081
+  - 0.163
+  - 0.163
+  - 15.08
+  - 15.08
+  - 15.08
+  - 27.646
+  - 4.273
+  - 4.273
+  - 15.08
+  - 15.08
+  - 15.08
+  - 27.646
+  - 4.273
+  - 4.273

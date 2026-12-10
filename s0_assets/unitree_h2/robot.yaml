@@ -1,0 +1,155 @@
+name: unitree_h2
+aliases: [h2]
+mjcf: mjcf/train.xml
+eval_mjcf: null
+
+init_pos: [0.0, 0.0, 1.036]
+self_collision: true
+njmax: 500
+nconmax: 160
+
+# Unitree H2 29-DoF body model derived from wbc-mjlab-extension-h2 (head_pitch/head_yaw locked to 0.0 rad to match G1/A3 29-DoF body control). Note reversed ankle (roll above pitch) and +16 deg resting ankle pitch offset (SparseToBody Table II).
+morphology:
+  height_m: 1.83
+  standing_pelvis_z_m: 1.01
+  arm_reach_m: 0.47
+  total_mass_kg: 70.0
+  ankle_pitch_rest_offset_deg: 16.0
+  wrist_payload_kg: 3.0
+
+com_body: torso_link
+com_range:
+  - [-0.03, 0.03]
+  - [-0.05, 0.05]
+  - [-0.05, 0.05]
+
+# Exact MJCF joint order of s0_assets/unitree_h2/mjcf/train.xml (29 body DoF; neck locked)
+joint_names:
+  - left_hip_pitch_joint
+  - left_hip_roll_joint
+  - left_hip_yaw_joint
+  - left_knee_joint
+  - left_ankle_roll_joint
+  - left_ankle_pitch_joint
+  - right_hip_pitch_joint
+  - right_hip_roll_joint
+  - right_hip_yaw_joint
+  - right_knee_joint
+  - right_ankle_roll_joint
+  - right_ankle_pitch_joint
+  - waist_yaw_joint
+  - waist_roll_joint
+  - waist_pitch_joint
+  - left_shoulder_pitch_joint
+  - left_shoulder_roll_joint
+  - left_shoulder_yaw_joint
+  - left_elbow_joint
+  - left_wrist_roll_joint
+  - left_wrist_pitch_joint
+  - left_wrist_yaw_joint
+  - right_shoulder_pitch_joint
+  - right_shoulder_roll_joint
+  - right_shoulder_yaw_joint
+  - right_elbow_joint
+  - right_wrist_roll_joint
+  - right_wrist_pitch_joint
+  - right_wrist_yaw_joint
+
+tracked_bodies:
+  - pelvis
+  - left_hip_roll_link
+  - left_knee_link
+  - left_ankle_pitch_link
+  - right_hip_roll_link
+  - right_knee_link
+  - right_ankle_pitch_link
+  - torso_link
+  - left_shoulder_roll_link
+  - left_elbow_link
+  - left_wrist_yaw_link
+  - right_shoulder_roll_link
+  - right_elbow_link
+  - right_wrist_yaw_link
+
+# Order: pelvis, torso/head, left_wrist, right_wrist, left_ankle, right_ankle
+sparse5_bodies:
+  - pelvis
+  - torso_link
+  - left_wrist_yaw_link
+  - right_wrist_yaw_link
+  - left_ankle_pitch_link
+  - right_ankle_pitch_link
+
+foot_bodies:
+  - left_ankle_pitch_link
+  - right_ankle_pitch_link
+
+wrist_bodies:
+  - left_wrist_yaw_link
+  - right_wrist_yaw_link
+
+default_joint_pos:
+  ".*_hip_pitch_joint": -0.1
+  ".*_knee_joint": 0.3
+  ".*_ankle_pitch_joint": -0.2
+  ".*_shoulder_pitch_joint": 0.35
+  ".*_elbow_joint": 0.87
+  "left_shoulder_roll_joint": 0.18
+  "right_shoulder_roll_joint": -0.18
+
+action_scale: auto
+
+# Reflected armatures & peak torques from wbc-mjlab-extension-h2/robots/h2/actuators.py,
+# with lower-body/waist PD gains scaled for H2's 70 kg mass (per unitree_sdk2 H2 reference).
+actuators:
+  - pattern: ".*_hip_(roll|pitch)_joint"
+    effort_limit: 360.0
+    armature: 0.025101925
+    stiffness: 200.0
+    damping: 10.0
+  - pattern: ".*_hip_yaw_joint"
+    effort_limit: 360.0
+    armature: 0.010177520
+    stiffness: 200.0
+    damping: 10.0
+  - pattern: ".*_knee_joint"
+    effort_limit: 360.0
+    armature: 0.025101925
+    stiffness: 200.0
+    damping: 10.0
+  - pattern: ".*_ankle_roll_joint"
+    effort_limit: 19.0
+    armature: 0.003609725
+    stiffness: 40.0
+    damping: 4.0
+  - pattern: ".*_ankle_pitch_joint"
+    effort_limit: 66.88
+    armature: 0.007219450
+    stiffness: 80.0
+    damping: 6.0
+  - pattern: "waist_yaw_joint"
+    effort_limit: 120.0
+    armature: 0.010177520
+    stiffness: 200.0
+    damping: 10.0
+  - pattern: "waist_(roll|pitch)_joint"
+    effort_limit: 180.0
+    armature: 0.007219450
+    stiffness: 200.0
+    damping: 10.0
+  - pattern: ".*_shoulder_pitch_joint"
+    effort_limit: 130.0
+    armature: 0.003609725
+    stiffness: 75.0
+    damping: 4.0
+  - pattern: ".*_(shoulder_roll|shoulder_yaw|elbow|wrist_roll)_joint"
+    effort_limit: 60.0
+    armature: 0.003609725
+    stiffness: 40.0
+    damping: 2.5
+  - pattern: ".*_wrist_(pitch|yaw)_joint"
+    effort_limit: 10.0
+    armature: 0.00425
+
+sim2real:
+  control_freq_hz: 50
