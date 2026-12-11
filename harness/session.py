@@ -10,6 +10,7 @@ Supports:
 
 from __future__ import annotations
 
+import collections
 import math
 import queue
 import threading
@@ -19,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from harness.env_adapter import (
     DEFAULT_LOCOMANILAB_ROOT,
@@ -106,6 +107,7 @@ class HarnessSession:
         record_video: bool = False,
         max_duration_s: float = 10.0,
         ignore_step_budget: bool = False,
+        step_budget_multiplier: float = 1.0,
         head_width: int = 480,
         head_height: int = 360,
     ) -> None:
@@ -120,6 +122,7 @@ class HarnessSession:
         self.record_video = bool(record_video)
         self.max_duration_s = float(max_duration_s)
         self.ignore_step_budget = bool(ignore_step_budget)
+        self.step_budget_multiplier = max(1.0, float(step_budget_multiplier))
         self.head_width = int(head_width)
         self.head_height = int(head_height)
 
@@ -180,9 +183,11 @@ class HarnessSession:
             "hand_obj_contact_left": [],
             "hand_obj_contact_right": [],
             "hand_object_contact": [],
+            "hand_semantic_target_contact": [],
             "object_max_speed_mps": [],
             "target_speed_mps": [],
             "target_disp_m": [],
+            "semantic_target_disp_m": [],
             "is_idle": [],
             "sim_time_s": [],
             "wall_time_s": [],
@@ -192,6 +197,16 @@ class HarnessSession:
         }
         self._video_frames: list[np.ndarray] = []
         self._video_path: Path | None = None
+        # Private 4-keyframe dual-view audit montage buffers (never exposed to agent!)
+        self._kf_t0: np.ndarray | None = None
+        self._kf_contact_best: np.ndarray | None = None
+        self._kf_contact_best_disp: float = -1.0
+        self._kf_last_contact_tick: int = -100
+        self._kf_mid_ring: list[np.ndarray] = []
+        self._kf_tail_ring: collections.deque[tuple[int, np.ndarray]] = collections.deque(maxlen=6)
+        self._kf_tend: np.ndarray | None = None
+        self._active_tick_counter: int = 0
+        self._total_tick_counter: int = 0
         self._fell: bool = False
         self._native_terminal_reached: bool = False
         self._closed: bool = False
@@ -246,6 +261,16 @@ class HarnessSession:
     @property
     def max_steps(self) -> int:
         return self._call_owner(lambda: self._env.max_steps if self._env is not None else 5000)
+
+    @property
+    def effective_max_steps(self) -> int:
+        return self._call_owner(
+            lambda: int(
+                getattr(self._env, "effective_max_steps", self._env.max_steps)
+            )
+            if self._env is not None
+            else 5000
+        )
 
     # ------------------------------------------------------------------
     # Owner Thread Marshaling & Real-Time 50 Hz Loop
@@ -313,6 +338,7 @@ class HarnessSession:
             policy_yaml=self.policy_yaml,
             locomanilab_root=self.locomanilab_root,
             ignore_step_budget=self.ignore_step_budget,
+            step_budget_multiplier=self.step_budget_multiplier,
         )
         cfg = Sparse5PolicyConfig.from_yaml(self.policy_yaml)
         self._policy = Sparse5RuntimePolicy(cfg, expected_robot="unitree_g1")
@@ -353,6 +379,8 @@ class HarnessSession:
         pos_w, quat_w = self._env.read_sparse5_world()
         self._hold_kp_6x7 = _pack_kp_6x7(pos_w, quat_w)
         self._governor.reset(self._hold_kp_6x7, now_s=float(self._env._data.time))
+        # Capture private t=0 audit dual-view keyframe
+        self._kf_t0 = self._capture_dual_keyframe()
 
     def _run_unpaused_loop(self) -> None:
         dt = 0.02
@@ -427,11 +455,10 @@ class HarnessSession:
     # ------------------------------------------------------------------
 
     def _budget_exhausted(self) -> bool:
-        return (
-            self._env is not None
-            and (not self.ignore_step_budget)
-            and (self._env.step_count >= self._env.max_steps)
-        )
+        if self._env is None or self.ignore_step_budget:
+            return False
+        eff_max = int(getattr(self._env, "effective_max_steps", self._env.max_steps))
+        return self._env.step_count >= eff_max
 
     def _public_budget_fields(self) -> dict[str, Any]:
         if self._env is None:
@@ -440,15 +467,15 @@ class HarnessSession:
                 "sim_time_remaining_s": 0.0,
                 "steps_remaining": 0,
             }
-        max_steps = int(self._env.max_steps)
+        eff_max = int(getattr(self._env, "effective_max_steps", self._env.max_steps))
         used_steps = (
             max(0, int(self._env.step_count) - int(self._idle_ticks))
             if (not self.paused and self.ignore_step_budget)
             else int(self._env.step_count)
         )
-        steps_rem = max(0, max_steps - used_steps)
+        steps_rem = max(0, eff_max - used_steps)
         return {
-            "sim_time_budget_s": round(max_steps * 0.02, 3),
+            "sim_time_budget_s": round(eff_max * 0.02, 3),
             "sim_time_remaining_s": round(steps_rem * 0.02, 3),
             "steps_remaining": steps_rem,
         }
@@ -629,13 +656,23 @@ class HarnessSession:
             hold=0.0,
             input_in_target_order=False,
         )
-        step_info = self._env.step_pd(
-            q_des_29,
-            self._policy.cfg.joint_kp,
-            self._policy.cfg.joint_kd,
-            self._hand_left_7,
-            self._hand_right_7,
-        )
+        if isinstance(self._env, NativeLocoManiLabEnv):
+            step_info = self._env.step_pd(
+                q_des_29,
+                self._policy.cfg.joint_kp,
+                self._policy.cfg.joint_kd,
+                self._hand_left_7,
+                self._hand_right_7,
+                is_idle=is_idle,
+            )
+        else:
+            step_info = self._env.step_pd(
+                q_des_29,
+                self._policy.cfg.joint_kp,
+                self._policy.cfg.joint_kd,
+                self._hand_left_7,
+                self._hand_right_7,
+            )
         if not step_info.get("stepped", True):
             return step_info
 
@@ -683,18 +720,22 @@ class HarnessSession:
             self._telemetry["upright_cos"].append(float(step_info["upright_cos"]))
             self._telemetry["hand_obj_contact_left"].append(bool(step_info["hand_obj_contact_left"]))
             self._telemetry["hand_obj_contact_right"].append(bool(step_info["hand_obj_contact_right"]))
-            self._telemetry["hand_object_contact"].append(
-                bool(
-                    step_info.get(
-                        "hand_target_contact",
-                        step_info["hand_obj_contact_left"] or step_info["hand_obj_contact_right"],
-                    )
+            hand_obj_c = bool(
+                step_info.get(
+                    "hand_target_contact",
+                    step_info["hand_obj_contact_left"] or step_info["hand_obj_contact_right"],
                 )
             )
+            hand_sem_c = bool(step_info.get("hand_semantic_target_contact", hand_obj_c))
+            self._telemetry["hand_object_contact"].append(hand_obj_c)
+            self._telemetry.setdefault("hand_semantic_target_contact", []).append(hand_sem_c)
             target_spd = float(step_info.get("target_speed_mps", step_info["object_max_speed_mps"]))
+            target_disp_val = float(step_info.get("target_disp_m", 0.0))
+            sem_disp_val = float(step_info.get("semantic_target_disp_m", target_disp_val))
             self._telemetry["object_max_speed_mps"].append(target_spd)
             self._telemetry["target_speed_mps"].append(target_spd)
-            self._telemetry["target_disp_m"].append(float(step_info.get("target_disp_m", 0.0)))
+            self._telemetry["target_disp_m"].append(target_disp_val)
+            self._telemetry.setdefault("semantic_target_disp_m", []).append(sem_disp_val)
             self._telemetry["is_idle"].append(bool(is_idle))
             self._telemetry["sim_time_s"].append(float(step_info["sim_time_s"]))
             self._telemetry["wall_time_s"].append(float(time.monotonic() - self._t0_wall))
@@ -702,10 +743,42 @@ class HarnessSession:
             self._telemetry["vis_in_fov"].append(vis_in_fov)
             self._telemetry["vis_los_clear"].append(vis_los_clear)
 
+            if hasattr(self, "_kf_tail_ring"):
+                self._total_tick_counter = int(getattr(self, "_total_tick_counter", 0)) + 1
+                if not is_idle:
+                    self._active_tick_counter = int(getattr(self, "_active_tick_counter", 0)) + 1
+                # Capture private peak-contact keyframe (throttled) and actual tail rolling frames every 25 total ticks (0.5 s, including idle!)
+                if hand_sem_c and (
+                    getattr(self, "_kf_contact_best", None) is None
+                    or (
+                        sem_disp_val >= float(getattr(self, "_kf_contact_best_disp", -1.0)) + 0.01
+                        and (self._total_tick_counter - int(getattr(self, "_kf_last_contact_tick", -100))) >= 20
+                    )
+                ):
+                    kf = self._capture_dual_keyframe()
+                    if kf is not None:
+                        self._kf_contact_best = kf
+                        self._kf_contact_best_disp = sem_disp_val
+                        self._kf_last_contact_tick = self._total_tick_counter
+                if self._total_tick_counter % 25 == 0:
+                    kf_tail = self._capture_dual_keyframe()
+                    if kf_tail is not None:
+                        self._kf_tail_ring.append((self._total_tick_counter, kf_tail))
+
             if self.record_video and (len(self._telemetry["sim_time_s"]) % 2 == 0):
                 self._capture_video_frame()
 
         return step_info
+
+    def _capture_dual_keyframe(self, width: int = 320, height: int = 240) -> np.ndarray | None:
+        if self._env is None or not hasattr(self._env, "render_third_person_rgb"):
+            return None
+        try:
+            head_rgb, _, _ = self._env.render_head_rgbd(width=width, height=height)
+            tp_rgb = self._env.render_third_person_rgb(width=width, height=height)
+            return np.concatenate([head_rgb, tp_rgb], axis=1)
+        except Exception:
+            return None
 
     def _capture_video_frame(self) -> None:
         assert self._env is not None
@@ -1049,6 +1122,12 @@ class HarnessSession:
             meas_palms_O[side] = [round(float(x), 4) for x in mp_O]
             palm_err_m[side] = round(float(np.linalg.norm(mp_O - cp_O)), 4)
 
+        # Capture a candidate mid-episode dual-view keyframe (private audit montage fallback)
+        if hasattr(self, "_kf_mid_ring") and len(self._kf_mid_ring) < 12:
+            kf_mid = self._capture_dual_keyframe()
+            if kf_mid is not None:
+                self._kf_mid_ring.append(kf_mid)
+
         fresh_obs = self._observe_impl()
         receipt = {
             "status": "ok" if not self._fell else "stopped",
@@ -1159,9 +1238,11 @@ class HarnessSession:
                 "hand_obj_contact_left": np.zeros((0,), dtype=np.bool_),
                 "hand_obj_contact_right": np.zeros((0,), dtype=np.bool_),
                 "hand_object_contact": np.zeros((0,), dtype=np.bool_),
+                "hand_semantic_target_contact": np.zeros((0,), dtype=np.bool_),
                 "object_max_speed_mps": np.zeros((0,), dtype=np.float32),
                 "target_speed_mps": np.zeros((0,), dtype=np.float32),
                 "target_disp_m": np.zeros((0,), dtype=np.float32),
+                "semantic_target_disp_m": np.zeros((0,), dtype=np.float32),
                 "is_idle": np.zeros((0,), dtype=np.bool_),
                 "vis_measured": np.zeros((0,), dtype=np.bool_),
                 "vis_in_fov": np.zeros((0,), dtype=np.bool_),
@@ -1213,9 +1294,19 @@ class HarnessSession:
                 "hand_object_contact": np.asarray(
                     self._telemetry["hand_object_contact"], dtype=np.bool_
                 ),
+                "hand_semantic_target_contact": np.asarray(
+                    self._telemetry.get(
+                        "hand_semantic_target_contact", self._telemetry["hand_object_contact"]
+                    ),
+                    dtype=np.bool_,
+                ),
                 "object_max_speed_mps": target_spd,
                 "target_speed_mps": target_spd,
                 "target_disp_m": np.asarray(self._telemetry["target_disp_m"], dtype=np.float32),
+                "semantic_target_disp_m": np.asarray(
+                    self._telemetry.get("semantic_target_disp_m", self._telemetry["target_disp_m"]),
+                    dtype=np.float32,
+                ),
                 "is_idle": np.asarray(self._telemetry["is_idle"], dtype=np.bool_),
                 "vis_measured": np.asarray(self._telemetry["vis_measured"], dtype=np.bool_),
                 "vis_in_fov": np.asarray(self._telemetry["vis_in_fov"], dtype=np.bool_),
@@ -1258,9 +1349,59 @@ class HarnessSession:
             self._video_path = webp_path
             return webp_path
 
+    def _save_audit_keyframes_montage(self) -> Path | None:
+        """Assemble private 2x2 dual-view audit montage at ``record_dir / 'audit_keyframes.jpg'``."""
+        t0 = getattr(self, "_kf_t0", None)
+        tend = getattr(self, "_kf_tend", None)
+        mid_ring = getattr(self, "_kf_mid_ring", None) or []
+        if t0 is None and tend is None and not mid_ring:
+            return None
+
+        mid = getattr(self, "_kf_contact_best", None)
+        if mid is None and mid_ring:
+            mid = mid_ring[len(mid_ring) // 2]
+
+        # Pick frame closest to actual t_end - 0.5 s (25 total ticks including idle!)
+        t_pre: np.ndarray | None = None
+        tail_ring = getattr(self, "_kf_tail_ring", None)
+        if tail_ring:
+            total_ticks = int(getattr(self, "_total_tick_counter", getattr(self, "_active_tick_counter", 0)))
+            target_tick = max(0, total_ticks - 25)
+            best_pair = min(
+                tail_ring,
+                key=lambda item: abs(item[0] - target_tick),
+            )
+            t_pre = best_pair[1]
+
+        fallback = tend if tend is not None else (t0 if t0 is not None else mid)
+        assert fallback is not None
+        panels = [
+            ("t=0 (head | 3rd-person)", t0 if t0 is not None else fallback),
+            ("mid / peak-contact", mid if mid is not None else fallback),
+            ("t_end - 0.5s", t_pre if t_pre is not None else (mid if mid is not None else fallback)),
+            ("t_end", tend if tend is not None else fallback),
+        ]
+
+        h, w, _ = panels[0][1].shape
+        canvas = Image.new("RGB", (w * 2, h * 2), (0, 0, 0))
+        draw = ImageDraw.Draw(canvas)
+        coords = [(0, 0), (w, 0), (0, h), (w, h)]
+        for (label, frame), (ox, oy) in zip(panels, coords):
+            pil = Image.fromarray(np.asarray(frame, dtype=np.uint8), mode="RGB")
+            if pil.size != (w, h):
+                pil = pil.resize((w, h), Image.Resampling.BILINEAR)
+            canvas.paste(pil, (ox, oy))
+            draw.rectangle([ox + 4, oy + 4, ox + 175, oy + 20], fill=(0, 0, 0))
+            draw.text((ox + 8, oy + 6), label, fill=(255, 255, 0))
+
+        out_path = self.record_dir / "audit_keyframes.jpg"
+        canvas.save(str(out_path), format="JPEG", quality=85)
+        return out_path
+
     def _close_impl(self) -> dict[str, Any]:
         score = {}
         if self._env is not None:
+            self._kf_tend = self._capture_dual_keyframe()
             try:
                 score = self._env.score()
             except Exception:
@@ -1309,6 +1450,10 @@ class HarnessSession:
                 self._owner_thread = None
         try:
             self._save_video_if_recorded()
+        except Exception:
+            pass
+        try:
+            self._save_audit_keyframes_montage()
         except Exception:
             pass
         return score

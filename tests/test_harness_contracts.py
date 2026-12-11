@@ -383,6 +383,8 @@ def test_offline_zero_heavy_imports() -> None:
         "import harness.broker\n"
         "import harness.mcp_server\n"
         "import harness.verifier\n"
+        "import harness.semantic_judge\n"
+        "import harness.task_suites\n"
         "import harness.cli\n"
         "for mod in ('mujoco', 'robosuite', 'robocasa', 'locomanilab', 'onnxruntime'):\n"
         "    assert mod not in sys.modules, f'Unexpected heavy import: {mod}'\n"
@@ -1988,4 +1990,1910 @@ def test_offline_regression_unpaused_video_save_outside_owner_timeout(tmp_path: 
         (sess.record_dir / fn).is_file() and (sess.record_dir / fn).stat().st_size > 0
         for fn in ("rollout.mp4", "rollout.webp")
     )
+
+
+# ===========================================================================
+# PART C: WAVE 0 SEMANTIC VERIFICATION, HINDSIGHT & BATCH HARNESS CONTRACTS
+# ===========================================================================
+
+
+def _write_wave0_episode(
+    ep_dir: Path,
+    *,
+    task_id: str,
+    prompt: str,
+    scene_init: dict[str, Any],
+    scene_final: dict[str, Any],
+    native_success: bool = False,
+    reported_status: str = "success",
+    n_ticks: int = 100,
+    max_steps: int = 500,
+    max_calls: int = 20,
+    calls_used: int = 8,
+    dead_time_static: bool = False,
+    hand_object_contact: np.ndarray | None = None,
+    hand_semantic_contact: np.ndarray | None = None,
+    target_speed_mps: np.ndarray | None = None,
+    target_disp_m: np.ndarray | None = None,
+    semantic_target_disp_m: np.ndarray | None = None,
+    is_idle: np.ndarray | None = None,
+    final_tail_metrics: dict[str, Any] | None = None,
+    cached_judge: dict[str, Any] | None = None,
+    pelvis_xy_end: tuple[float, float] = (0.0, 0.0),
+) -> Path:
+    ep_dir.mkdir(parents=True, exist_ok=True)
+    n = int(n_ticks)
+    t = np.arange(n, dtype=np.float64) * 0.02
+    q = np.zeros((n, 29), dtype=np.float32)
+    raw = np.sin(np.linspace(0.0, 2.0, n))[:, None].astype(np.float32) * np.ones(
+        (1, 29), dtype=np.float32
+    ) * 0.05
+
+    l2 = np.zeros((n, 6, 7), dtype=np.float32)
+    l2[:, :, 3] = 1.0
+    if not dead_time_static:
+        l2[:, 0, 0] = np.linspace(0.0, float(pelvis_xy_end[0]) or 0.35, n)
+        l2[:, 0, 1] = np.linspace(0.0, float(pelvis_xy_end[1]), n)
+        l2[:, 3, 0] = np.linspace(0.0, 0.45, n)
+    else:
+        l2[:, 0, 0] = float(pelvis_xy_end[0])
+        l2[:, 0, 1] = float(pelvis_xy_end[1])
+
+    h_obj = (
+        hand_object_contact
+        if hand_object_contact is not None
+        else np.zeros(n, dtype=np.bool_)
+    )
+    h_sem = (
+        hand_semantic_contact
+        if hand_semantic_contact is not None
+        else h_obj.copy()
+    )
+    spd = (
+        target_speed_mps
+        if target_speed_mps is not None
+        else np.full(n, 0.01, dtype=np.float32)
+    )
+    disp = (
+        target_disp_m
+        if target_disp_m is not None
+        else np.linspace(0.0, 0.2, n, dtype=np.float32)
+    )
+    v_meas = np.zeros(n, dtype=np.bool_)
+    v_meas[::5] = True
+    v_fov = v_meas.copy()
+    v_los = v_meas.copy()
+
+    npz_kwargs: dict[str, Any] = dict(
+        time_s=t,
+        sim_time_s=t,
+        wall_time_s=t,
+        qpos=q,
+        qvel=q,
+        q_meas_29=q,
+        qd_meas_29=q,
+        q_des_29=q,
+        raw_action_29=raw,
+        hand_cmd_14=np.zeros((n, 14), dtype=np.float32),
+        hand_meas_14=np.zeros((n, 14), dtype=np.float32),
+        l1_nominal_kp=l2,
+        l2_dispatched_kp=l2,
+        l2_measured_kp=l2,
+        l1_sparse5_pos_W=l2[:, :, :3].copy(),
+        l2_ref_kp_W=l2,
+        meas_sparse5_pos_W=l2[:, :, :3].copy(),
+        torque_sat_frac=np.zeros(n, dtype=np.float32),
+        max_torque_ratio=np.full(n, 0.4, dtype=np.float32),
+        hand_torque_sat_frac=np.zeros(n, dtype=np.float32),
+        max_hand_torque_ratio=np.full(n, 0.2, dtype=np.float32),
+        self_collision=np.zeros(n, dtype=np.bool_),
+        pelvis_z=np.full(n, 0.74, dtype=np.float32),
+        upright_cos=np.full(n, 0.99, dtype=np.float32),
+        hand_obj_contact_left=np.zeros(n, dtype=np.bool_),
+        hand_obj_contact_right=h_obj,
+        hand_object_contact=h_obj,
+        hand_semantic_target_contact=h_sem,
+        object_max_speed_mps=spd,
+        target_speed_mps=spd,
+        target_disp_m=disp,
+        is_idle=(is_idle if is_idle is not None else np.zeros(n, dtype=np.bool_)),
+        vis_measured=v_meas,
+        vis_in_fov=v_fov,
+        vis_los_clear=v_los,
+        idle_ticks=np.array(0, dtype=np.int64),
+        idle_max_pelvis_drift_m=np.array(0.0, dtype=np.float32),
+        idle_max_palm_drift_m=np.array(0.0, dtype=np.float32),
+        idle_grip_drop=np.array(False, dtype=np.bool_),
+    )
+    if semantic_target_disp_m is not None:
+        npz_kwargs["semantic_target_disp_m"] = semantic_target_disp_m
+    np.savez_compressed(ep_dir / "exec_50hz.npz", **npz_kwargs)
+
+    (ep_dir / "scene_targets.json").write_text(json.dumps(scene_init, indent=2), encoding="utf-8")
+    (ep_dir / "scene_targets_final.json").write_text(
+        json.dumps(scene_final, indent=2), encoding="utf-8"
+    )
+
+    bench: dict[str, Any] = {
+        "task_id": task_id,
+        "env": task_id.split("_scene")[0],
+        "steps": n,
+        "max_steps": max_steps,
+        "effective_max_steps": max_steps,
+        "step_budget_multiplier": 1.0,
+        "genuine_min_steps": 20,
+        "success": native_success,
+        "achieved_success": native_success,
+        "achieved_success_at_1x": native_success,
+        "first_success_step_at_1x": 50 if native_success else None,
+        "genuine": native_success,
+        "first_success_step": 50 if native_success else None,
+        "upright": True,
+        "final_pelvis_z": 0.74,
+        "final_upright_cos": 0.99,
+    }
+    if final_tail_metrics is not None:
+        bench["final_tail_metrics"] = final_tail_metrics
+    (ep_dir / "benchmark_result.json").write_text(json.dumps(bench, indent=2), encoding="utf-8")
+
+    from harness.verifier import REQUIRED_PROVENANCE
+
+    prov = dict(REQUIRED_PROVENANCE)
+    ep_meta = {
+        "task_id": task_id,
+        "task_prompt": prompt,
+        "seed": 0,
+        "episode": 0,
+        "paused": True,
+        "model": "gpt-6.2-sol",
+        "max_calls": max_calls,
+        "calls_used": calls_used,
+        "finish_report": {"status": reported_status, "summary": "Completed task."},
+        "idle_stats": {
+            "idle_ticks": 0,
+            "idle_max_pelvis_drift_m": 0.0,
+            "idle_max_palm_drift_m": 0.0,
+            "idle_grip_drop": False,
+        },
+        **prov,
+    }
+    (ep_dir / "episode.json").write_text(json.dumps(ep_meta, indent=2), encoding="utf-8")
+
+    tdir = ep_dir / "turn_images"
+    tdir.mkdir(parents=True, exist_ok=True)
+    dummy_img = Image.fromarray(np.full((32, 32, 3), 120, dtype=np.uint8), mode="RGB")
+    dummy_img.save(tdir / "turn_001.jpg", format="JPEG")
+    dummy_img.save(tdir / "turn_002.jpg", format="JPEG")
+
+    turns = [
+        {
+            "turn_index": 1,
+            "op": "observe",
+            "request": {},
+            "response": {"status": "ok", "observation_id": "obs_0001", "task_prompt": prompt},
+            "image_rel_path": "turn_images/turn_001.jpg",
+            **prov,
+        },
+        {
+            "turn_index": 2,
+            "op": "execute",
+            "request": {"observation_id": "obs_0001", "command": {"wait_s": 0.5}},
+            "response": {"status": "ok", "observation": {"observation_id": "obs_0002", "task_prompt": prompt}},
+            "image_rel_path": "turn_images/turn_002.jpg",
+            **prov,
+        },
+        {
+            "turn_index": 3,
+            "op": "finish",
+            "request": {"status": reported_status, "summary": "done"},
+            "response": {"status": "ok", "finished": True},
+            "image_rel_path": None,
+            **prov,
+        },
+    ]
+    with (ep_dir / "agent_turns.jsonl").open("w", encoding="utf-8") as f:
+        for row in turns:
+            f.write(json.dumps(row) + "\n")
+
+    if cached_judge is not None:
+        from harness.semantic_judge import compute_judge_cache_fingerprint
+
+        montage_p = ep_dir / "audit_keyframes.jpg"
+        if not montage_p.is_file():
+            dummy_img.save(montage_p, format="JPEG")
+        cj = dict(cached_judge)
+        if "cache_fingerprint" not in cj and str(cj.get("status", "")).lower() in ("ok", "evaluated"):
+            fp, msha = compute_judge_cache_fingerprint(
+                prompt or task_id,
+                montage_p,
+                model=str(cj.get("model", "gpt-6.1-sol")),
+                reasoning_effort=str(cj.get("reasoning_effort", "high")),
+            )
+            cj["cache_fingerprint"] = fp
+            cj["montage_sha256"] = msha
+            cj.setdefault("task_prompt", prompt or task_id)
+        (ep_dir / "semantic_judge.json").write_text(
+            json.dumps(cj, indent=2), encoding="utf-8"
+        )
+    return ep_dir
+
+
+def test_wave0_sibling_fridge_door_semantic_pass_and_fail_closed(tmp_path: Path) -> None:
+    """Sibling fridge door open: V1=False, physics_functional_ok=True, PASS w/ judge PASS, fail-closed w/o judge."""
+    from harness.verifier import verify_episode
+
+    left_j = "refrigerator_14a808d19515703c7e4cc20a5049143a_1_6_0_Mesh93c90bee1_3"
+    right_j = "refrigerator_14a808d19515703c7e4cc20a5049143a_1_8_0_Mesh823b96661_4"
+    scene_init = {
+        "task_id": "IThorKitchenOpenFridge_scene13",
+        "env": "IThorKitchenOpenFridge",
+        "is_navigation_only": False,
+        "target_joint": left_j,
+        "target_disp_is_angular": True,
+        "target_body_names": ["refrigerator_14a808d19515703c7e4cc20a5049143a_1_6_0"],
+        "target_geom_names": ["fridge_left_g0"],
+        "dest_body_names": [],
+        "dest_geom_names": [],
+        "target_fixture_joints": {
+            left_j: {"qpos": 0.0, "range": [0.0, 1.57], "jnt_type": "hinge"},
+            right_j: {"qpos": 0.0, "range": [-1.57, 0.0], "jnt_type": "hinge"},
+        },
+        "articulated_joints": {left_j: 0.0, right_j: 0.0},
+    }
+    scene_final = {
+        **scene_init,
+        "target_fixture_joints": {
+            left_j: {"qpos": 0.0, "range": [0.0, 1.57], "jnt_type": "hinge"},
+            right_j: {"qpos": -0.65, "range": [-1.57, 0.0], "jnt_type": "hinge"},
+        },
+        "articulated_joints": {left_j: 0.0, right_j: -0.65},
+    }
+    h_obj = np.zeros(100, dtype=np.bool_)  # left door untouched
+    h_sem = np.zeros(100, dtype=np.bool_)
+    h_sem[25:55] = True  # right door touched via semantic target geoms
+    tail_metrics = {
+        "tail_max_target_speed_mps": 0.01,
+        "final_target_on_floor": False,
+        "final_receptacle_upright_cos": None,
+        "final_hand_target_contact": False,
+        "peak_fixture_joint_qpos": {left_j: 0.0, right_j: 0.68},
+    }
+
+    # 1. Fail-closed when VLM judge skipped
+    ep_skip = _write_wave0_episode(
+        tmp_path / "fridge_skip",
+        task_id="IThorKitchenOpenFridge_scene13",
+        prompt="open the fridge door in front of you",
+        scene_init=scene_init,
+        scene_final=scene_final,
+        native_success=False,
+        hand_object_contact=h_obj,
+        hand_semantic_contact=h_sem,
+        target_disp_m=np.zeros(100, dtype=np.float32),
+        final_tail_metrics=tail_metrics,
+        cached_judge=None,
+    )
+    v_skip = verify_episode(ep_skip, run_vlm_judge=False)
+    assert v_skip["V1"]["passed"] is False
+    assert v_skip["V1_semantic"]["physics_functional_ok"] is True
+    assert v_skip["V1_semantic"]["final_stable_ok"] is True
+    assert v_skip["V1_semantic"]["vlm_status"] == "skipped"
+    assert v_skip["V1_semantic"]["passed"] is False
+    assert v_skip["passed_semantic_eval"] is False
+
+    # 2. Fail-closed when VLM judge returns FAIL
+    ep_fail = _write_wave0_episode(
+        tmp_path / "fridge_vlm_fail",
+        task_id="IThorKitchenOpenFridge_scene13",
+        prompt="open the fridge door in front of you",
+        scene_init=scene_init,
+        scene_final=scene_final,
+        native_success=False,
+        hand_object_contact=h_obj,
+        hand_semantic_contact=h_sem,
+        target_disp_m=np.zeros(100, dtype=np.float32),
+        final_tail_metrics=tail_metrics,
+        cached_judge={
+            "status": "evaluated",
+            "verdict": "FAIL",
+            "confidence": 0.9,
+            "reason": "Door barely ajar",
+            "observed_subtask": "touched fridge",
+            "hindsight_label": "",
+        },
+    )
+    v_fail = verify_episode(ep_fail)
+    assert v_fail["V1_semantic"]["passed"] is False
+    assert v_fail["passed_semantic_eval"] is False
+
+    # 3. PASS when VLM judge returns PASS (while native V1 stays False!)
+    sem_disp = np.zeros(100, dtype=np.float32)
+    sem_disp[28:] = np.linspace(0.05, 0.65, 72, dtype=np.float32)
+    ep_pass = _write_wave0_episode(
+        tmp_path / "fridge_pass",
+        task_id="IThorKitchenOpenFridge_scene13",
+        prompt="open the fridge door in front of you",
+        scene_init=scene_init,
+        scene_final=scene_final,
+        native_success=False,
+        hand_object_contact=h_obj,
+        hand_semantic_contact=h_sem,
+        target_disp_m=np.zeros(100, dtype=np.float32),
+        semantic_target_disp_m=sem_disp,
+        final_tail_metrics=tail_metrics,
+        cached_judge={
+            "status": "evaluated",
+            "verdict": "PASS",
+            "confidence": 0.95,
+            "reason": "Right fridge door clearly opened and stable.",
+            "observed_subtask": "opened right fridge door",
+            "hindsight_label": "",
+        },
+    )
+    v_pass = verify_episode(ep_pass)
+    assert v_pass["V1"]["passed"] is False
+    assert v_pass["passed_eval"] is False
+    assert v_pass["V1_semantic"]["physics_functional_ok"] is True
+    assert v_pass["V1_semantic"]["final_stable_ok"] is True
+    assert v_pass["V1_semantic"]["passed"] is True
+    assert v_pass["V2_semantic"]["passed"] is True
+    assert v_pass["V4_semantic"]["passed"] is True
+    assert v_pass["passed_semantic_eval"] is True
+    assert v_pass["passed_semantic_sft"] is True
+    assert v_pass["V_quality"]["tier"] == "Tier-A"
+
+
+def test_wave0_adversarial_counterexamples_rejected(tmp_path: Path) -> None:
+    """Reject mid-air drop, knocked-off-desk, tilted receptacle, and untouched target even if VLM says PASS."""
+    from harness.verifier import verify_episode
+
+    pass_judge = {
+        "status": "evaluated",
+        "verdict": "PASS",
+        "confidence": 0.99,
+        "reason": "mocked pass",
+        "observed_subtask": "placed can",
+        "hindsight_label": "",
+    }
+    base_init = {
+        "task_id": "IThorBedroomApproachDeskAndPutCanInBasket_scene329",
+        "env": "IThorBedroomApproachDeskAndPutCanInBasket",
+        "is_navigation_only": False,
+        "target_joint": None,
+        "target_disp_is_angular": False,
+        "target_body_names": ["item_main"],
+        "dest_body_names": ["receptacle_main"],
+        "task_objects": {
+            "item": {
+                "role": "source",
+                "body_name": "item_main",
+                "pos_w": [-0.15, 0.63, 0.68],
+                "quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "upright_cos": 1.0,
+                "on_floor": False,
+            },
+            "receptacle": {
+                "role": "receptacle",
+                "body_name": "receptacle_main",
+                "pos_w": [-0.39, 0.63, 0.62],
+                "quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "upright_cos": 1.0,
+                "on_floor": False,
+            },
+        },
+    }
+    good_final = {
+        **base_init,
+        "task_objects": {
+            "item": {
+                "role": "source",
+                "body_name": "item_main",
+                "pos_w": [-0.38, 0.64, 0.66],
+                "quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "upright_cos": 1.0,
+                "on_floor": False,
+            },
+            "receptacle": {
+                "role": "receptacle",
+                "body_name": "receptacle_main",
+                "pos_w": [-0.39, 0.63, 0.62],
+                "quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "upright_cos": 1.0,
+                "on_floor": False,
+            },
+        },
+    }
+    h_contact = np.zeros(100, dtype=np.bool_)
+    h_contact[25:50] = True
+
+    # 1. Mid-air high-speed drop (tail speed = 0.45 m/s >= 0.08 m/s)
+    ep_midair = _write_wave0_episode(
+        tmp_path / "adv_midair",
+        task_id="IThorBedroomApproachDeskAndPutCanInBasket_scene329",
+        prompt="walk to the desk and put the can in the basket",
+        scene_init=base_init,
+        scene_final=good_final,
+        hand_object_contact=h_contact,
+        final_tail_metrics={
+            "tail_max_target_speed_mps": 0.45,
+            "final_target_on_floor": False,
+            "final_receptacle_upright_cos": 0.99,
+            "final_hand_target_contact": False,
+            "peak_fixture_joint_qpos": {},
+        },
+        cached_judge=pass_judge,
+    )
+    v_midair = verify_episode(ep_midair)
+    assert v_midair["V1_semantic"]["final_stable_ok"] is False
+    assert v_midair["V1_semantic"]["passed"] is False
+
+    # 2. Knocked off desk onto floor
+    floor_final = json.loads(json.dumps(good_final))
+    floor_final["task_objects"]["item"]["pos_w"] = [-0.38, 0.64, 0.04]
+    floor_final["task_objects"]["item"]["on_floor"] = True
+    ep_floor = _write_wave0_episode(
+        tmp_path / "adv_floor",
+        task_id="IThorBedroomApproachDeskAndPutCanInBasket_scene329",
+        prompt="walk to the desk and put the can in the basket",
+        scene_init=base_init,
+        scene_final=floor_final,
+        hand_object_contact=h_contact,
+        final_tail_metrics={
+            "tail_max_target_speed_mps": 0.01,
+            "final_target_on_floor": True,
+            "final_receptacle_upright_cos": 0.99,
+            "final_hand_target_contact": False,
+            "peak_fixture_joint_qpos": {},
+        },
+        cached_judge=pass_judge,
+    )
+    v_floor = verify_episode(ep_floor)
+    assert v_floor["V1_semantic"]["final_stable_ok"] is False
+    assert v_floor["V1_semantic"]["physics_functional_ok"] is False
+    assert v_floor["V1_semantic"]["passed"] is False
+
+    # 3. Tilted receptacle (upright_cos = 0.50 < 0.85)
+    tilt_final = json.loads(json.dumps(good_final))
+    tilt_final["task_objects"]["receptacle"]["upright_cos"] = 0.50
+    ep_tilt = _write_wave0_episode(
+        tmp_path / "adv_tilt",
+        task_id="IThorBedroomApproachDeskAndPutCanInBasket_scene329",
+        prompt="walk to the desk and put the can in the basket",
+        scene_init=base_init,
+        scene_final=tilt_final,
+        hand_object_contact=h_contact,
+        final_tail_metrics={
+            "tail_max_target_speed_mps": 0.01,
+            "final_target_on_floor": False,
+            "final_receptacle_upright_cos": 0.50,
+            "final_hand_target_contact": False,
+            "peak_fixture_joint_qpos": {},
+        },
+        cached_judge=pass_judge,
+    )
+    v_tilt = verify_episode(ep_tilt)
+    assert v_tilt["V1_semantic"]["final_stable_ok"] is False
+    assert v_tilt["V1_semantic"]["physics_functional_ok"] is False
+    assert v_tilt["V1_semantic"]["passed"] is False
+
+    # 4. Wrong / untouched object (0 contact ticks + zero displacement)
+    ep_untouched = _write_wave0_episode(
+        tmp_path / "adv_untouched",
+        task_id="IThorBedroomApproachDeskAndPutCanInBasket_scene329",
+        prompt="walk to the desk and put the can in the basket",
+        scene_init=base_init,
+        scene_final=base_init,
+        hand_object_contact=np.zeros(100, dtype=np.bool_),
+        hand_semantic_contact=np.zeros(100, dtype=np.bool_),
+        target_disp_m=np.zeros(100, dtype=np.float32),
+        final_tail_metrics={
+            "tail_max_target_speed_mps": 0.0,
+            "final_target_on_floor": False,
+            "final_receptacle_upright_cos": 1.0,
+            "final_hand_target_contact": False,
+            "peak_fixture_joint_qpos": {},
+        },
+        cached_judge=pass_judge,
+    )
+    v_untouched = verify_episode(ep_untouched)
+    assert v_untouched["V1_semantic"]["physics_functional_ok"] is False
+    assert v_untouched["V2_semantic"]["passed"] is False
+    assert v_untouched["passed_semantic_eval"] is False
+
+
+def test_wave0_hindsight_segregation_and_export_modes(tmp_path: Path) -> None:
+    """Hindsight-admitted failed episode is EXCLUDED from semantic export and INCLUDED in hindsight export (0 leaks)."""
+    from harness.verifier import audit_rua_export, export_rua_sft, verify_episode
+
+    scene_init = {
+        "task_id": "IThorKitchenOpenDrawerTakeApple_scene13",
+        "env": "IThorKitchenOpenDrawerTakeApple",
+        "is_navigation_only": False,
+        "target_joint": "drawer_008c0c0a7bc73471bf35f5fb3a98c586_1_1_0_joint_0",
+        "target_disp_is_angular": False,
+        "target_body_names": ["drawer_008c0c0a7bc73471bf35f5fb3a98c586_1_1_0"],
+        "dest_body_names": [],
+        "target_fixture_joints": {
+            "drawer_008c0c0a7bc73471bf35f5fb3a98c586_1_1_0_joint_0": {
+                "qpos": 0.0,
+                "range": [0.0, 0.35],
+                "jnt_type": "slide",
+            }
+        },
+        "task_objects": {
+            "apple": {
+                "role": "source",
+                "body_name": "apple_main",
+                "pos_w": [0.5, 0.2, 0.72],
+                "quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "upright_cos": 1.0,
+                "on_floor": False,
+            }
+        },
+    }
+    # Drawer opened cleanly, but apple was NOT taken out -> main task FAIL, hindsight subtask PASS!
+    scene_final_hs = json.loads(json.dumps(scene_init))
+    scene_final_hs["target_fixture_joints"][
+        "drawer_008c0c0a7bc73471bf35f5fb3a98c586_1_1_0_joint_0"
+    ]["qpos"] = 0.22
+    h_contact = np.zeros(100, dtype=np.bool_)
+    h_contact[25:55] = True
+
+    ep_hs = _write_wave0_episode(
+        tmp_path / "ep_hindsight_only",
+        task_id="IThorKitchenOpenDrawerTakeApple_scene13",
+        prompt="open the drawer, take out the apple, and place it on the table",
+        scene_init=scene_init,
+        scene_final=scene_final_hs,
+        native_success=False,
+        reported_status="failed",
+        hand_object_contact=h_contact,
+        hand_semantic_contact=h_contact,
+        final_tail_metrics={
+            "tail_max_target_speed_mps": 0.01,
+            "final_target_on_floor": False,
+            "final_receptacle_upright_cos": None,
+            "final_hand_target_contact": False,
+            "peak_fixture_joint_qpos": {
+                "drawer_008c0c0a7bc73471bf35f5fb3a98c586_1_1_0_joint_0": 0.22
+            },
+        },
+        cached_judge={
+            "status": "evaluated",
+            "verdict": "FAIL",
+            "confidence": 0.92,
+            "reason": "Drawer opened cleanly but apple remained inside.",
+            "observed_subtask": "opened the kitchen drawer",
+            "hindsight_label": "open the kitchen drawer",
+        },
+    )
+
+    # Also create a genuine semantic-passing episode
+    scene_final_ok = json.loads(json.dumps(scene_final_hs))
+    scene_final_ok["task_objects"]["apple"]["pos_w"] = [0.25, 0.15, 0.85]
+    ep_sem_ok = _write_wave0_episode(
+        tmp_path / "ep_semantic_ok",
+        task_id="IThorKitchenOpenDrawerTakeApple_scene13",
+        prompt="open the drawer, take out the apple, and place it on the table",
+        scene_init=scene_init,
+        scene_final=scene_final_ok,
+        native_success=False,
+        reported_status="success",
+        hand_object_contact=h_contact,
+        hand_semantic_contact=h_contact,
+        final_tail_metrics={
+            "tail_max_target_speed_mps": 0.01,
+            "final_target_on_floor": False,
+            "final_receptacle_upright_cos": None,
+            "final_hand_target_contact": False,
+            "peak_fixture_joint_qpos": {
+                "drawer_008c0c0a7bc73471bf35f5fb3a98c586_1_1_0_joint_0": 0.22
+            },
+        },
+        cached_judge={
+            "status": "evaluated",
+            "verdict": "PASS",
+            "confidence": 0.95,
+            "reason": "Drawer opened and apple placed on table stably.",
+            "observed_subtask": "opened drawer and placed apple on table",
+            "hindsight_label": "",
+        },
+    )
+
+    v_hs = verify_episode(ep_hs)
+    assert v_hs["passed_semantic_sft"] is False
+    assert v_hs["hindsight_subtask"]["admitted"] is True
+    assert v_hs["hindsight_subtask"]["hindsight_label"] == "open the kitchen drawer"
+
+    v_ok = verify_episode(ep_sem_ok)
+    assert v_ok["passed_semantic_sft"] is True
+    assert v_ok["hindsight_subtask"]["admitted"] is False
+
+    # Semantic export includes ONLY ep_sem_ok (excludes ep_hs!)
+    sem_out = tmp_path / "exports" / "semantic.jsonl"
+    res_sem = export_rua_sft([ep_hs, ep_sem_ok], sem_out, mode="semantic")
+    assert res_sem["exported_count"] == 1
+    assert res_sem["audit"]["passed"] is True
+    assert len(res_sem["audit"]["violations"]) == 0
+    sem_rec = json.loads(sem_out.read_text(encoding="utf-8").strip())
+    assert sem_rec["episode_uid"] == "ep_semantic_ok"
+    assert sem_rec["quality_tier"] == "Tier-A"
+    assert audit_rua_export(sem_out)["passed"] is True
+
+    # Hindsight export includes ONLY ep_hs (excludes ep_sem_ok!), relabeled cleanly with 0 leaks
+    hs_out = tmp_path / "exports" / "hindsight.jsonl"
+    res_hs = export_rua_sft([ep_hs, ep_sem_ok], hs_out, mode="hindsight")
+    assert res_hs["exported_count"] == 1
+    assert res_hs["audit"]["passed"] is True
+    assert len(res_hs["audit"]["violations"]) == 0
+    hs_rec = json.loads(hs_out.read_text(encoding="utf-8").strip())
+    assert hs_rec["episode_uid"] == "ep_hindsight_only"
+    assert hs_rec["prompt"] == "open the kitchen drawer"
+    assert hs_rec["original_prompt"] == "open the drawer, take out the apple, and place it on the table"
+    assert hs_rec["turns"][0]["response"]["task_prompt"] == "open the kitchen drawer"
+    assert audit_rua_export(hs_out)["passed"] is True
+
+
+def test_wave0_canary_leakage_quality_tiers_and_batch_resume(tmp_path: Path) -> None:
+    """Private tokens trigger V0/audit rejection; V_quality tiers & run-batch resume helper behave strictly."""
+    from harness.cli import should_skip_resume_episode
+    from harness.verifier import REQUIRED_PROVENANCE, audit_rua_export, verify_episode
+
+    # 1. Zero-leakage canary for new private tokens
+    for tok in ("audit_keyframes.jpg", "semantic_judge", "V1_semantic", "hindsight_subtask"):
+        ep_leak = _write_synthetic_episode(
+            tmp_path / f"leak_{tok.replace('.', '_')}",
+            poison_turn_text=f"saw {tok} inside private state",
+        )
+        v_leak = verify_episode(ep_leak)
+        assert v_leak["V0"]["passed"] is False, f"V0 failed to reject {tok}"
+
+        bad_jsonl = tmp_path / f"bad_{tok.replace('.', '_')}.jsonl"
+        bad_jsonl.write_text(
+            json.dumps({"provenance": dict(REQUIRED_PROVENANCE), "note": tok}) + "\n",
+            encoding="utf-8",
+        )
+        aud = audit_rua_export(bad_jsonl)
+        assert aud["passed"] is False, f"audit_rua_export failed to reject {tok}"
+
+    # 2. V_quality Tier-A / Tier-B / reject classification
+    scene_dummy = {
+        "task_id": "IThorKitchenLiftEggplant_scene13",
+        "env": "IThorKitchenLiftEggplant",
+        "is_navigation_only": False,
+        "target_joint": None,
+        "target_disp_is_angular": False,
+        "target_body_names": ["eggplant_main"],
+        "dest_body_names": [],
+    }
+    # Tier-A: active_dead_time_ratio <= 0.50, pure_exec_ratio <= 1.25 (100/500 = 0.2)
+    ep_a = _write_wave0_episode(
+        tmp_path / "tier_a",
+        task_id="IThorKitchenLiftEggplant_scene13",
+        prompt="lift the eggplant",
+        scene_init=scene_dummy,
+        scene_final=scene_dummy,
+        n_ticks=100,
+        max_steps=500,
+        dead_time_static=False,
+    )
+    assert verify_episode(ep_a)["V_quality"]["tier"] == "Tier-A"
+    assert verify_episode(ep_a)["V_quality"]["passed"] is True
+
+    # Tier-B: pure_exec_ratio = 2.0 (400/200), low dead time
+    ep_b = _write_wave0_episode(
+        tmp_path / "tier_b",
+        task_id="IThorKitchenLiftEggplant_scene13",
+        prompt="lift the eggplant",
+        scene_init=scene_dummy,
+        scene_final=scene_dummy,
+        n_ticks=400,
+        max_steps=200,
+        dead_time_static=False,
+    )
+    vq_b = verify_episode(ep_b)["V_quality"]
+    assert vq_b["tier"] == "Tier-B" and vq_b["passed"] is True
+
+    # Reject: high dead time (100% static)
+    ep_rej = _write_wave0_episode(
+        tmp_path / "tier_rej",
+        task_id="IThorKitchenLiftEggplant_scene13",
+        prompt="lift the eggplant",
+        scene_init=scene_dummy,
+        scene_final=scene_dummy,
+        n_ticks=100,
+        max_steps=500,
+        dead_time_static=True,
+    )
+    vq_r = verify_episode(ep_rej)["V_quality"]
+    assert vq_r["tier"] == "reject" and vq_r["passed"] is False
+
+    # 3. run-batch resume helper: skips only clean completed episode.json + valid V0 (+ judge if requested)
+    ep_res = tmp_path / "resume_case"
+    ep_res.mkdir()
+    assert should_skip_resume_episode(ep_res, require_vlm_judge=False) is False
+
+    (ep_res / "episode.json").write_text(
+        json.dumps(
+            {
+                "codex_returncode": 0,
+                "codex_error": None,
+                "calls_used": 6,
+                "max_calls": 20,
+                "finish_report": {"status": "success", "summary": "done"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # V0 passed, VLM skipped -> skip when judge NOT required, re-run when judge IS required
+    (ep_res / "verdict.json").write_text(
+        json.dumps(
+            {
+                "V0": {"passed": True},
+                "V1_semantic": {"vlm_status": "skipped", "vlm_verdict": None},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert should_skip_resume_episode(ep_res, require_vlm_judge=False) is True
+    assert should_skip_resume_episode(ep_res, require_vlm_judge=True) is False
+
+    # V0 passed + VLM evaluated -> skip even when judge IS required
+    (ep_res / "verdict.json").write_text(
+        json.dumps(
+            {
+                "V0": {"passed": True},
+                "V1_semantic": {"vlm_status": "evaluated", "vlm_verdict": "PASS"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert should_skip_resume_episode(ep_res, require_vlm_judge=True) is True
+
+    # V0 failed -> never skip!
+    (ep_res / "verdict.json").write_text(
+        json.dumps(
+            {
+                "V0": {"passed": False},
+                "V1_semantic": {"vlm_status": "evaluated", "vlm_verdict": "PASS"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert should_skip_resume_episode(ep_res, require_vlm_judge=False) is False
+    assert should_skip_resume_episode(ep_res, require_vlm_judge=True) is False
+
+
+def test_p1_1_stdin_devnull_on_codex_and_judge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1 #1: Both run_codex_episode and run_blind_vlm_judge MUST pass stdin=subprocess.DEVNULL."""
+    import subprocess
+    from PIL import Image
+
+    import harness.broker as broker_mod
+    import harness.semantic_judge as sj_mod
+
+    # 1. Verify run_blind_vlm_judge passes stdin=subprocess.DEVNULL
+    montage = tmp_path / "audit_keyframes.jpg"
+    Image.fromarray(np.full((64, 64, 3), 100, dtype=np.uint8), mode="RGB").save(montage, format="JPEG")
+    judge_calls: list[dict[str, Any]] = []
+
+    def _fake_judge_run(cmd, **kwargs):
+        judge_calls.append({"cmd": cmd, "kwargs": kwargs})
+        out_idx = cmd.index("-o") + 1
+        Path(cmd[out_idx]).write_text(
+            json.dumps(
+                {
+                    "verdict": "PASS",
+                    "confidence": 0.91,
+                    "reason": "Clean completion.",
+                    "observed_subtask": "opened drawer",
+                    "hindsight_label": "",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(sj_mod.subprocess, "run", _fake_judge_run)
+    jres = sj_mod.run_blind_vlm_judge(montage, "open the drawer")
+    assert len(judge_calls) == 1
+    assert judge_calls[0]["kwargs"].get("stdin") == subprocess.DEVNULL
+    assert jres["status"] == "ok"
+    assert jres["verdict"] == "PASS"
+    assert isinstance(jres.get("cache_fingerprint"), str) and len(jres["cache_fingerprint"]) == 64
+    assert isinstance(jres.get("montage_sha256"), str) and len(jres["montage_sha256"]) == 64
+
+    # 2. Verify run_codex_episode passes stdin=subprocess.DEVNULL
+    import harness.session as sess_mod
+
+    class _MockSession:
+        def __init__(self, *args, **kwargs):
+            self.task_prompt = "open the drawer"
+
+        def get_idle_stats(self):
+            return {"idle_ticks": 0}
+
+        def close(self):
+            return {"success": False}
+
+    codex_calls: list[dict[str, Any]] = []
+
+    def _fake_codex_run(cmd, **kwargs):
+        codex_calls.append({"cmd": cmd, "kwargs": kwargs})
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(sess_mod, "HarnessSession", _MockSession)
+    monkeypatch.setattr(broker_mod.subprocess, "run", _fake_codex_run)
+    ep_meta = broker_mod.run_codex_episode("EmptyEnv", tmp_path / "codex_ep")
+    assert len(codex_calls) == 1
+    assert codex_calls[0]["kwargs"].get("stdin") == subprocess.DEVNULL
+    assert ep_meta["codex_returncode"] == 0
+
+
+def test_p1_2_atomic_staging_and_fingerprinted_judge_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 #2: Failed run-batch retry never reports previous-attempt success; stale judge cache invalidated."""
+    import argparse
+    import subprocess
+    from PIL import Image
+
+    import harness.cli as cli_mod
+    from harness.semantic_judge import compute_judge_cache_fingerprint
+    from harness.verifier import verify_episode
+
+    # 1. Pre-seed ep_dir with previous-attempt PASS, then simulate failed retry in run-batch
+    out_root = tmp_path / "batch_out"
+    prev_ep = out_root / "IThorKitchenOpenDrawer_scene13_ep000"
+    prev_ep.mkdir(parents=True)
+    (prev_ep / "verdict.json").write_text(
+        json.dumps(
+            {
+                "passed_eval": True,
+                "passed_rua_sft": True,
+                "passed_semantic_eval": True,
+                "passed_semantic_sft": True,
+                "V0": {"passed": True},
+                "V3": {"passed": True, "fell": False},
+                "V_quality": {"tier": "Tier-A"},
+                "hindsight_subtask": {"admitted": False},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (prev_ep / "agent_turns.jsonl").write_text('{"turn_index": 1}\n', encoding="utf-8")
+
+    def _fail_retry(cmd, **kwargs):
+        assert kwargs.get("stdin") == subprocess.DEVNULL
+        rec_idx = cmd.index("--record-dir") + 1
+        st_dir = Path(cmd[rec_idx])
+        assert st_dir != prev_ep and ".staging_" in st_dir.name
+        # Simulate crash partway through (no verdict.json / episode.json)
+        (st_dir / "partial.tmp").write_text("boom", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="simulated crash")
+
+    monkeypatch.setattr(cli_mod.subprocess, "run", _fail_retry)
+    monkeypatch.setattr(cli_mod, "get_suite_tasks", lambda _s: ["IThorKitchenOpenDrawer_scene13"])
+
+    args = argparse.Namespace(
+        suite="wave1_anchor",
+        out_dir=str(out_root),
+        episodes=1,
+        seed=0,
+        workers=1,
+        step_budget_mult=2.0,
+        atomic_max_calls=20,
+        composite_max_calls=30,
+        model="gpt-6.2-sol",
+        reasoning_effort="medium",
+        wall_clock_budget_s=60.0,
+        unpaused=False,
+        record_video=False,
+        policy_yaml=str(cli_mod.DEFAULT_POLICY_YAML),
+        run_v5=False,
+        run_vlm_judge=False,
+        judge_model="gpt-6.1-sol",
+        judge_reasoning_effort="high",
+        resume=False,
+    )
+    cli_mod._cmd_run_batch(args)
+    summary = json.loads((out_root / "eval_summary.json").read_text(encoding="utf-8"))
+    row = summary["results"][0]
+    assert row["passed_eval"] is False
+    assert row["passed_semantic_eval"] is False
+    assert row["failure_mode"] == "subprocess_error"
+    assert not (prev_ep / "verdict.json").exists()
+    assert any(p.name.startswith(".failed_") for p in out_root.iterdir())
+
+    # 2. Fingerprinted judge cache invalidation on montage or prompt change
+    scene = {
+        "task_id": "IThorKitchenOpenDrawer_scene13",
+        "env": "IThorKitchenOpenDrawer",
+        "is_navigation_only": False,
+        "target_joint": "drawer_j0",
+        "target_disp_is_angular": False,
+        "target_body_names": ["drawer_body"],
+        "dest_body_names": [],
+        "target_fixture_joints": {"drawer_j0": {"qpos": 0.0, "range": [0.0, 0.35], "jnt_type": "slide"}},
+    }
+    scene_f = json.loads(json.dumps(scene))
+    scene_f["target_fixture_joints"]["drawer_j0"]["qpos"] = 0.25
+    h_c = np.zeros(100, dtype=np.bool_)
+    h_c[20:50] = True
+    ep_fp = _write_wave0_episode(
+        tmp_path / "fp_cache_ep",
+        task_id="IThorKitchenOpenDrawer_scene13",
+        prompt="open the drawer",
+        scene_init=scene,
+        scene_final=scene_f,
+        hand_object_contact=h_c,
+        hand_semantic_contact=h_c,
+        final_tail_metrics={"tail_max_target_speed_mps": 0.01, "peak_fixture_joint_qpos": {"drawer_j0": 0.25}},
+    )
+    montage_p = ep_fp / "audit_keyframes.jpg"
+    Image.fromarray(np.full((32, 32, 3), 50, dtype=np.uint8), mode="RGB").save(montage_p, format="JPEG")
+    fp, msha = compute_judge_cache_fingerprint(
+        "open the drawer", montage_p, model="gpt-6.1-sol", reasoning_effort="high"
+    )
+    (ep_fp / "semantic_judge.json").write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "verdict": "PASS",
+                "confidence": 0.95,
+                "reason": "Drawer open.",
+                "observed_subtask": "opened drawer",
+                "hindsight_label": "",
+                "cache_fingerprint": fp,
+                "montage_sha256": msha,
+                "task_prompt": "open the drawer",
+            }
+        ),
+        encoding="utf-8",
+    )
+    v_hit = verify_episode(ep_fp, write_verdict=False)
+    assert v_hit["V1_semantic"]["vlm_status"] == "cached"
+    assert v_hit["V1_semantic"]["passed"] is True
+
+    # Mutate montage image -> cache MUST invalidate
+    Image.fromarray(np.full((32, 32, 3), 210, dtype=np.uint8), mode="RGB").save(montage_p, format="JPEG")
+    v_stale_img = verify_episode(ep_fp, write_verdict=False)
+    assert v_stale_img["V1_semantic"]["vlm_status"] == "skipped"
+    assert v_stale_img["V1_semantic"]["passed"] is False
+
+    # Restore montage image, mutate prompt -> cache MUST invalidate
+    Image.fromarray(np.full((32, 32, 3), 50, dtype=np.uint8), mode="RGB").save(montage_p, format="JPEG")
+    ep_meta = json.loads((ep_fp / "episode.json").read_text(encoding="utf-8"))
+    ep_meta["task_prompt"] = "close the drawer"
+    (ep_fp / "episode.json").write_text(json.dumps(ep_meta), encoding="utf-8")
+    v_stale_prompt = verify_episode(ep_fp, write_verdict=False)
+    assert v_stale_prompt["V1_semantic"]["vlm_status"] == "skipped"
+    assert v_stale_prompt["V1_semantic"]["passed"] is False
+
+
+def test_p1_3_strict_resume_and_never_cache_judge_error(tmp_path: Path) -> None:
+    """P1 #3: Timed-out/incomplete episodes & status='error' cached judges MUST NOT be skipped or treated as cached."""
+    from harness.cli import should_skip_resume_episode
+    from harness.verifier import verify_episode
+
+    # 1. verify_episode NEVER treats cached status="error" as cached PASS/FAIL
+    scene = {
+        "task_id": "IThorKitchenOpenDrawer_scene13",
+        "env": "IThorKitchenOpenDrawer",
+        "is_navigation_only": False,
+        "target_joint": "drawer_j0",
+        "target_disp_is_angular": False,
+        "target_body_names": ["drawer_body"],
+        "dest_body_names": [],
+        "target_fixture_joints": {"drawer_j0": {"qpos": 0.0, "range": [0.0, 0.35], "jnt_type": "slide"}},
+    }
+    scene_f = json.loads(json.dumps(scene))
+    scene_f["target_fixture_joints"]["drawer_j0"]["qpos"] = 0.25
+    h_c = np.zeros(100, dtype=np.bool_)
+    h_c[20:50] = True
+    ep_err_judge = _write_wave0_episode(
+        tmp_path / "err_judge_ep",
+        task_id="IThorKitchenOpenDrawer_scene13",
+        prompt="open the drawer",
+        scene_init=scene,
+        scene_final=scene_f,
+        hand_object_contact=h_c,
+        hand_semantic_contact=h_c,
+        final_tail_metrics={"tail_max_target_speed_mps": 0.01, "peak_fixture_joint_qpos": {"drawer_j0": 0.25}},
+        cached_judge={
+            "status": "error",
+            "verdict": "PASS",
+            "confidence": 0.99,
+            "reason": "Judge timed out",
+        },
+    )
+    v_err = verify_episode(ep_err_judge, run_vlm_judge=False)
+    assert v_err["V1_semantic"]["vlm_status"] == "error"
+    assert v_err["V1_semantic"]["vlm_verdict"] is None
+    assert v_err["V1_semantic"]["passed"] is False
+
+    # 2. should_skip_resume_episode strict checks
+    ep_dir = tmp_path / "resume_strict"
+    ep_dir.mkdir()
+    (ep_dir / "verdict.json").write_text(
+        json.dumps({"V0": {"passed": True}, "V1_semantic": {"vlm_status": "ok", "vlm_verdict": "PASS"}}),
+        encoding="utf-8",
+    )
+    # Missing episode.json -> False
+    assert should_skip_resume_episode(ep_dir, require_vlm_judge=False) is False
+
+    # Timed-out / non-zero returncode -> False
+    (ep_dir / "episode.json").write_text(
+        json.dumps(
+            {
+                "codex_returncode": 1,
+                "codex_error": "TimeoutExpired",
+                "calls_used": 5,
+                "max_calls": 20,
+                "finish_report": {"status": "failed"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert should_skip_resume_episode(ep_dir, require_vlm_judge=False) is False
+
+    # rc=0, no error, but NO finish_report and neither step nor call budget exhausted -> False
+    (ep_dir / "episode.json").write_text(
+        json.dumps(
+            {
+                "codex_returncode": 0,
+                "codex_error": None,
+                "calls_used": 4,
+                "max_calls": 20,
+                "finish_report": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ep_dir / "benchmark_result.json").write_text(
+        json.dumps({"steps": 100, "max_steps": 500, "effective_max_steps": 1000}),
+        encoding="utf-8",
+    )
+    assert should_skip_resume_episode(ep_dir, require_vlm_judge=False) is False
+
+    # Clean termination via call budget exhaustion -> True
+    (ep_dir / "episode.json").write_text(
+        json.dumps(
+            {
+                "codex_returncode": 0,
+                "codex_error": "",
+                "calls_used": 20,
+                "max_calls": 20,
+                "finish_report": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert should_skip_resume_episode(ep_dir, require_vlm_judge=True) is True
+
+    # Cached judge error in verdict -> False when require_vlm_judge=True
+    (ep_dir / "verdict.json").write_text(
+        json.dumps({"V0": {"passed": True}, "V1_semantic": {"vlm_status": "error", "vlm_verdict": None}}),
+        encoding="utf-8",
+    )
+    assert should_skip_resume_episode(ep_dir, require_vlm_judge=True) is False
+
+
+def test_p1_4_role_separation_and_holodeck_placemat(tmp_path: Path) -> None:
+    """P1 #4: Stationary placemat/support is classified as receptacle, never fails source min_disp."""
+    from harness.env_adapter import classify_task_object_roles
+    from harness.verifier import verify_episode
+
+    src, dst = classify_task_object_roles(
+        ["cup", "placemat"], "pick up the cup from the desk and place it on the placemat"
+    )
+    assert src == ["cup"] and dst == ["placemat"]
+
+    # Single-object lift task MUST keep basket as source
+    src_b, dst_b = classify_task_object_roles(["basket"], "lift the basket off the desk")
+    assert src_b == ["basket"] and dst_b == []
+
+    # Substring guard: 'tomato' must not match 'mat'
+    src_t, dst_t = classify_task_object_roles(["tomato", "plate"], "put the tomato on the plate")
+    assert src_t == ["tomato"] and dst_t == ["plate"]
+
+    # End-to-end HolodeckPlaceCupOnPlacemat (even if legacy task_objects forgot role='receptacle' on placemat)
+    scene_init = {
+        "task_id": "HolodeckPlaceCupOnPlacemat_scene117",
+        "env": "HolodeckPlaceCupOnPlacemat",
+        "is_navigation_only": False,
+        "target_joint": None,
+        "target_disp_is_angular": False,
+        "target_body_names": ["cup_main"],
+        "dest_body_names": ["placemat_main"],
+        "task_objects": {
+            "cup": {
+                "role": "source",
+                "body_name": "cup_main",
+                "pos_w": [0.10, 0.20, 0.78],
+                "quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "upright_cos": 1.0,
+                "on_floor": False,
+            },
+            "placemat": {
+                "role": "object",  # intentionally untagged to test semantic_judge role disambiguation too
+                "body_name": "placemat_main",
+                "pos_w": [0.40, 0.20, 0.75],
+                "quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "upright_cos": 1.0,
+                "on_floor": False,
+                "bbox_min_w": [0.25, 0.08, 0.74],
+                "bbox_max_w": [0.55, 0.32, 0.76],
+            },
+        },
+    }
+    scene_final = json.loads(json.dumps(scene_init))
+    # Cup placed cleanly on stationary placemat; placemat moved 0.0 m!
+    scene_final["task_objects"]["cup"]["pos_w"] = [0.39, 0.21, 0.79]
+    h_c = np.zeros(100, dtype=np.bool_)
+    h_c[20:55] = True
+    ep = _write_wave0_episode(
+        tmp_path / "placemat_ok",
+        task_id="HolodeckPlaceCupOnPlacemat_scene117",
+        prompt="pick up the cup from the desk and place it on the placemat",
+        scene_init=scene_init,
+        scene_final=scene_final,
+        hand_object_contact=h_c,
+        hand_semantic_contact=h_c,
+        cached_judge={"status": "ok", "verdict": "PASS", "confidence": 0.96, "reason": "Cup on placemat."},
+    )
+    v = verify_episode(ep)
+    assert v["V1_semantic"]["physics_functional_ok"] is True
+    assert v["V1_semantic"]["passed"] is True
+    assert v["passed_semantic_eval"] is True
+
+
+def test_p1_5_destination_containment_and_hybrid_progress(tmp_path: Path) -> None:
+    """P1 #5: Untouched apple beside basket fails; cup slid away from sink fails; hybrid requires both joint & dest."""
+    from harness.semantic_judge import evaluate_semantic_physics
+
+    # 1. Untouched apple beside basket (0.0 m disp, even though within 10 cm of basket XY) -> MUST FAIL
+    apple_init = {
+        "task_id": "IThorKitchenAppleIntoBox_scene13",
+        "env": "IThorKitchenAppleIntoBox",
+        "is_navigation_only": False,
+        "target_joint": None,
+        "target_disp_is_angular": False,
+        "task_objects": {
+            "apple": {
+                "role": "source",
+                "body_name": "apple_main",
+                "pos_w": [0.09, 0.0, 0.76],
+                "quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "upright_cos": 1.0,
+                "on_floor": False,
+            },
+            "basket": {
+                "role": "receptacle",
+                "body_name": "basket_main",
+                "pos_w": [0.0, 0.0, 0.75],
+                "quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "upright_cos": 1.0,
+                "on_floor": False,
+                "bbox_min_w": [-0.08, -0.08, 0.72],
+                "bbox_max_w": [0.08, 0.08, 0.84],
+            },
+        },
+    }
+    res_untouched = evaluate_semantic_physics(
+        {"task_prompt": "put the apple in the basket"},
+        {"final_pelvis_z": 0.74, "final_upright_cos": 0.99},
+        apple_init,
+        apple_init,
+        None,
+    )
+    assert res_untouched["physics_functional_ok"] is False
+
+    # 2. Cup slid 0.25 m AWAY from sink dest_regions -> MUST FAIL; moved INTO sink -> MUST PASS
+    sink_init = {
+        "task_id": "IThorKitchenCupToSink_scene13",
+        "env": "IThorKitchenCupToSink",
+        "is_navigation_only": False,
+        "target_joint": None,
+        "target_disp_is_angular": False,
+        "dest_regions": [
+            {"name": "sink_receptacle", "kind": "receptacle", "bbox_min_w": [0.50, -0.20, 0.70], "bbox_max_w": [0.90, 0.20, 0.90]}
+        ],
+        "task_objects": {
+            "cup": {
+                "role": "source",
+                "body_name": "cup_main",
+                "pos_w": [0.30, 0.0, 0.85],
+                "quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "upright_cos": 1.0,
+                "on_floor": False,
+            }
+        },
+    }
+    sink_away = json.loads(json.dumps(sink_init))
+    sink_away["task_objects"]["cup"]["pos_w"] = [0.05, 0.0, 0.85]  # slid away from sink
+    res_away = evaluate_semantic_physics(
+        {"task_prompt": "pick up the cup beside the sink and put it into the sink"},
+        {"final_pelvis_z": 0.74, "final_upright_cos": 0.99},
+        sink_init,
+        sink_away,
+        None,
+    )
+    assert res_away["physics_functional_ok"] is False
+
+    sink_inside = json.loads(json.dumps(sink_init))
+    sink_inside["task_objects"]["cup"]["pos_w"] = [0.70, 0.0, 0.76]  # inside sink XY & Z
+    res_inside = evaluate_semantic_physics(
+        {"task_prompt": "pick up the cup beside the sink and put it into the sink"},
+        {"final_pelvis_z": 0.74, "final_upright_cos": 0.99},
+        sink_init,
+        sink_inside,
+        None,
+    )
+    assert res_inside["physics_functional_ok"] is True
+
+    # Floating far above sink (z > dest_max_z + 0.20) -> MUST FAIL
+    sink_float = json.loads(json.dumps(sink_init))
+    sink_float["task_objects"]["cup"]["pos_w"] = [0.70, 0.0, 1.25]
+    res_float = evaluate_semantic_physics(
+        {"task_prompt": "pick up the cup beside the sink and put it into the sink"},
+        {"final_pelvis_z": 0.74, "final_upright_cos": 0.99},
+        sink_init,
+        sink_float,
+        None,
+    )
+    assert res_float["physics_functional_ok"] is False
+
+    # 3. Hybrid DrawerPnP: requires BOTH open-then-close AND apple inside drawer dest_region
+    dpnp_init = {
+        "task_id": "IThorKitchenDrawerPnP_scene13",
+        "env": "IThorKitchenDrawerPnP",
+        "is_navigation_only": False,
+        "target_joint": "drawer_j0",
+        "target_disp_is_angular": False,
+        "target_fixture_joints": {"drawer_j0": {"qpos": 0.0, "range": [0.0, 0.35], "jnt_type": "slide"}},
+        "dest_regions": [
+            {"name": "drawer_receptacle_region", "kind": "receptacle", "bbox_min_w": [0.40, -0.15, 0.65], "bbox_max_w": [0.75, 0.15, 0.80]}
+        ],
+        "task_objects": {
+            "apple": {
+                "role": "source",
+                "body_name": "apple_main",
+                "pos_w": [0.15, 0.25, 0.85],
+                "quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "upright_cos": 1.0,
+                "on_floor": False,
+            }
+        },
+    }
+    bench_oc = {
+        "final_pelvis_z": 0.74,
+        "final_upright_cos": 0.99,
+        "final_tail_metrics": {
+            "tail_max_target_speed_mps": 0.01,
+            "fixture_joint_extrema": {
+                "drawer_j0": {
+                    "init_q": 0.0,
+                    "min_q": 0.0,
+                    "min_q_step": 0,
+                    "max_q": 0.25,
+                    "max_q_step": 45,
+                    "final_q": 0.01,
+                    "final_step": 100,
+                }
+            },
+        },
+    }
+    dpnp_bumped = json.loads(json.dumps(dpnp_init))
+    dpnp_bumped["task_objects"]["apple"]["pos_w"] = [0.17, 0.25, 0.85]  # merely bumped 2 cm outside drawer
+    assert (
+        evaluate_semantic_physics(
+            {"task_prompt": "open the drawer in front of you, put the apple inside, then close the drawer"},
+            bench_oc,
+            dpnp_init,
+            dpnp_bumped,
+            None,
+        )["physics_functional_ok"]
+        is False
+    )
+
+    dpnp_ok = json.loads(json.dumps(dpnp_init))
+    dpnp_ok["task_objects"]["apple"]["pos_w"] = [0.55, 0.0, 0.72]  # inside drawer bbox
+    assert (
+        evaluate_semantic_physics(
+            {"task_prompt": "open the drawer in front of you, put the apple inside, then close the drawer"},
+            bench_oc,
+            dpnp_init,
+            dpnp_ok,
+            None,
+        )["physics_functional_ok"]
+        is True
+    )
+
+
+def test_p1_6_temporal_order_open_then_close_and_close_then_open() -> None:
+    """P1 #6: Enforce strict temporal order for open_then_close and close_then_open."""
+    from harness.semantic_judge import evaluate_semantic_physics
+
+    mw_init = {
+        "task_id": "IThorKitchenCloseThenOpenLowMicrowave_scene13",
+        "env": "IThorKitchenCloseThenOpenLowMicrowave",
+        "is_navigation_only": False,
+        "target_joint": "mw_door_j0",
+        "target_disp_is_angular": True,
+        "target_fixture_joints": {"mw_door_j0": {"qpos": 0.60, "range": [0.0, 1.57], "jnt_type": "hinge"}},
+    }
+    mw_farther_open = json.loads(json.dumps(mw_init))
+    mw_farther_open["target_fixture_joints"]["mw_door_j0"]["qpos"] = 1.10
+
+    # 1. CloseThenOpen without closing first (moved 0.60 -> 1.10 directly) -> MUST FAIL
+    bench_no_close = {
+        "final_pelvis_z": 0.74,
+        "final_upright_cos": 0.99,
+        "final_tail_metrics": {
+            "tail_max_target_speed_mps": 0.02,
+            "tail_is_angular": True,
+            "fixture_joint_extrema": {
+                "mw_door_j0": {
+                    "init_q": 0.60,
+                    "min_q": 0.60,
+                    "min_q_step": 0,
+                    "max_q": 1.10,
+                    "max_q_step": 80,
+                    "final_q": 1.10,
+                    "final_step": 100,
+                }
+            },
+        },
+    }
+    r_fail = evaluate_semantic_physics(
+        {"task_prompt": "crouch down, close the microwave on the low table, then open its door"},
+        bench_no_close,
+        mw_init,
+        mw_farther_open,
+        None,
+    )
+    assert r_fail["physics_functional_ok"] is False
+
+    # 2. CloseThenOpen with close at step 40 BEFORE open at step 90 -> MUST PASS
+    bench_close_first = {
+        "final_pelvis_z": 0.74,
+        "final_upright_cos": 0.99,
+        "final_tail_metrics": {
+            "tail_max_target_speed_mps": 0.02,
+            "tail_is_angular": True,
+            "fixture_joint_extrema": {
+                "mw_door_j0": {
+                    "init_q": 0.60,
+                    "min_q": 0.02,
+                    "min_q_step": 40,
+                    "max_q": 1.05,
+                    "max_q_step": 90,
+                    "final_q": 1.02,
+                    "final_step": 100,
+                }
+            },
+        },
+    }
+    r_ok = evaluate_semantic_physics(
+        {"task_prompt": "crouch down, close the microwave on the low table, then open its door"},
+        bench_close_first,
+        mw_init,
+        mw_farther_open,
+        None,
+    )
+    assert r_ok["physics_functional_ok"] is True
+
+    # 3. OpenThenClose do-nothing rollout -> MUST FAIL; open-before-close -> MUST PASS
+    dr_init = {
+        "task_id": "IThorBedroomOpenThenCloseDrawer_scene329",
+        "env": "IThorBedroomOpenThenCloseDrawer",
+        "is_navigation_only": False,
+        "target_joint": "drawer_j0",
+        "target_disp_is_angular": False,
+        "target_fixture_joints": {"drawer_j0": {"qpos": 0.0, "range": [0.0, 0.35], "jnt_type": "slide"}},
+    }
+    bench_noop = {
+        "final_pelvis_z": 0.74,
+        "final_upright_cos": 0.99,
+        "final_tail_metrics": {
+            "tail_max_target_speed_mps": 0.0,
+            "fixture_joint_extrema": {
+                "drawer_j0": {
+                    "init_q": 0.0,
+                    "min_q": 0.0,
+                    "min_q_step": 0,
+                    "max_q": 0.0,
+                    "max_q_step": 0,
+                    "final_q": 0.0,
+                    "final_step": 100,
+                }
+            },
+        },
+    }
+    assert (
+        evaluate_semantic_physics(
+            {"task_prompt": "open the drawer and then close it"},
+            bench_noop,
+            dr_init,
+            dr_init,
+            None,
+        )["physics_functional_ok"]
+        is False
+    )
+    bench_oc_ok = {
+        "final_pelvis_z": 0.74,
+        "final_upright_cos": 0.99,
+        "final_tail_metrics": {
+            "tail_max_target_speed_mps": 0.01,
+            "fixture_joint_extrema": {
+                "drawer_j0": {
+                    "init_q": 0.0,
+                    "min_q": 0.0,
+                    "min_q_step": 0,
+                    "max_q": 0.24,
+                    "max_q_step": 45,
+                    "final_q": 0.01,
+                    "final_step": 100,
+                }
+            },
+        },
+    }
+    assert (
+        evaluate_semantic_physics(
+            {"task_prompt": "open the drawer and then close it"},
+            bench_oc_ok,
+            dr_init,
+            dr_init,
+            None,
+        )["physics_functional_ok"]
+        is True
+    )
+
+
+def test_p1_7_v2_semantic_strict_post_contact_causality(tmp_path: Path) -> None:
+    """P1 #7: V2_semantic rejects pre-contact motion (ticks 0..9) + late contact (ticks 80..89)."""
+    from harness.verifier import verify_episode
+
+    scene_init = {
+        "task_id": "IThorKitchenOpenDrawer_scene13",
+        "env": "IThorKitchenOpenDrawer",
+        "is_navigation_only": False,
+        "target_joint": "drawer_j0",
+        "target_disp_is_angular": False,
+        "target_body_names": ["drawer_body"],
+        "dest_body_names": [],
+        "target_fixture_joints": {"drawer_j0": {"qpos": 0.0, "range": [0.0, 0.35], "jnt_type": "slide"}},
+    }
+    scene_final = json.loads(json.dumps(scene_init))
+    scene_final["target_fixture_joints"]["drawer_j0"]["qpos"] = 0.22
+
+    # Motion happens ONLY at ticks 0..9; contact happens ONLY at ticks 80..89
+    disp_pre = np.zeros(100, dtype=np.float32)
+    disp_pre[:10] = np.linspace(0.0, 0.22, 10, dtype=np.float32)
+    disp_pre[10:] = 0.22
+    h_late = np.zeros(100, dtype=np.bool_)
+    h_late[80:90] = True
+
+    # 1. With semantic_target_disp_m present -> MUST REJECT
+    ep_sem_disp = _write_wave0_episode(
+        tmp_path / "v2_pre_contact_sem_disp",
+        task_id="IThorKitchenOpenDrawer_scene13",
+        prompt="open the drawer",
+        scene_init=scene_init,
+        scene_final=scene_final,
+        hand_object_contact=h_late,
+        hand_semantic_contact=h_late,
+        target_disp_m=disp_pre,
+        semantic_target_disp_m=disp_pre,
+    )
+    v1 = verify_episode(ep_sem_disp)
+    assert v1["V2_semantic"]["used_semantic_disp_channel"] is True
+    assert v1["V2_semantic"]["contact_preceded_motion"] is False
+    assert v1["V2_semantic"]["passed"] is False
+
+    # 2. Legacy npz WITHOUT semantic_target_disp_m -> MUST ALSO REJECT
+    ep_legacy = _write_wave0_episode(
+        tmp_path / "v2_pre_contact_legacy",
+        task_id="IThorKitchenOpenDrawer_scene13",
+        prompt="open the drawer",
+        scene_init=scene_init,
+        scene_final=scene_final,
+        hand_object_contact=h_late,
+        hand_semantic_contact=h_late,
+        target_disp_m=disp_pre,
+        semantic_target_disp_m=None,
+    )
+    v2 = verify_episode(ep_legacy)
+    assert v2["V2_semantic"]["used_semantic_disp_channel"] is False
+    assert v2["V2_semantic"]["contact_preceded_motion"] is False
+    assert v2["V2_semantic"]["passed"] is False
+
+    # 3. Genuine post-contact motion on sibling door tracked via semantic_target_disp_m -> MUST PASS
+    disp_post = np.zeros(100, dtype=np.float32)
+    disp_post[25:60] = np.linspace(0.0, 0.30, 35, dtype=np.float32)
+    disp_post[60:] = 0.30
+    h_early = np.zeros(100, dtype=np.bool_)
+    h_early[20:40] = True
+    ep_ok = _write_wave0_episode(
+        tmp_path / "v2_post_contact_ok",
+        task_id="IThorKitchenOpenDrawer_scene13",
+        prompt="open the drawer",
+        scene_init=scene_init,
+        scene_final=scene_final,
+        hand_object_contact=np.zeros(100, dtype=np.bool_),
+        hand_semantic_contact=h_early,
+        target_disp_m=np.zeros(100, dtype=np.float32),
+        semantic_target_disp_m=disp_post,
+    )
+    v3 = verify_episode(ep_ok)
+    assert v3["V2_semantic"]["used_semantic_disp_channel"] is True
+    assert v3["V2_semantic"]["contact_preceded_motion"] is True
+    assert v3["V2_semantic"]["passed"] is True
+
+
+def test_p1_8_actual_final_25_idle_ticks_stability_and_prompt_fallback(tmp_path: Path) -> None:
+    """P1 #8: Actual final 25 idle ticks at 0.5 m/s rejected; decelerating settle accepted; native_manifest prompt read."""
+    from harness.semantic_judge import evaluate_semantic_physics
+    from harness.verifier import verify_episode
+
+    scene_init = {
+        "task_id": "IThorKitchenOpenDrawer_scene13",
+        "env": "IThorKitchenOpenDrawer",
+        "is_navigation_only": False,
+        "target_joint": "drawer_j0",
+        "target_disp_is_angular": False,
+        "target_body_names": ["drawer_body"],
+        "dest_body_names": [],
+        "target_fixture_joints": {"drawer_j0": {"qpos": 0.0, "range": [0.0, 0.35], "jnt_type": "slide"}},
+    }
+    scene_final = json.loads(json.dumps(scene_init))
+    scene_final["target_fixture_joints"]["drawer_j0"]["qpos"] = 0.24
+
+    # 1. Earlier 75 active ticks at 0.01 m/s, ACTUAL final 25 IDLE ticks at 0.50 m/s -> MUST REJECT!
+    spd_idle_fall = np.full(100, 0.01, dtype=np.float32)
+    spd_idle_fall[-25:] = 0.50
+    idle_mask = np.zeros(100, dtype=np.bool_)
+    idle_mask[-25:] = True
+    h_c = np.zeros(100, dtype=np.bool_)
+    h_c[20:45] = True
+    ep_idle_bad = _write_wave0_episode(
+        tmp_path / "idle_fall_bad",
+        task_id="IThorKitchenOpenDrawer_scene13",
+        prompt="open the drawer",
+        scene_init=scene_init,
+        scene_final=scene_final,
+        hand_object_contact=h_c,
+        hand_semantic_contact=h_c,
+        target_speed_mps=spd_idle_fall,
+        is_idle=idle_mask,
+        final_tail_metrics={"tail_max_target_speed_mps": 0.01, "peak_fixture_joint_qpos": {"drawer_j0": 0.24}},
+        cached_judge={"status": "ok", "verdict": "PASS", "confidence": 0.99, "reason": "mock"},
+    )
+    v_bad = verify_episode(ep_idle_bad)
+    assert v_bad["V1_semantic"]["final_stable_ok"] is False
+    assert v_bad["V1_semantic"]["passed"] is False
+
+    # 2. Clean decelerating end-of-pull (0.17 -> 0.025 m/s) -> ACCEPTED
+    spd_decel = np.full(100, 0.01, dtype=np.float32)
+    spd_decel[-25:] = np.linspace(0.17, 0.02, 25, dtype=np.float32)
+    r_decel = evaluate_semantic_physics(
+        {"task_prompt": "open the drawer"},
+        {"final_pelvis_z": 0.74, "final_upright_cos": 0.99},
+        scene_init,
+        scene_final,
+        {"target_speed_mps": spd_decel, "pelvis_z": np.full(100, 0.74), "upright_cos": np.full(100, 0.99)},
+    )
+    assert r_decel["final_stable_ok"] is True
+
+    # 3. Hinge articulation with tail_is_angular=True at 0.25 rad/s -> ACCEPTED
+    r_hinge = evaluate_semantic_physics(
+        {"task_prompt": "open the fridge door"},
+        {
+            "final_pelvis_z": 0.74,
+            "final_upright_cos": 0.99,
+            "final_tail_metrics": {
+                "tail_max_target_speed_mps": 0.25,
+                "tail_final5_mean_speed_mps": 0.20,
+                "tail_is_angular": True,
+            },
+        },
+        {
+            "is_navigation_only": False,
+            "target_joint": "fridge_j0",
+            "target_disp_is_angular": True,
+            "target_fixture_joints": {"fridge_j0": {"qpos": 0.0, "range": [0.0, 1.57], "jnt_type": "hinge"}},
+        },
+        {
+            "is_navigation_only": False,
+            "target_joint": "fridge_j0",
+            "target_disp_is_angular": True,
+            "target_fixture_joints": {"fridge_j0": {"qpos": 0.85, "range": [0.0, 1.57], "jnt_type": "hinge"}},
+        },
+        None,
+    )
+    assert r_hinge["final_stable_ok"] is True
+
+    # 4. Legacy prompt fallback from native_manifest.json when episode_meta & bench omit prompt
+    r_prompt = evaluate_semantic_physics(
+        {"task_id": "IThorKitchenOpenDrawer_scene13"},
+        {"final_pelvis_z": 0.74, "final_upright_cos": 0.99},
+        scene_init,
+        scene_final,
+        None,
+        native_manifest={"prompt": "open the drawer in front of you"},
+    )
+    assert r_prompt["details"]["prompt"] == "open the drawer in front of you"
+    assert r_prompt["task_family"] == "articulation_open"
+
+
+def test_p2_9_malformed_semantic_judge_contained_never_crashes_export(tmp_path: Path) -> None:
+    """P2 #9: Malformed semantic_judge.json is contained in V1_semantic and never breaks verify_episode or native export."""
+    from harness.verifier import export_rua_sft, verify_episode
+
+    ep = _write_synthetic_episode(tmp_path / "native_ok_bad_judge", success=True)
+    # 1. Non-numeric confidence string
+    (ep / "semantic_judge.json").write_text(
+        json.dumps({"status": "ok", "verdict": "PASS", "confidence": "invalid"}),
+        encoding="utf-8",
+    )
+    v = verify_episode(ep, write_verdict=False)
+    assert v["passed_eval"] is True
+    assert v["passed_rua_sft"] is True
+    assert v["V1_semantic"]["vlm_status"] == "error"
+    assert v["V1_semantic"]["passed"] is False
+    assert "Malformed semantic_judge.json" in v["V1_semantic"]["vlm_reason"]
+
+    # export_rua_sft(mode="native") MUST succeed cleanly despite malformed semantic_judge.json!
+    out_jsonl = tmp_path / "native_export.jsonl"
+    res = export_rua_sft([ep], out_jsonl, mode="native")
+    assert res["exported_count"] == 1
+    assert res["audit"]["passed"] is True
+
+    # 2. Corrupt non-JSON file
+    (ep / "semantic_judge.json").write_text("{not valid json", encoding="utf-8")
+    v_corrupt = verify_episode(ep, write_verdict=False)
+    assert v_corrupt["passed_eval"] is True
+    assert v_corrupt["V1_semantic"]["vlm_status"] == "error"
+    assert v_corrupt["V1_semantic"]["passed"] is False
+
+
+def test_recheck_all_6_p1_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify all 6 re-check review P1 findings stay permanently closed."""
+    from harness import cli
+    from harness.semantic_judge import evaluate_semantic_physics
+    from harness.verifier import verify_episode
+
+    # 1. Unfingerprinted cache rejected (even under different model or missing montage)
+    ep1 = _write_synthetic_episode(tmp_path / "unfingerprinted_cache", success=True)
+    (ep1 / "semantic_judge.json").write_text(
+        json.dumps({"status": "ok", "verdict": "PASS", "confidence": 0.99, "reason": "old"}),
+        encoding="utf-8",
+    )
+    v1 = verify_episode(ep1, write_verdict=False, judge_model="gpt-6.2-sol")
+    assert v1["V1_semantic"]["vlm_status"] == "skipped"
+    assert v1["V1_semantic"]["passed"] is False
+
+    # 2. Failed/killed subprocess (rc=-9, codex_error="TimeoutExpired") MUST NOT be promoted in run-batch
+    batch_out = tmp_path / "batch_kill"
+    def _fake_killed_subproc(cmd, **kwargs):
+        rec_idx = cmd.index("--record-dir") + 1
+        st_dir = Path(cmd[rec_idx])
+        ep_tmp = _write_synthetic_episode(st_dir, success=True)
+        ep_meta = json.loads((ep_tmp / "episode.json").read_text(encoding="utf-8"))
+        ep_meta["codex_returncode"] = -9
+        ep_meta["codex_error"] = "TimeoutExpired"
+        (ep_tmp / "episode.json").write_text(json.dumps(ep_meta), encoding="utf-8")
+        verify_episode(ep_tmp, write_verdict=True)
+        return types.SimpleNamespace(returncode=-9, stdout="", stderr="killed")
+
+    monkeypatch.setattr(cli.subprocess, "run", _fake_killed_subproc)
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        [
+            "run-batch",
+            "--suite",
+            "wave1_anchor",
+            "--out-dir",
+            str(batch_out),
+            "--episodes",
+            "1",
+            "--workers",
+            "1",
+        ]
+    )
+    cli._cmd_run_batch(args)
+    assert not (batch_out / "IThorKitchenOpenDrawer_scene13_ep000").exists()
+    summ = json.loads((batch_out / "eval_summary.json").read_text(encoding="utf-8"))
+    assert all(r["passed_semantic_eval"] is False for r in summ["results"])
+    assert all(r["passed_eval"] is False for r in summ["results"])
+
+    # 3. Cup 8 cm outside basket Y boundary MUST FAIL XY containment (no 14 cm radial bypass)
+    rec_init = {
+        "is_navigation_only": False,
+        "target_joint": None,
+        "target_disp_is_angular": False,
+        "task_objects": {
+            "cup": {
+                "role": "source",
+                "body_name": "cup_main",
+                "pos_w": [0.0, 0.0, 0.78],
+                "quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "upright_cos": 1.0,
+                "on_floor": False,
+            },
+            "basket": {
+                "role": "receptacle",
+                "body_name": "basket_main",
+                "pos_w": [0.30, 0.0, 0.75],
+                "quat_wxyz": [1.0, 0.0, 0.0, 0.0],
+                "upright_cos": 1.0,
+                "on_floor": False,
+                "bbox_min_w": [0.24, -0.05, 0.74],
+                "bbox_max_w": [0.36, 0.05, 0.84],
+            },
+        },
+    }
+    rec_final = json.loads(json.dumps(rec_init))
+    # Basket Y max is 0.05; placing at Y=0.13 is 8 cm beyond boundary (center dist = 13 cm < 14 cm!)
+    rec_final["task_objects"]["cup"]["pos_w"] = [0.30, 0.13, 0.78]
+    r_out = evaluate_semantic_physics(
+        {"task_prompt": "put the cup in the basket"},
+        {"final_pelvis_z": 0.74, "final_upright_cos": 0.99},
+        rec_init,
+        rec_final,
+        None,
+    )
+    assert r_out["physics_functional_ok"] is False
+
+    # 4. Close-then-open starting open at 1.1 -> closed 0.02 at tick 40 -> reopened 1.0 at tick 120 MUST PASS
+    mw_init = {
+        "is_navigation_only": False,
+        "target_joint": "microwave_door",
+        "target_disp_is_angular": True,
+        "target_fixture_joints": {"microwave_door": {"qpos": 1.1, "range": [0.0, 1.57], "jnt_type": "hinge"}},
+    }
+    mw_final = {
+        "is_navigation_only": False,
+        "target_joint": "microwave_door",
+        "target_disp_is_angular": True,
+        "target_fixture_joints": {"microwave_door": {"qpos": 1.0, "range": [0.0, 1.57], "jnt_type": "hinge"}},
+    }
+    r_cto = evaluate_semantic_physics(
+        {"task_prompt": "close the microwave door, then open its door"},
+        {
+            "final_pelvis_z": 0.74,
+            "final_upright_cos": 0.99,
+            "final_tail_metrics": {
+                "tail_max_target_speed_mps": 0.0,
+                "tail_max_hinge_angvel_radps": 0.02,
+                "tail_final5_mean_hinge_angvel_radps": 0.01,
+                "fixture_joint_extrema": {
+                    "microwave_door": {
+                        "init_q": 1.1,
+                        "min_abs_q": 0.02,
+                        "min_abs_step": 40,
+                        "max_abs_q": 1.1,
+                        "max_abs_step": 0,
+                        "post_min_max_abs_q": 1.0,
+                        "post_min_max_abs_step": 120,
+                        "final_q": 1.0,
+                        "final_step": 120,
+                    }
+                },
+            },
+        },
+        mw_init,
+        mw_final,
+        None,
+    )
+    assert r_cto["physics_functional_ok"] is True
+    assert r_cto["final_stable_ok"] is True
+
+    # 5. Legacy V2_semantic without semantic_target_disp_m MUST FAIL CLOSED on flat target_disp_m
+    h_late = np.zeros(100, dtype=np.bool_)
+    h_late[80:90] = True
+    ep_leg = _write_wave0_episode(
+        tmp_path / "legacy_precontact_sibling",
+        task_id="IThorKitchenOpenFridge_scene13",
+        prompt="open the fridge door in front of you",
+        scene_init={
+            "is_navigation_only": False,
+            "target_joint": "fridge_left",
+            "target_disp_is_angular": True,
+            "target_fixture_joints": {
+                "fridge_left": {"qpos": 0.0, "range": [0.0, 1.57], "jnt_type": "hinge"},
+                "fridge_right": {"qpos": 0.0, "range": [-1.57, 0.0], "jnt_type": "hinge"},
+            },
+        },
+        scene_final={
+            "is_navigation_only": False,
+            "target_joint": "fridge_left",
+            "target_disp_is_angular": True,
+            "target_fixture_joints": {
+                "fridge_left": {"qpos": 0.0, "range": [0.0, 1.57], "jnt_type": "hinge"},
+                "fridge_right": {"qpos": -0.7, "range": [-1.57, 0.0], "jnt_type": "hinge"},
+            },
+        },
+        native_success=False,
+        hand_object_contact=h_late,
+        hand_semantic_contact=h_late,
+        target_disp_m=np.zeros(100, dtype=np.float32),
+        semantic_target_disp_m=None,
+    )
+    v_leg = verify_episode(ep_leg, write_verdict=False)
+    assert v_leg["V2_semantic"]["passed"] is False
+
+    # 6. Hinge spinning at 2.0 rad/s MUST FAIL stability even when linear target speed is 0.0 m/s
+    r_spin = evaluate_semantic_physics(
+        {"task_prompt": "open the fridge door"},
+        {
+            "final_pelvis_z": 0.74,
+            "final_upright_cos": 0.99,
+            "final_tail_metrics": {
+                "tail_max_target_speed_mps": 0.0,
+                "tail_final5_mean_speed_mps": 0.0,
+                "tail_max_hinge_angvel_radps": 2.0,
+                "tail_final5_mean_hinge_angvel_radps": 2.0,
+                "tail_is_angular": True,
+            },
+        },
+        mw_init,
+        mw_final,
+        None,
+    )
+    assert r_spin["final_stable_ok"] is False
+
+
+@pytest.mark.skipif(not _HAS_LOCOMANILAB, reason="Native LocoManiLab / MuJoCo / ONNX runtime unavailable")
+def test_native_contract_6_wave0_fixture_joints_mult_and_audit_keyframes(tmp_path: Path) -> None:
+    """Native Wave 0 check: sibling fridge joints, step_budget_multiplier=2.0, 3rd-person render & audit_keyframes.jpg."""
+    from harness.session import HarnessSession
+
+    rec_dir = tmp_path / "c6_fridge_wave0"
+    sess = HarnessSession(
+        "IThorKitchenOpenFridge_scene13",
+        rec_dir,
+        paused=True,
+        step_budget_multiplier=2.0,
+    )
+    try:
+        assert sess._env is not None
+        assert sess.effective_max_steps == int(round(sess.max_steps * 2.0))
+        tp = sess._env.render_third_person_rgb(width=240, height=180)
+        assert tp.shape == (180, 240, 3) and tp.dtype == np.uint8 and float(tp.std()) > 5.0
+
+        obs = sess.observe()
+        rec = sess.execute({"wait_s": 0.3}, observation_id=obs["observation_id"])
+        assert rec["status"] == "ok"
+    finally:
+        score = sess.close()
+
+    st = json.loads((rec_dir / "scene_targets.json").read_text(encoding="utf-8"))
+    assert len(st["target_fixture_joints"]) >= 2, "Expected both fridge doors/fixture joints resolved"
+    assert len(st["articulated_joint_ranges"]) >= len(st["target_fixture_joints"])
+    assert "task_objects" in st
+    assert "dest_regions" in st
+
+    bench = json.loads((rec_dir / "benchmark_result.json").read_text(encoding="utf-8"))
+    assert bench["step_budget_multiplier"] == 2.0
+    assert bench["effective_max_steps"] == int(round(bench["max_steps"] * 2.0))
+    assert "achieved_success_at_1x" in bench
+    assert "first_success_step_at_1x" in bench
+    assert "final_tail_metrics" in bench
+    assert "peak_fixture_joint_qpos" in bench["final_tail_metrics"]
+    assert "fixture_joint_extrema" in bench["final_tail_metrics"]
+    assert "tail_final5_mean_speed_mps" in bench["final_tail_metrics"]
+    assert "tail_is_angular" in bench["final_tail_metrics"]
+
+    with np.load(rec_dir / "exec_50hz.npz", allow_pickle=False) as d:
+        assert "hand_semantic_target_contact" in d.files
+        assert d["hand_semantic_target_contact"].shape == d["hand_object_contact"].shape
+        assert "semantic_target_disp_m" in d.files
+        assert d["semantic_target_disp_m"].shape == d["target_disp_m"].shape
+
+    montage = rec_dir / "audit_keyframes.jpg"
+    assert montage.is_file() and montage.stat().st_size > 1000
+
 

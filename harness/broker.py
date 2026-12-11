@@ -88,6 +88,8 @@ class RobotBroker:
         self._turn_images_dir = self.record_dir / "turn_images"
         self._turn_images_dir.mkdir(parents=True, exist_ok=True)
         self._turns_path = self.record_dir / "agent_turns.jsonl"
+        if self._turns_path.exists():
+            self._turns_path.unlink()
 
         # Build redaction list (longest first so full paths are redacted cleanly)
         tokens: list[str] = [
@@ -561,6 +563,7 @@ def run_codex_episode(
     codex_bin: str = "codex",
     mcp_python: str | None = None,
     ignore_step_budget: bool = False,
+    step_budget_multiplier: float = 1.0,
 ) -> dict[str, Any]:
     """Run one zero-leakage Codex MCP episode and persist ``episode.json`` + ``codex_events.jsonl``."""
     from harness.env_adapter import DEFAULT_POLICY_YAML
@@ -571,6 +574,7 @@ def run_codex_episode(
     repo_root = Path(__file__).resolve().parents[1]
     pol_yaml = Path(policy_yaml).resolve() if policy_yaml is not None else DEFAULT_POLICY_YAML
     py_exe = mcp_python or sys.executable
+    eff_mult = max(1.0, float(step_budget_multiplier))
 
     t0_wall = time.monotonic()
     session = HarnessSession(
@@ -582,6 +586,7 @@ def run_codex_episode(
         policy_yaml=pol_yaml,
         record_video=record_video,
         ignore_step_budget=ignore_step_budget,
+        step_budget_multiplier=eff_mult,
     )
     broker = RobotBroker(
         session,
@@ -604,10 +609,12 @@ def run_codex_episode(
     codex_returncode: int | None = None
     codex_error: str | None = None
     sock_path: Path | None = None
+    task_prompt_str: str = ""
 
     try:
         sock_path = broker.start()
-        prompt_text = build_codex_system_prompt(session.task_prompt, max_calls=max_calls)
+        task_prompt_str = str(session.task_prompt or "")
+        prompt_text = build_codex_system_prompt(task_prompt_str, max_calls=max_calls)
 
         mcp_args_toml = json.dumps(["-m", "harness.mcp_server", "--socket", str(sock_path)])
         cmd = [
@@ -659,6 +666,7 @@ def run_codex_episode(
                 cmd,
                 cwd=str(tmp_workspace),
                 env=env,
+                stdin=subprocess.DEVNULL,
                 stdout=f_out,
                 stderr=f_err,
                 timeout=max(60.0, wall_clock_budget_s + 30.0),
@@ -685,12 +693,14 @@ def run_codex_episode(
     wall_total_s = round(time.monotonic() - t0_wall, 3)
     episode_meta = {
         "task_id": task_id,
+        "task_prompt": task_prompt_str,
         "seed": seed,
         "episode": episode,
         "paused": paused,
         "model": model,
         "reasoning_effort": reasoning_effort,
         "max_calls": max_calls,
+        "step_budget_multiplier": eff_mult,
         "calls_used": broker.calls_used,
         "wall_time_s": wall_total_s,
         "codex_returncode": codex_returncode,

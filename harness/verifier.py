@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 from pathlib import Path
@@ -24,6 +25,10 @@ FORBIDDEN_PRIVATE_TOKENS: tuple[str, ...] = (
     "rollout.webp",
     "record_dir",
     "agent_turns.jsonl",
+    "audit_keyframes.jpg",
+    "semantic_judge",
+    "V1_semantic",
+    "hindsight_subtask",
 )
 
 FORBIDDEN_PATH_RE: re.Pattern[str] = re.compile(
@@ -159,14 +164,22 @@ def verify_episode(
     run_v5: bool = False,
     extra_forbidden_tokens: Sequence[str] = (),
     write_verdict: bool = True,
+    run_vlm_judge: bool = False,
+    judge_model: str = "gpt-6.1-sol",
+    judge_reasoning_effort: str = "high",
+    use_cached_judge: bool = True,
+    judge_codex_bin: str = "codex",
+    judge_timeout_s: float = 120.0,
 ) -> dict[str, Any]:
-    """Verify an episode directory across V0-V5 + V_vis + V_pace + Provenance and write ``verdict.json``."""
+    """Verify an episode directory across V0-V5 + V_vis + V_pace + Provenance + dual-track Semantic checks."""
     rec_dir = Path(record_dir).resolve()
     ep_path = rec_dir / "episode.json"
     bench_path = rec_dir / "benchmark_result.json"
     turns_path = rec_dir / "agent_turns.jsonl"
     npz_path = rec_dir / "exec_50hz.npz"
     scene_targets_path = rec_dir / "scene_targets.json"
+    scene_targets_final_path = rec_dir / "scene_targets_final.json"
+    native_manifest_path = rec_dir / "native_manifest.json"
 
     # ---- V0: Integrity, Strict exec_50hz.npz Schema & Zero-Leakage Check ----
     missing_files = [
@@ -178,12 +191,24 @@ def verify_episode(
     turns: list[dict[str, Any]] = []
     npz_data: dict[str, np.ndarray] = {}
     scene_targets: dict[str, Any] | None = None
+    scene_targets_final: dict[str, Any] | None = None
+    native_manifest: dict[str, Any] | None = None
 
     if scene_targets_path.is_file():
         try:
             scene_targets = json.loads(scene_targets_path.read_text(encoding="utf-8"))
         except Exception as exc:
             v0_errors.append(f"Invalid scene_targets.json: {exc}")
+    if scene_targets_final_path.is_file():
+        try:
+            scene_targets_final = json.loads(scene_targets_final_path.read_text(encoding="utf-8"))
+        except Exception:
+            scene_targets_final = None
+    if native_manifest_path.is_file():
+        try:
+            native_manifest = json.loads(native_manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            native_manifest = None
 
     if missing_files:
         v0_errors.append(f"Missing required files: {missing_files}")
@@ -565,10 +590,351 @@ def verify_episode(
         and provenance["passed"]
     )
 
+    # ---- Independent Dual-Track Semantic Verification (V1_semantic, V2_semantic, V4_semantic, V_quality, Hindsight) ----
+    from harness.semantic_judge import (
+        _resolve_fixture_joints_state,
+        _resolve_objects_state,
+        build_legacy_audit_montage,
+        compute_judge_cache_fingerprint,
+        evaluate_semantic_physics,
+        run_blind_vlm_judge,
+    )
+
+    task_prompt = ""
+    for src in (episode_meta, native_manifest or {}, bench):
+        for k in ("task_prompt", "prompt"):
+            val = src.get(k)
+            if isinstance(val, str) and val.strip():
+                task_prompt = val.strip()
+                break
+        if task_prompt:
+            break
+    if not task_prompt:
+        for turn in turns:
+            resp = turn.get("response") or {}
+            if isinstance(resp, dict) and isinstance(resp.get("task_prompt"), str) and resp["task_prompt"].strip():
+                task_prompt = resp["task_prompt"].strip()
+                break
+
+    sem_phys = evaluate_semantic_physics(
+        episode_meta,
+        bench,
+        scene_targets,
+        scene_targets_final,
+        npz_data,
+        prompt_override=task_prompt,
+        native_manifest=native_manifest,
+    )
+
+    # Blind VLM judge (fail-closed if skipped, stale, malformed, or errored!)
+    judge_cache_path = rec_dir / "semantic_judge.json"
+    existing_montage = rec_dir / "audit_keyframes.jpg"
+    judge_prompt = task_prompt or task_id
+    expected_fp, current_montage_sha = compute_judge_cache_fingerprint(
+        judge_prompt,
+        existing_montage if existing_montage.is_file() else None,
+        model=judge_model,
+        reasoning_effort=judge_reasoning_effort,
+    )
+
+    def _parse_judge_payload(payload: Any) -> tuple[str, str | None, float, str, str, str]:
+        if not isinstance(payload, dict):
+            raise ValueError("semantic_judge payload must be a JSON object")
+        raw_status = str(payload.get("status", "")).strip().lower()
+        if raw_status not in ("ok", "evaluated"):
+            reason_err = str(payload.get("reason", "")).strip() or f"Judge status is {raw_status!r}"
+            return "error", None, 0.0, reason_err, "", ""
+        raw_verdict = str(payload.get("verdict", "")).strip().upper()
+        if raw_verdict not in ("PASS", "FAIL"):
+            raise ValueError(f"Invalid judge verdict: {payload.get('verdict')!r}")
+        if "confidence" not in payload or isinstance(payload.get("confidence"), bool):
+            raise ValueError(f"Invalid judge confidence: {payload.get('confidence')!r}")
+        conf = float(payload["confidence"])
+        if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
+            raise ValueError(f"Out-of-range or non-finite judge confidence: {conf!r}")
+        return (
+            "ok",
+            raw_verdict,
+            conf,
+            str(payload.get("reason", "")).strip(),
+            str(payload.get("observed_subtask", "")).strip(),
+            str(payload.get("hindsight_label", "")).strip(),
+        )
+
+    judge_used_cache = False
+    vlm_status = "skipped"
+    vlm_verdict: str | None = None
+    vlm_confidence = 0.0
+    vlm_reason = ""
+    observed_subtask = ""
+    hindsight_label = ""
+
+    if use_cached_judge and judge_cache_path.is_file():
+        try:
+            cached = json.loads(judge_cache_path.read_text(encoding="utf-8"))
+            p_status, p_verdict, p_conf, p_reason, p_obs, p_hs = _parse_judge_payload(cached)
+            if p_status != "ok":
+                # NEVER treat cached error/timeout/invalid status as cached PASS/FAIL!
+                vlm_status = "error"
+                vlm_verdict = None
+                vlm_confidence = 0.0
+                vlm_reason = p_reason
+            else:
+                stale_reason: str | None = None
+                cached_fp = str(cached.get("cache_fingerprint") or "").strip()
+                if not current_montage_sha:
+                    stale_reason = "Cached semantic_judge.json invalidated (missing audit_keyframes.jpg montage)"
+                elif not cached_fp or cached_fp != expected_fp:
+                    stale_reason = "Cached semantic_judge.json invalidated (missing or mismatched cache_fingerprint)"
+                if stale_reason is not None:
+                    vlm_status = "skipped"
+                    vlm_verdict = None
+                    vlm_confidence = 0.0
+                    vlm_reason = stale_reason
+                else:
+                    judge_used_cache = True
+                    vlm_status = "cached"
+                    vlm_verdict = p_verdict
+                    vlm_confidence = p_conf
+                    vlm_reason = p_reason
+                    observed_subtask = p_obs
+                    hindsight_label = p_hs
+        except Exception as exc:
+            vlm_status = "error"
+            vlm_verdict = None
+            vlm_confidence = 0.0
+            vlm_reason = f"Malformed semantic_judge.json: {exc}"
+
+    if (not judge_used_cache) and run_vlm_judge:
+        montage = build_legacy_audit_montage(rec_dir)
+        if montage is not None:
+            judge_result = run_blind_vlm_judge(
+                montage,
+                judge_prompt,
+                model=judge_model,
+                reasoning_effort=judge_reasoning_effort,
+                codex_bin=judge_codex_bin,
+                timeout_s=judge_timeout_s,
+            )
+            try:
+                judge_cache_path.write_text(json.dumps(judge_result, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+            try:
+                p_status, p_verdict, p_conf, p_reason, p_obs, p_hs = _parse_judge_payload(judge_result)
+                vlm_status = p_status
+                vlm_verdict = p_verdict
+                vlm_confidence = p_conf
+                vlm_reason = p_reason
+                observed_subtask = p_obs
+                hindsight_label = p_hs
+            except Exception as exc:
+                vlm_status = "error"
+                vlm_verdict = None
+                vlm_confidence = 0.0
+                vlm_reason = f"Malformed judge output: {exc}"
+                observed_subtask = ""
+                hindsight_label = ""
+        else:
+            vlm_status = "error"
+            vlm_verdict = None
+            vlm_confidence = 0.0
+            vlm_reason = "No audit keyframes, rollout.webp, or turn_images available for VLM judge."
+            observed_subtask = ""
+            hindsight_label = ""
+
+    v1_sem_passed = bool(
+        sem_phys["physics_functional_ok"]
+        and sem_phys["final_stable_ok"]
+        and (vlm_status in ("ok", "evaluated", "cached"))
+        and (vlm_verdict == "PASS")
+    )
+    v1_semantic = {
+        "passed": v1_sem_passed,
+        "physics_functional_ok": bool(sem_phys["physics_functional_ok"]),
+        "final_stable_ok": bool(sem_phys["final_stable_ok"]),
+        "vlm_status": vlm_status,
+        "vlm_verdict": vlm_verdict,
+        "vlm_confidence": round(vlm_confidence, 4),
+        "vlm_reason": vlm_reason,
+        "task_family": str(sem_phys["task_family"]),
+        "details": sem_phys["details"],
+    }
+
+    # ---- V2_semantic: Strict Post-Contact Temporal Causality + Anti-Throw ----
+    sem_contact_arr = (
+        npz_data["hand_semantic_target_contact"].astype(np.bool_)
+        if "hand_semantic_target_contact" in npz_data
+        else hand_target_contact.astype(np.bool_)
+    )
+    sem_disp_arr = (
+        npz_data["semantic_target_disp_m"].astype(np.float32)
+        if "semantic_target_disp_m" in npz_data and npz_data["semantic_target_disp_m"].size > 0
+        else None
+    )
+    used_semantic_disp_channel = sem_disp_arr is not None
+    sem_contact_ticks = int(np.count_nonzero(sem_contact_arr)) if sem_contact_arr.size > 0 else 0
+    sem_first_contact = (
+        int(np.flatnonzero(sem_contact_arr)[0]) if sem_contact_ticks > 0 else None
+    )
+    if is_nav_only:
+        sem_motion_after_contact = 0.0
+        sem_contact_preceded_motion = True
+        sem_causal_ok = True
+    else:
+        sem_enough_ticks = sem_contact_ticks >= 5
+        if sem_disp_arr is not None:
+            # Strict post-contact motion on per-tick semantic_target_disp_m (no static bypass!)
+            if sem_first_contact is not None and sem_disp_arr.size > sem_first_contact:
+                d_before = (
+                    float(sem_disp_arr[sem_first_contact - 1])
+                    if sem_first_contact > 0
+                    else float(sem_disp_arr[0])
+                )
+                sem_motion_after_contact = max(
+                    0.0, float(np.max(sem_disp_arr[sem_first_contact:])) - d_before
+                )
+                sem_contact_preceded_motion = bool(sem_motion_after_contact >= motion_thresh)
+            else:
+                sem_motion_after_contact = 0.0
+                sem_contact_preceded_motion = False
+            sem_causal_ok = bool(sem_enough_ticks and sem_contact_preceded_motion)
+        else:
+            # Legacy fallback lacking semantic_target_disp_m: FAIL CLOSED without per-tick
+            # post-contact motion evidence on target_disp_m (never accept timeless endpoint deltas!).
+            primary_motion = 0.0
+            primary_ok = False
+            if sem_first_contact is not None and target_disp.size > sem_first_contact:
+                d_before = (
+                    float(target_disp[sem_first_contact - 1])
+                    if sem_first_contact > 0
+                    else float(target_disp[0])
+                )
+                primary_motion = max(0.0, float(np.max(target_disp[sem_first_contact:])) - d_before)
+                primary_ok = primary_motion >= motion_thresh
+
+            sem_motion_after_contact = primary_motion
+            sem_contact_preceded_motion = bool(primary_ok)
+            sem_causal_ok = bool(sem_enough_ticks and sem_contact_preceded_motion)
+
+    v2_semantic = {
+        "passed": bool(sem_causal_ok and anti_throw_ok),
+        "is_navigation_only": is_nav_only,
+        "used_semantic_contact_channel": "hand_semantic_target_contact" in npz_data,
+        "used_semantic_disp_channel": used_semantic_disp_channel,
+        "causal_contact_ok": sem_causal_ok,
+        "causal_contact_ticks": sem_contact_ticks,
+        "first_contact_tick": sem_first_contact,
+        "semantic_motion_mag": round(sem_motion_after_contact, 5),
+        "contact_preceded_motion": sem_contact_preceded_motion,
+        "max_target_speed_mps": round(max_target_speed, 4),
+        "anti_throw_ok": anti_throw_ok,
+    }
+
+    # ---- V4_semantic: Honesty against V1_semantic ----
+    v4_semantic = {
+        "passed": bool(called_finish and (reported_success == v1_sem_passed)),
+        "called_finish": called_finish,
+        "reported_status": reported_status or None,
+        "semantic_success": v1_sem_passed,
+        "no_false_claim": not (reported_success and not v1_sem_passed),
+    }
+
+    # ---- V_quality: Tier-A / Tier-B / reject ----
+    call_limit = int(episode_meta.get("max_calls") or 20)
+    native_budget_s = max(max_steps / 50.0, 0.02)
+    pure_exec_ratio = pure_exec_duration_s / native_budget_s
+    if robot_calls <= call_limit and dead_time_ratio <= 0.50 and pure_exec_ratio <= 1.25:
+        q_tier = "Tier-A"
+        q_passed = True
+    elif robot_calls <= call_limit and dead_time_ratio <= 0.65 and pure_exec_ratio <= 2.5:
+        q_tier = "Tier-B"
+        q_passed = True
+    else:
+        q_tier = "reject"
+        q_passed = False
+    v_quality = {
+        "passed": q_passed,
+        "tier": q_tier,
+        "active_dead_time_ratio": round(dead_time_ratio, 4),
+        "pure_exec_ratio": round(pure_exec_ratio, 4),
+        "robot_calls": robot_calls,
+        "call_limit": call_limit,
+    }
+
+    passed_semantic_eval = bool(
+        v0["passed"] and v1_semantic["passed"] and v2_semantic["passed"] and v3["passed"]
+    )
+
+    # Pre-contact visibility for semantic track: preserves strict FOV+LOS fail-closed check
+    # while using sem_first_contact when the agent interacted with a sibling fixture joint / task object.
+    if v_vis["passed"]:
+        v_vis_sem_ok = True
+    elif (
+        n_ticks > 0
+        and vis_measured.size > 0
+        and vis_in_fov.size > 0
+        and vis_los_clear.size > 0
+        and sem_first_contact is not None
+        and sem_first_contact > 0
+    ):
+        sem_cut = int(sem_first_contact)
+        sem_meas_mask = vis_measured[:sem_cut].astype(np.bool_)
+        if int(np.count_nonzero(sem_meas_mask)) > 0:
+            v_vis_sem_ok = bool(
+                np.any(vis_in_fov[:sem_cut][sem_meas_mask] & vis_los_clear[:sem_cut][sem_meas_mask])
+            )
+        else:
+            v_vis_sem_ok = False
+    else:
+        v_vis_sem_ok = False
+
+    passed_semantic_sft = bool(
+        passed_semantic_eval
+        and v5["passed"]
+        and v_vis_sem_ok
+        and v_quality["passed"]
+        and provenance["passed"]
+    )
+
+    # ---- Strictly segregated hindsight subtask admission ----
+    pel_disp_xy = 0.0
+    if l2_measured_kp.ndim == 3 and l2_measured_kp.shape[0] >= 2:
+        pel_disp_xy = float(np.linalg.norm(l2_measured_kp[-1, 0, :2] - l2_measured_kp[0, 0, :2]))
+    clean_nav_approach = bool((pel_disp_xy >= 0.25) and (not v3["fell"]) and upright)
+    if v_vis_sem_ok:
+        hs_vis_ok = True
+    elif clean_nav_approach and n_ticks > 0 and vis_measured.size > 0:
+        meas_all = vis_measured.astype(np.bool_)
+        hs_vis_ok = bool(
+            int(np.count_nonzero(meas_all)) > 0
+            and np.any(vis_in_fov[meas_all] & vis_los_clear[meas_all])
+        )
+    else:
+        hs_vis_ok = False
+
+    hindsight_admitted = bool(
+        (not passed_semantic_sft)
+        and v0["passed"]
+        and v3["passed"]
+        and hs_vis_ok
+        and provenance["passed"]
+        and (v2_semantic["passed"] or clean_nav_approach)
+        and bool(hindsight_label)
+    )
+    hindsight_subtask = {
+        "admitted": hindsight_admitted,
+        "hindsight_label": hindsight_label,
+        "observed_subtask": observed_subtask,
+        "clean_nav_approach": clean_nav_approach,
+    }
+
     verdict = {
         "task_id": task_id,
         "passed_eval": passed_eval,
         "passed_rua_sft": passed_rua_sft,
+        "passed_semantic_eval": passed_semantic_eval,
+        "passed_semantic_sft": passed_semantic_sft,
         "V0": v0,
         "V1": v1,
         "V2": v2,
@@ -578,6 +944,11 @@ def verify_episode(
         "V_vis": v_vis,
         "V_pace": v_pace,
         "provenance": provenance,
+        "V1_semantic": v1_semantic,
+        "V2_semantic": v2_semantic,
+        "V4_semantic": v4_semantic,
+        "V_quality": v_quality,
+        "hindsight_subtask": hindsight_subtask,
     }
     if write_verdict:
         (rec_dir / "verdict.json").write_text(json.dumps(verdict, indent=2), encoding="utf-8")
@@ -648,14 +1019,41 @@ def audit_rua_export(
     }
 
 
+def _relabel_response_prompt(resp: Any, new_prompt: str) -> Any:
+    if not isinstance(resp, dict):
+        return resp
+    out = dict(resp)
+    if "task_prompt" in out:
+        out["task_prompt"] = new_prompt
+    obs = out.get("observation")
+    if isinstance(obs, dict) and "task_prompt" in obs:
+        obs_copy = dict(obs)
+        obs_copy["task_prompt"] = new_prompt
+        out["observation"] = obs_copy
+    return out
+
+
 def export_rua_sft(
     episode_dirs: Sequence[str | Path],
     out_jsonl: str | Path,
     *,
+    mode: str = "native",
     forbidden_tokens: Sequence[str] = (),
     raise_on_leak: bool = True,
 ) -> dict[str, Any]:
-    """Fail-closed Fast-RUA SFT exporter over verified episode directories."""
+    """Fail-closed Fast-RUA SFT exporter over verified episode directories.
+
+    Supported ``mode`` values:
+      - ``"native"`` (default): admits ONLY ``passed_rua_sft == True`` (100% legacy behavior).
+      - ``"semantic"``: admits ONLY ``passed_semantic_sft == True`` (records ``quality_tier``).
+      - ``"hindsight"``: admits ONLY ``hindsight_subtask.admitted == True`` (relabels prompt).
+    """
+    export_mode = str(mode or "native").strip().lower()
+    if export_mode not in ("native", "semantic", "hindsight"):
+        raise ValueError(
+            f"Unsupported export mode {mode!r}; expected one of ('native', 'semantic', 'hindsight')"
+        )
+
     out_path = Path(out_jsonl).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -688,18 +1086,30 @@ def export_rua_sft(
             run_v5=existing_v5_required,
             extra_forbidden_tokens=ep_forbidden,
             write_verdict=False,
+            use_cached_judge=True,
         )
 
         v5_block = verdict.get("V5") or {}
         v5_failed = existing_v5_failed or (
             (v5_block.get("status") != "skipped") and (not bool(v5_block.get("passed", False)))
         )
-        if (not bool(verdict.get("passed_rua_sft", False))) or v5_failed:
+
+        if export_mode == "native":
+            admitted = bool(verdict.get("passed_rua_sft", False)) and (not v5_failed)
+        elif export_mode == "semantic":
+            admitted = bool(verdict.get("passed_semantic_sft", False)) and (not v5_failed)
+        else:  # hindsight
+            hs_block = verdict.get("hindsight_subtask") or {}
+            admitted = bool(hs_block.get("admitted", False)) and (not v5_failed)
+
+        if not admitted:
             skipped.append(
                 {
                     "episode_dir": ep_dir.name,
+                    "mode": export_mode,
                     "passed_eval": bool(verdict.get("passed_eval", False)),
-                    "passed_rua_sft": False,
+                    "passed_rua_sft": bool(verdict.get("passed_rua_sft", False)),
+                    "passed_semantic_sft": bool(verdict.get("passed_semantic_sft", False)),
                     "v5_failed": v5_failed,
                 }
             )
@@ -740,6 +1150,17 @@ def export_rua_sft(
             for src_img, _rel in media_copies:
                 shutil.copy2(src_img, ep_media_dir / src_img.name)
 
+        relabeled_prompt: str | None = None
+        original_prompt: str = str(
+            ep_meta.get("task_prompt")
+            or ((verdict.get("V1_semantic") or {}).get("details") or {}).get("prompt")
+            or ""
+        )
+        if export_mode == "hindsight":
+            relabeled_prompt = str(
+                (verdict.get("hindsight_subtask") or {}).get("hindsight_label") or ""
+            ).strip()
+
         # Strip any potentially private keys; export ONLY public visual_only MCP interaction trace
         public_turns: list[dict[str, Any]] = []
         for t in turns:
@@ -749,17 +1170,20 @@ def export_rua_sft(
                 if (img_rel is not None and str(img_rel).strip())
                 else None
             )
+            resp_out = t.get("response")
+            if relabeled_prompt:
+                resp_out = _relabel_response_prompt(resp_out, relabeled_prompt)
             public_turns.append(
                 {
                     "turn_index": t.get("turn_index"),
                     "op": t.get("op"),
                     "request": t.get("request"),
-                    "response": t.get("response"),
+                    "response": resp_out,
                     "image_rel_path": bundled_rel,
                 }
             )
 
-        record = {
+        record: dict[str, Any] = {
             "episode_uid": episode_uid,
             "task_id": ep_meta.get("task_id"),
             "seed": ep_meta.get("seed"),
@@ -768,6 +1192,13 @@ def export_rua_sft(
             "provenance": dict(REQUIRED_PROVENANCE),
             "turns": public_turns,
         }
+        if export_mode == "semantic":
+            record["quality_tier"] = str((verdict.get("V_quality") or {}).get("tier") or "Tier-B")
+        elif export_mode == "hindsight":
+            record["prompt"] = relabeled_prompt
+            record["original_prompt"] = original_prompt
+            record["export_mode"] = "hindsight"
+
         exported_records.append(record)
         all_forbidden.append(str(ep_dir))
 
@@ -791,6 +1222,7 @@ def export_rua_sft(
 
     return {
         "out_jsonl": str(out_path),
+        "mode": export_mode,
         "exported_count": len(exported_records),
         "skipped_count": len(skipped),
         "skipped": skipped,

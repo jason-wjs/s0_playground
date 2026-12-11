@@ -7,8 +7,11 @@ runtime methods so Python 3.12 offline tests work without simulator packages.
 
 from __future__ import annotations
 
+import collections
 import json
 import math
+import os
+import re
 import sys
 import types
 from pathlib import Path
@@ -24,10 +27,198 @@ from s0_data.agent_synth.online import ObsFrameO, quat_to_mat_wxyz
 # Constants & Hardware Specs (Empirically Verified on Native G1FloatingBody)
 # ---------------------------------------------------------------------------
 
-DEFAULT_LOCOMANILAB_ROOT = Path("/home/wujs/Projects/_s0_refs/locomanilab")
-DEFAULT_POLICY_YAML = Path(
-    "/home/wujs/Projects/s0_playground/outputs/deploy/unitree_g1_s2_pdcal/policy_s2.yaml"
+DEFAULT_LOCOMANILAB_ROOT = Path(
+    os.environ.get(
+        "S0_LOCOMANILAB_ROOT",
+        Path(__file__).resolve().parents[2] / "_s0_refs/locomanilab",
+    )
 )
+DEFAULT_POLICY_YAML = Path(
+    os.environ.get(
+        "S0_POLICY_YAML",
+        Path(__file__).resolve().parents[1]
+        / "outputs/deploy/unitree_g1_s2_pdcal/policy_s2.yaml",
+    )
+)
+
+_FIXTURE_UUID_PREFIX_RE = re.compile(r"^([A-Za-z0-9]+_[0-9a-fA-F]{16,}_\d+)_")
+_FIXTURE_SPLIT_TOKEN_RE = re.compile(
+    r"_(?:Mesh|DrawerMesh|joint|door\d*|drawer\d*|lid|flap|hinge|slide|left|right)\b",
+    re.IGNORECASE,
+)
+
+_SUPPORT_ROLE_TOKENS: tuple[str, ...] = (
+    "placemat",
+    "plate",
+    "basket",
+    "box",
+    "sink",
+    "stove",
+    "trash",
+    "coaster",
+    "tray",
+    "mat",
+    "receptacle",
+)
+
+_PLACEMENT_PROMPT_DEST_RE = re.compile(
+    r"\b(?:put|place|drop|set|pack|move|add|swap)\b(?P<src>.*?)"
+    r"\b(?:on(?:to)?|into|in|inside(?:\s+of)?|to|between)\s+"
+    r"(?:the\s+|a\s+|an\s+|two\s+)?(?P<dest>[a-z0-9_ -]{2,48})",
+    re.IGNORECASE,
+)
+
+_PROMPT_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "of",
+        "in",
+        "on",
+        "to",
+        "into",
+        "onto",
+        "inside",
+        "from",
+        "with",
+        "beside",
+        "near",
+        "front",
+        "behind",
+        "you",
+        "it",
+        "its",
+        "then",
+        "and",
+        "up",
+        "down",
+        "out",
+        "back",
+        "two",
+    }
+)
+
+
+def _tokenize_identifier(text: str) -> set[str]:
+    raw_toks = re.split(r"[^a-z0-9]+", str(text or "").lower())
+    out: set[str] = set()
+    for t in raw_toks:
+        if not t or t in _PROMPT_STOPWORDS or t.isdigit():
+            continue
+        out.add(t)
+        if len(t) > 3 and t.endswith("s"):
+            out.add(t[:-1])
+    return out
+
+
+def _key_matches_support_token(key: str) -> bool:
+    k_low = str(key or "").lower()
+    toks = _tokenize_identifier(k_low)
+    for st in _SUPPORT_ROLE_TOKENS:
+        if st in toks:
+            return True
+        if len(st) >= 4 and any(st in tok for tok in toks):
+            return True
+    return False
+
+
+def classify_task_object_roles(
+    obj_keys: Sequence[str],
+    prompt: str = "",
+    *,
+    explicit_sources: Sequence[str] = (),
+    explicit_dests: Sequence[str] = (),
+) -> tuple[list[str], list[str]]:
+    """Disambiguate moved source objects vs destination/support receptacles cleanly.
+
+    Never misclassifies a destination/support (e.g. ``placemat``, ``plate``, ``basket``, ``box``)
+    as a source when another object is the moved item, while preserving single-object tasks
+    like ``LiftBasket`` where ``basket`` is the sole target object.
+    """
+    keys = [str(k) for k in obj_keys]
+    if not keys:
+        return [], []
+
+    explicit_src_set = {str(k) for k in explicit_sources if str(k) in keys}
+    dest_keys: list[str] = []
+    for k in explicit_dests:
+        ks = str(k)
+        if ks in keys and ks not in explicit_src_set and ks not in dest_keys:
+            dest_keys.append(ks)
+
+    if len(keys) >= 2:
+        p_low = str(prompt or "").strip().lower()
+        dest_phrase_toks: set[str] = set()
+        src_phrase_toks: set[str] = set()
+        for m in _PLACEMENT_PROMPT_DEST_RE.finditer(p_low):
+            dest_phrase_toks |= _tokenize_identifier(m.group("dest"))
+            src_phrase_toks |= _tokenize_identifier(m.group("src"))
+        is_placement_prompt = bool(dest_phrase_toks) or bool(
+            re.search(r"\b(?:put|place|drop|pack|swap|set)\b", p_low)
+        )
+
+        non_support_keys = [k for k in keys if not _key_matches_support_token(k)]
+        auto_dests: list[str] = []
+        for k in keys:
+            if k in explicit_src_set or k in dest_keys:
+                continue
+            k_toks = _tokenize_identifier(k)
+            matches_dest_phrase = bool(k_toks & dest_phrase_toks) and not bool(
+                k_toks & src_phrase_toks
+            )
+            matches_support = is_placement_prompt and _key_matches_support_token(k) and (
+                len(non_support_keys) > 0 or len(explicit_src_set) > 0
+            )
+            if matches_dest_phrase or matches_support:
+                auto_dests.append(k)
+
+        for k in auto_dests:
+            if k not in dest_keys:
+                dest_keys.append(k)
+
+        # Guard: never leave zero sources if auto-classification consumed every object
+        if len(dest_keys) >= len(keys) and auto_dests:
+            for k in reversed(auto_dests):
+                if k in dest_keys:
+                    dest_keys.remove(k)
+                    if len(dest_keys) < len(keys):
+                        break
+
+    primary_keys: list[str] = [
+        str(k) for k in explicit_sources if str(k) in keys and str(k) not in dest_keys
+    ]
+    if not primary_keys:
+        primary_keys = [k for k in keys if k not in dest_keys]
+    if not primary_keys:
+        primary_keys = list(keys)
+    return primary_keys, dest_keys
+
+
+def extract_fixture_prefix(joint_name: str) -> str:
+    """Extract the shared fixture identifier prefix from an articulated joint name.
+
+    For iTHOR/ProcTHOR UUID fixtures (e.g. ``refrigerator_<32hex>_1_6_0_Mesh...``),
+    returns ``refrigerator_<32hex>_1`` so sibling doors/drawers on the same fixture
+    group together without matching other fixtures of the same category.
+    """
+    name = str(joint_name or "").strip()
+    if not name:
+        return ""
+    m = _FIXTURE_UUID_PREFIX_RE.match(name)
+    if m is not None:
+        return m.group(1)
+    m_split = _FIXTURE_SPLIT_TOKEN_RE.search(name)
+    if m_split is not None and m_split.start() > 0:
+        cand = name[: m_split.start()].rstrip("_")
+        # Strip trailing numeric part-index triples like _1_6_0 if preceded by another token
+        cand = re.sub(r"(?:_\d+){2,}$", "", cand)
+        if cand:
+            return cand
+    parts = [p for p in name.split("_") if p]
+    if len(parts) >= 2:
+        return "_".join(parts[:2])
+    return name
 
 HEAD_CAMERA_NAME = "robot0_head_camera"
 
@@ -939,6 +1130,7 @@ class NativeLocoManiLabEnv:
         policy_yaml: str | Path = DEFAULT_POLICY_YAML,
         locomanilab_root: str | Path = DEFAULT_LOCOMANILAB_ROOT,
         ignore_step_budget: bool = False,
+        step_budget_multiplier: float = 1.0,
     ) -> None:
         self.task_id = str(task_id)
         self.record_dir = Path(record_dir).resolve()
@@ -948,6 +1140,7 @@ class NativeLocoManiLabEnv:
         self.policy_yaml = Path(policy_yaml).resolve()
         self.locomanilab_root = Path(locomanilab_root).resolve()
         self.ignore_step_budget = bool(ignore_step_budget)
+        self.step_budget_multiplier = max(1.0, float(step_budget_multiplier))
 
         # Load policy YAML for exact 29-joint ordering & default stance
         raw_pol = yaml.safe_load(self.policy_yaml.read_text(encoding="utf-8"))
@@ -960,6 +1153,7 @@ class NativeLocoManiLabEnv:
         self.is_empty = bool(self.task_spec.get("is_empty", False))
         self.prompt = str(self.task_spec.get("prompt", ""))
         self.max_steps = int(self.task_spec.get("max_steps", 5000))
+        self.effective_max_steps = int(round(self.max_steps * self.step_budget_multiplier))
         self.genuine_min_steps = int(self.task_spec.get("genuine_min_steps", 0))
 
         # Ensure LocoManiLab source paths are importable if not already in sys.path
@@ -1094,6 +1288,13 @@ class NativeLocoManiLabEnv:
         self.step_count: int = 0
         self.first_success_step: int | None = None
         self.achieved_success: bool = False
+        self.achieved_success_at_1x: bool = False
+        self.first_success_step_at_1x: int | None = None
+        self._recent_active_target_speeds: collections.deque[float] = collections.deque(maxlen=25)
+        self._recent_all_target_speeds: collections.deque[float] = collections.deque(maxlen=25)
+        self._recent_all_hinge_angvels: collections.deque[float] = collections.deque(maxlen=25)
+        self._peak_fixture_joint_qpos: dict[str, float] = {}
+        self._fixture_joint_extrema: dict[str, dict[str, Any]] = {}
         self._closed: bool = False
 
         self._build_collision_and_object_sets()
@@ -1161,6 +1362,33 @@ class NativeLocoManiLabEnv:
                 return bid
         return None
 
+    def _fixture_root_body(self, bid: int) -> int:
+        m = self._model
+        cur = int(bid)
+        if cur <= 0 or cur >= m.nbody:
+            return 0
+        while True:
+            parent = int(m.body_parentid[cur])
+            if parent <= 0:
+                return cur
+            cur = parent
+
+    def _is_object_on_floor(self, body_id: int, geom_ids: frozenset[int]) -> bool:
+        d = self._data
+        pos_z = float(d.xpos[body_id, 2])
+        if pos_z < 0.10:
+            return True
+        if geom_ids and self._true_floor_geom_ids:
+            for i in range(int(d.ncon)):
+                c = d.contact[i]
+                g1, g2 = int(c.geom1), int(c.geom2)
+                if (g1 in geom_ids and g2 in self._true_floor_geom_ids) or (
+                    g2 in geom_ids and g1 in self._true_floor_geom_ids
+                ):
+                    if pos_z < 0.30:
+                        return True
+        return False
+
     def _resolve_task_targets(self) -> None:
         """Deterministically resolve task-specific target & destination bodies/geoms (no clutter)."""
         mujoco = self._mujoco
@@ -1177,10 +1405,94 @@ class NativeLocoManiLabEnv:
         self._target_joint_init_qpos: float | None = None
         self._target_disp_is_angular: bool = False
         self._target_free_objects: list[dict[str, Any]] = []
+        self._target_fixture_joints: list[dict[str, Any]] = []
+        self._task_objects_info: list[dict[str, Any]] = []
 
         movable_by_bid = {obj["body_id"]: obj for obj in self._movable_objects}
 
-        # 1. Articulated task target_joint takes priority (never scan freejoint kitchen clutter!)
+        # Always inspect task-specific env objects dict (even when target_joint is set, for hybrid tasks!)
+        env_objects = getattr(self.base, "objects", None)
+        if not isinstance(env_objects, dict) or not env_objects:
+            env_objects = getattr(self.env, "objects", None)
+
+        primary_keys: list[str] = []
+        dest_keys: list[str] = []
+        if isinstance(env_objects, dict) and len(env_objects) > 0:
+            explicit_sources: list[str] = []
+            for attr in ("SOURCE_NAME", "TARGET_NAME", "OBJECT_NAME", "ITEM_NAME"):
+                for owner in (self.base, self.env):
+                    k = getattr(owner, attr, None)
+                    if isinstance(k, str) and k in env_objects and k not in explicit_sources:
+                        explicit_sources.append(k)
+            for k in ("item", "source", "target"):
+                if k in env_objects and k not in explicit_sources:
+                    explicit_sources.append(k)
+
+            explicit_dests: list[str] = []
+            for attr in (
+                "RECEPTACLE_NAME",
+                "DEST_NAME",
+                "DESTINATION_NAME",
+                "TARGET_RECEPTACLE",
+                "SUPPORT_NAME",
+                "PLACEMAT_NAME",
+                "PLATE_NAME",
+            ):
+                for owner in (self.base, self.env):
+                    rk = getattr(owner, attr, None)
+                    if isinstance(rk, str) and rk in env_objects and rk not in explicit_dests:
+                        explicit_dests.append(rk)
+            if "receptacle" in env_objects and "receptacle" not in explicit_dests:
+                explicit_dests.append("receptacle")
+
+            primary_keys, dest_keys = classify_task_object_roles(
+                list(env_objects.keys()),
+                self.prompt,
+                explicit_sources=explicit_sources,
+                explicit_dests=explicit_dests,
+            )
+
+            for k, obj_val in env_objects.items():
+                bid = self._resolve_env_object_body_id(str(k), obj_val)
+                if bid is None or bid in self._robot_body_ids:
+                    continue
+                sub = self._collect_subtree_bodies(bid)
+                obj_geoms = frozenset(
+                    gid for gid in range(m.ngeom) if int(m.geom_bodyid[gid]) in sub
+                )
+                role = (
+                    "receptacle"
+                    if k in dest_keys
+                    else ("source" if k in primary_keys else "object")
+                )
+                bname = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, bid) or str(k)
+                qadr = None
+                vadr = None
+                if bid in movable_by_bid:
+                    qadr = movable_by_bid[bid]["qadr"]
+                    vadr = movable_by_bid[bid]["vadr"]
+                else:
+                    for sb in sub:
+                        if sb in movable_by_bid:
+                            qadr = movable_by_bid[sb]["qadr"]
+                            vadr = movable_by_bid[sb]["vadr"]
+                            break
+                self._task_objects_info.append(
+                    {
+                        "name": str(k),
+                        "role": role,
+                        "body_id": bid,
+                        "body_name": bname,
+                        "subtree_body_ids": frozenset(sub),
+                        "geom_ids": obj_geoms,
+                        "qadr": qadr,
+                        "vadr": vadr,
+                        "init_pos_w": d.xpos[bid].copy(),
+                        "init_quat_wxyz": _normalize_quat_wxyz(d.xquat[bid]),
+                    }
+                )
+
+        # 1. Articulated task target_joint takes priority for native _target_body_ids (never scan clutter!)
         target_joint = getattr(self.base, "target_joint", None)
         if not target_joint:
             target_joint = getattr(self.env, "target_joint", None)
@@ -1199,33 +1511,52 @@ class NativeLocoManiLabEnv:
                     self._target_disp_is_angular = (
                         self._target_joint_type == int(mujoco.mjtJoint.mjJNT_HINGE)
                     )
+
+                    # Match ALL sibling articulated joints belonging to the same fixture/prefix
+                    target_prefix = extract_fixture_prefix(self._target_joint_name)
+                    target_root = self._fixture_root_body(jbid)
+                    same_root = [
+                        j
+                        for j in self._articulated_joints
+                        if target_root > 0 and self._fixture_root_body(int(j["body_id"])) == target_root
+                    ]
+                    use_root = 0 < len(same_root) <= 16
+                    fixture_jnts: list[dict[str, Any]] = []
+                    seen_jnames: set[str] = set()
+                    for j in self._articulated_joints:
+                        jname = str(j["name"])
+                        match = (jname == self._target_joint_name)
+                        if (not match) and target_prefix:
+                            match = extract_fixture_prefix(jname) == target_prefix
+                        if (not match) and use_root:
+                            match = self._fixture_root_body(int(j["body_id"])) == target_root
+                        if match and jname not in seen_jnames:
+                            seen_jnames.add(jname)
+                            fixture_jnts.append(j)
+                    self._target_fixture_joints = fixture_jnts
+                    self._peak_fixture_joint_qpos = {}
+                    self._fixture_joint_extrema = {}
+                    for j in fixture_jnts:
+                        jn = str(j["name"])
+                        q0 = float(d.qpos[int(j["qadr"])])
+                        j["init_qpos"] = q0
+                        self._peak_fixture_joint_qpos[jn] = abs(q0)
+                        self._fixture_joint_extrema[jn] = {
+                            "init_q": q0,
+                            "min_q": q0,
+                            "min_q_step": 0,
+                            "max_q": q0,
+                            "max_q_step": 0,
+                            "min_abs_q": abs(q0),
+                            "min_abs_step": 0,
+                            "max_abs_q": abs(q0),
+                            "max_abs_step": 0,
+                            "post_min_max_abs_q": abs(q0),
+                            "post_min_max_abs_step": 0,
+                        }
         else:
             # 2. Task-specific manipulable objects dict (e.g. item/source/target + receptacle)
-            env_objects = getattr(self.base, "objects", None)
-            if not isinstance(env_objects, dict) or not env_objects:
-                env_objects = getattr(self.env, "objects", None)
             if isinstance(env_objects, dict) and len(env_objects) > 0:
-                primary_keys: list[str] = []
-                dest_keys: list[str] = []
-
-                # Explicit class/instance declarations first
-                for attr in ("SOURCE_NAME", "TARGET_NAME"):
-                    k = getattr(self.base, attr, None)
-                    if isinstance(k, str) and k in env_objects and k not in primary_keys:
-                        primary_keys.append(k)
-                for k in ("item", "source", "target"):
-                    if k in env_objects and k not in primary_keys:
-                        primary_keys.append(k)
-
-                rec_attr = getattr(self.base, "RECEPTACLE_NAME", None)
-                for rk in (rec_attr, "receptacle"):
-                    if isinstance(rk, str) and rk in env_objects and rk not in primary_keys and rk not in dest_keys:
-                        dest_keys.append(rk)
-
-                if not primary_keys:
-                    non_dest = [k for k in env_objects.keys() if k not in dest_keys]
-                    primary_keys = non_dest if non_dest else list(env_objects.keys())
-
                 for k in primary_keys:
                     bid = self._resolve_env_object_body_id(k, env_objects[k])
                     if bid is not None and bid not in self._robot_body_ids:
@@ -1267,6 +1598,18 @@ class NativeLocoManiLabEnv:
         self._dest_body_ids: frozenset[int] = frozenset(dest_bodies)
         self._dest_geom_ids: frozenset[int] = frozenset(
             gid for gid in range(m.ngeom) if int(m.geom_bodyid[gid]) in dest_bodies
+        )
+
+        # Superset semantic target bodies/geoms: includes sibling fixture joints & all task objects
+        sem_bodies: set[int] = set(target_bodies)
+        for j in self._target_fixture_joints:
+            sem_bodies |= self._collect_subtree_bodies(int(j["body_id"]))
+        for obj in self._task_objects_info:
+            sem_bodies |= set(obj["subtree_body_ids"])
+        self._semantic_target_body_ids: frozenset[int] = frozenset(sem_bodies)
+        self._semantic_target_geom_ids: frozenset[int] = frozenset(
+            self._target_geom_ids
+            | {gid for gid in range(m.ngeom) if int(m.geom_bodyid[gid]) in sem_bodies}
         )
 
         env_name = str(self.task_spec.get("env") or self.task_id)
@@ -1320,6 +1663,7 @@ class NativeLocoManiLabEnv:
         left_hand_geoms: set[int] = set()
         right_hand_geoms: set[int] = set()
         floor_geoms: set[int] = set()
+        true_floor_geoms: set[int] = set()
 
         for gid in range(m.ngeom):
             bid = int(m.geom_bodyid[gid])
@@ -1334,11 +1678,16 @@ class NativeLocoManiLabEnv:
                     right_hand_geoms.add(gid)
             elif "floor" in gname or "ground" in gname or bid == 0:
                 floor_geoms.add(gid)
+                if "floor" in gname or "ground" in gname or (
+                    bid == 0 and float(self._data.geom_xpos[gid, 2]) < 0.05
+                ):
+                    true_floor_geoms.add(gid)
 
         self._robot_geom_ids = frozenset(robot_geoms)
         self._left_hand_geom_ids = frozenset(left_hand_geoms)
         self._right_hand_geom_ids = frozenset(right_hand_geoms)
         self._floor_geom_ids = frozenset(floor_geoms)
+        self._true_floor_geom_ids = frozenset(true_floor_geoms)
 
         # Track non-robot movable freejoint objects (for idle object retention & scene_targets)
         movable_objs: list[dict[str, Any]] = []
@@ -1373,18 +1722,262 @@ class NativeLocoManiLabEnv:
             jtype = int(m.jnt_type[jid])
             if jtype in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)):
                 jname = mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_JOINT, jid) or f"jnt_{jid}"
+                lo = float(m.jnt_range[jid, 0])
+                hi = float(m.jnt_range[jid, 1])
+                jtype_str = "hinge" if jtype == int(mujoco.mjtJoint.mjJNT_HINGE) else "slide"
                 articulated_jnts.append(
                     {
+                        "jid": int(jid),
                         "name": jname,
                         "body_id": bid,
                         "qadr": int(m.jnt_qposadr[jid]),
                         "vadr": int(m.jnt_dofadr[jid]),
+                        "jnt_type": jtype_str,
+                        "range": [round(lo, 5), round(hi, 5)],
                     }
                 )
         self._articulated_joints = articulated_jnts
 
         # Deterministically resolve task-specific targets (never unrelated clutter!)
         self._resolve_task_targets()
+
+    def _compute_geom_set_world_aabb(
+        self,
+        geom_ids: Sequence[int] | frozenset[int],
+        fallback_body_id: int | None = None,
+    ) -> tuple[list[float], list[float]] | None:
+        """Compute approximate world-frame AABB ``(bbox_min_w, bbox_max_w)`` over MuJoCo geoms."""
+        mujoco = self._mujoco
+        m = self._model
+        d = self._data
+        lo = np.array([float("inf"), float("inf"), float("inf")], dtype=np.float64)
+        hi = np.array([float("-inf"), float("-inf"), float("-inf")], dtype=np.float64)
+        found = False
+        for gid in geom_ids:
+            try:
+                g = int(gid)
+                c = np.asarray(d.geom_xpos[g], dtype=np.float64).reshape(3)
+                R = np.asarray(d.geom_xmat[g], dtype=np.float64).reshape(3, 3)
+                gtype = int(m.geom_type[g])
+                sz = np.asarray(m.geom_size[g], dtype=np.float64).reshape(3)
+                if gtype == int(mujoco.mjtGeom.mjGEOM_BOX):
+                    he = np.abs(R) @ sz
+                    g_lo, g_hi = c - he, c + he
+                elif gtype == int(mujoco.mjtGeom.mjGEOM_SPHERE):
+                    r = float(sz[0])
+                    g_lo, g_hi = c - r, c + r
+                elif gtype in (
+                    int(mujoco.mjtGeom.mjGEOM_CYLINDER),
+                    int(mujoco.mjtGeom.mjGEOM_CAPSULE),
+                ):
+                    r = float(sz[0])
+                    hz = float(sz[1]) + (r if gtype == int(mujoco.mjtGeom.mjGEOM_CAPSULE) else 0.0)
+                    he = np.abs(R) @ np.array([r, r, hz], dtype=np.float64)
+                    g_lo, g_hi = c - he, c + he
+                elif gtype == int(mujoco.mjtGeom.mjGEOM_MESH):
+                    mid = int(m.geom_dataid[g])
+                    if 0 <= mid < int(m.nmesh):
+                        vadr = int(m.mesh_vertadr[mid])
+                        vnum = int(m.mesh_vertnum[mid])
+                        if vnum > 0:
+                            verts = np.asarray(m.mesh_vert[vadr : vadr + vnum], dtype=np.float64)
+                            wverts = verts @ R.T + c[None, :]
+                            g_lo = np.min(wverts, axis=0)
+                            g_hi = np.max(wverts, axis=0)
+                        else:
+                            r = max(float(m.geom_rbound[g]), 0.02)
+                            g_lo, g_hi = c - r, c + r
+                    else:
+                        r = max(float(m.geom_rbound[g]), 0.02)
+                        g_lo, g_hi = c - r, c + r
+                else:
+                    r = float(m.geom_rbound[g])
+                    if not math.isfinite(r) or r <= 0.0:
+                        r = 0.02
+                    g_lo, g_hi = c - r, c + r
+                lo = np.minimum(lo, g_lo)
+                hi = np.maximum(hi, g_hi)
+                found = True
+            except Exception:
+                continue
+        if not found and fallback_body_id is not None and 0 < int(fallback_body_id) < int(m.nbody):
+            c = np.asarray(d.xpos[int(fallback_body_id)], dtype=np.float64).reshape(3)
+            lo = c - 0.03
+            hi = c + 0.03
+            found = True
+        if not found or not (np.all(np.isfinite(lo)) and np.all(np.isfinite(hi))):
+            return None
+        return [round(float(x), 5) for x in lo], [round(float(x), 5) for x in hi]
+
+    @staticmethod
+    def _box_aabb_from_center_half_yaw(
+        center: Any, half_size: Any, yaw: float = 0.0
+    ) -> tuple[list[float], list[float]] | None:
+        try:
+            c = np.asarray(center, dtype=np.float64).reshape(3)
+            hs = np.abs(np.asarray(half_size, dtype=np.float64).reshape(3))
+            if not (np.all(np.isfinite(c)) and np.all(np.isfinite(hs))):
+                return None
+            cy = abs(math.cos(float(yaw)))
+            sy = abs(math.sin(float(yaw)))
+            hx = cy * float(hs[0]) + sy * float(hs[1])
+            hy = sy * float(hs[0]) + cy * float(hs[1])
+            hz = max(float(hs[2]), 0.02)
+            ext = np.array([hx, hy, hz], dtype=np.float64)
+            lo = c - ext
+            hi = c + ext
+            return [round(float(x), 5) for x in lo], [round(float(x), 5) for x in hi]
+        except Exception:
+            return None
+
+    def _extract_dest_regions(self) -> list[dict[str, Any]]:
+        """Extract destination/support world AABBs from receptacle objects, region_refs, and fixture_refs."""
+        mujoco = self._mujoco
+        m = self._model
+        sim_obj = getattr(self.base, "sim", None)
+        regions_by_name: dict[str, dict[str, Any]] = {}
+
+        # 1. Receptacle / support task objects (e.g. placemat, plate, basket, box)
+        for obj in self._task_objects_info:
+            if obj["role"] != "receptacle":
+                continue
+            aabb = self._compute_geom_set_world_aabb(obj["geom_ids"], fallback_body_id=int(obj["body_id"]))
+            if aabb is not None:
+                regions_by_name[str(obj["name"])] = {
+                    "name": str(obj["name"]),
+                    "kind": "receptacle_object",
+                    "bbox_min_w": aabb[0],
+                    "bbox_max_w": aabb[1],
+                }
+
+        _non_dest_region_prefixes = (
+            "source",
+            "work_surface",
+            "task_surface",
+            "lift_surface",
+            "laptop_surface",
+            "drawer_contents",
+            "table_support",
+            "low_table",
+            "approach",
+        )
+        _dest_region_tokens = (
+            "receptacle",
+            "sink",
+            "stove",
+            "trash",
+            "dest",
+            "target",
+            "success",
+            "apple_surface",
+            "cabinet",
+            "fridge",
+            "drawer_receptacle",
+            "interior",
+            "place",
+        )
+
+        def _is_dest_region_key(name: str) -> bool:
+            nl = str(name or "").strip().lower()
+            if not nl or nl == "support":
+                return False
+            if any(nl.startswith(pref) for pref in _non_dest_region_prefixes):
+                return False
+            return any(tok in nl for tok in _dest_region_tokens)
+
+        def _add_semantic_region(rname: str, reg: Any) -> None:
+            if reg is None or rname in regions_by_name:
+                return
+            if not hasattr(reg, "world_pose") or not hasattr(reg, "half_size"):
+                return
+            try:
+                center, yaw = reg.world_pose(sim_obj)
+            except Exception:
+                try:
+                    center, yaw = reg.world_pose()
+                except Exception:
+                    return
+            aabb = self._box_aabb_from_center_half_yaw(center, reg.half_size, float(yaw))
+            if aabb is not None:
+                regions_by_name[rname] = {
+                    "name": rname,
+                    "kind": str(getattr(reg, "kind", "region") or "region"),
+                    "bbox_min_w": aabb[0],
+                    "bbox_max_w": aabb[1],
+                }
+
+        # 2. Explicit region_refs & direct destination SemanticRegion attributes
+        region_refs = getattr(self.base, "region_refs", None)
+        if isinstance(region_refs, dict):
+            for rname, reg in region_refs.items():
+                if _is_dest_region_key(str(rname)):
+                    _add_semantic_region(str(rname), reg)
+
+        for attr_name in (
+            "drawer_receptacle_region",
+            "sink_region",
+            "trash_region",
+            "cabinet_receptacle_region",
+            "destination_region",
+            "target_region",
+            "success_region",
+            "apple_region",
+        ):
+            reg = getattr(self.base, attr_name, None)
+            if reg is not None:
+                _add_semantic_region(attr_name, reg)
+
+        # 3. Destination fixture_refs (only when no more-specific region already covers that name)
+        _dest_fixture_tokens = (
+            "sink",
+            "stove",
+            "trash",
+            "destination",
+            "target_desk",
+            "place_box_on_desk",
+            "target_cabinet",
+            "target_fridge",
+            "target_shelf",
+            "placemat",
+        )
+        fixture_refs = getattr(self.base, "fixture_refs", None)
+        if isinstance(fixture_refs, dict):
+            for fname, fix in fixture_refs.items():
+                fn = str(fname)
+                fl = fn.lower()
+                if fl.startswith(("approach", "source")) or fn in regions_by_name:
+                    continue
+                if not any(tok in fl for tok in _dest_fixture_tokens):
+                    continue
+                if any(fl in existing.lower() or existing.lower() in fl for existing in regions_by_name):
+                    continue
+                aabb: tuple[list[float], list[float]] | None = None
+                if hasattr(fix, "world_center") and hasattr(fix, "half_size"):
+                    try:
+                        ctr = fix.world_center(sim_obj)
+                        yaw = float(getattr(fix, "yaw", 0.0))
+                        aabb = self._box_aabb_from_center_half_yaw(ctr, fix.half_size, yaw)
+                    except Exception:
+                        aabb = None
+                if aabb is None:
+                    bname = getattr(fix, "body_name", None)
+                    if isinstance(bname, str) and bname:
+                        bid = int(mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, bname))
+                        if bid > 0:
+                            sub = self._collect_subtree_bodies(bid)
+                            gids = frozenset(
+                                gid for gid in range(m.ngeom) if int(m.geom_bodyid[gid]) in sub
+                            )
+                            aabb = self._compute_geom_set_world_aabb(gids, fallback_body_id=bid)
+                if aabb is not None:
+                    regions_by_name[fn] = {
+                        "name": fn,
+                        "kind": "fixture",
+                        "bbox_min_w": aabb[0],
+                        "bbox_max_w": aabb[1],
+                    }
+
+        return [regions_by_name[k] for k in sorted(regions_by_name.keys())]
 
     def _snapshot_scene_targets(self) -> dict[str, Any]:
         mujoco = self._mujoco
@@ -1397,8 +1990,38 @@ class NativeLocoManiLabEnv:
                 "quat_wxyz": [round(float(x), 5) for x in self._data.xquat[bid]],
             }
         joints_state: dict[str, float] = {}
+        joint_ranges: dict[str, Any] = {}
         for j in self._articulated_joints:
             joints_state[j["name"]] = round(float(self._data.qpos[j["qadr"]]), 5)
+            joint_ranges[j["name"]] = {
+                "range": list(j.get("range", [0.0, 0.0])),
+                "jnt_type": str(j.get("jnt_type", "slide")),
+            }
+        target_fixture_joints: dict[str, Any] = {}
+        for j in self._target_fixture_joints:
+            target_fixture_joints[j["name"]] = {
+                "qpos": round(float(self._data.qpos[j["qadr"]]), 5),
+                "range": list(j.get("range", [0.0, 0.0])),
+                "jnt_type": str(j.get("jnt_type", "slide")),
+            }
+        task_objects: dict[str, Any] = {}
+        for obj in self._task_objects_info:
+            bid = int(obj["body_id"])
+            up_cos = float(self._data.xmat[bid].reshape(3, 3)[2, 2])
+            obj_entry: dict[str, Any] = {
+                "role": obj["role"],
+                "body_name": obj["body_name"],
+                "pos_w": [round(float(x), 5) for x in self._data.xpos[bid]],
+                "quat_wxyz": [round(float(x), 5) for x in self._data.xquat[bid]],
+                "upright_cos": round(up_cos, 5),
+                "on_floor": bool(self._is_object_on_floor(bid, obj["geom_ids"])),
+            }
+            aabb = self._compute_geom_set_world_aabb(obj["geom_ids"], fallback_body_id=bid)
+            if aabb is not None:
+                obj_entry["bbox_min_w"] = aabb[0]
+                obj_entry["bbox_max_w"] = aabb[1]
+            task_objects[obj["name"]] = obj_entry
+        dest_regions = self._extract_dest_regions()
         target_body_names = sorted(
             mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, b) or f"body_{b}"
             for b in self._target_body_ids
@@ -1426,8 +2049,12 @@ class NativeLocoManiLabEnv:
             "target_geom_names": target_geom_names,
             "dest_body_names": dest_body_names,
             "dest_geom_names": dest_geom_names,
+            "dest_regions": dest_regions,
             "movable_objects": objects_state,
             "articulated_joints": joints_state,
+            "articulated_joint_ranges": joint_ranges,
+            "target_fixture_joints": target_fixture_joints,
+            "task_objects": task_objects,
         }
 
     def _write_private_startup_files(self, applied_overrides: list[str]) -> None:
@@ -1450,6 +2077,8 @@ class NativeLocoManiLabEnv:
             "seed": self.seed,
             "episode": self.episode,
             "max_steps": self.max_steps,
+            "effective_max_steps": self.effective_max_steps,
+            "step_budget_multiplier": self.step_budget_multiplier,
             "genuine_min_steps": self.genuine_min_steps,
             "ignore_step_budget": self.ignore_step_budget,
             "policy_yaml": str(self.policy_yaml),
@@ -1576,6 +2205,103 @@ class NativeLocoManiLabEnv:
         ren.update_scene(self._data, camera=cam_arg, scene_option=self._vis_opt)
         return np.ascontiguousarray(ren.render(), dtype=np.uint8)
 
+    def render_third_person_rgb(self, width: int = 480, height: int = 360) -> np.ndarray:
+        """Render a wall-free indoor 3/4 third-person view via ``mj_ray``-clamped ``MjvCamera``."""
+        mujoco = self._mujoco
+        m = self._model
+        d = self._data
+        ren = self._get_renderer(width, height)
+        ren.disable_depth_rendering()
+
+        pel_pos = np.asarray(d.xpos[self.phys_pelvis_id], dtype=np.float64).copy()
+        pel_xmat = np.asarray(d.xmat[self.phys_pelvis_id], dtype=np.float64).reshape(3, 3)
+        pel_yaw = math.atan2(float(pel_xmat[1, 0]), float(pel_xmat[0, 0]))
+        fwd_xy = np.array([math.cos(pel_yaw), math.sin(pel_yaw), 0.0], dtype=np.float64)
+
+        # Anchor lookat between pelvis and nearby semantic target bodies (if within 2.5 m)
+        target_pts: list[np.ndarray] = []
+        for bid in self._semantic_target_body_ids:
+            pt = np.asarray(d.xpos[bid], dtype=np.float64)
+            if float(np.linalg.norm(pt - pel_pos)) <= 2.5:
+                target_pts.append(pt)
+        if target_pts:
+            tgt_center = np.mean(np.stack(target_pts, axis=0), axis=0)
+            lookat = 0.55 * (pel_pos + np.array([0.0, 0.0, 0.12])) + 0.45 * tgt_center
+        else:
+            lookat = pel_pos + 0.45 * fwd_xy + np.array([0.0, 0.0, 0.12])
+        lookat[2] = float(np.clip(lookat[2], 0.35, 1.55))
+
+        # Test 3/4 behind/side indoor angles (camera looking along ~pel_yaw +/- delta toward robot & target)
+        # In MuJoCo MjvCamera: forward = [cos(el)*cos(az), cos(el)*sin(az), sin(el)], cam_pos = lookat - dist * forward.
+        nominal_dist = 1.85
+        elev_deg = -22.0
+        elev_rad = math.radians(elev_deg)
+        geomgroup = np.array([1, 1, 1, 0, 0, 0], dtype=np.uint8)
+        geomid_out = np.zeros(1, dtype=np.int32)
+
+        best_az_deg = math.degrees(pel_yaw) + 35.0
+        best_dist = 0.0
+        for delta_deg in (35.0, -35.0, 55.0, -55.0, 20.0, -20.0, 80.0, -80.0):
+            az_deg = math.degrees(pel_yaw) + delta_deg
+            az_rad = math.radians(az_deg)
+            # Unit ray from lookat toward camera position (-forward)
+            ray_dir = np.array(
+                [
+                    -math.cos(elev_rad) * math.cos(az_rad),
+                    -math.cos(elev_rad) * math.sin(az_rad),
+                    -math.sin(elev_rad),
+                ],
+                dtype=np.float64,
+            )
+            ray_dir /= max(float(np.linalg.norm(ray_dir)), 1e-8)
+
+            # Raycast from lookat toward camera, stepping past any robot geoms so only room walls/furniture clamp
+            origin = lookat.astype(np.float64).copy()
+            traveled = 0.0
+            wall_dist = -1.0
+            for _ in range(6):
+                hit_d = float(
+                    mujoco.mj_ray(
+                        m,
+                        d,
+                        origin,
+                        ray_dir,
+                        geomgroup,
+                        1,
+                        -1,
+                        geomid_out,
+                    )
+                )
+                if hit_d < 0.0:
+                    break
+                total_d = traveled + hit_d
+                hit_gid = int(geomid_out[0])
+                if hit_gid in self._robot_geom_ids and total_d < nominal_dist:
+                    step_fwd = hit_d + 0.04
+                    origin = origin + ray_dir * step_fwd
+                    traveled += step_fwd
+                    continue
+                wall_dist = total_d
+                break
+
+            if wall_dist > 0.0:
+                clamped = max(0.55, min(nominal_dist, wall_dist - 0.18))
+            else:
+                clamped = nominal_dist
+            if clamped > best_dist:
+                best_dist = clamped
+                best_az_deg = az_deg
+
+        cam = mujoco.MjvCamera()
+        cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+        cam.lookat[:] = lookat
+        cam.distance = float(max(0.55, best_dist))
+        cam.azimuth = float(best_az_deg)
+        cam.elevation = float(elev_deg)
+
+        ren.update_scene(self._data, camera=cam, scene_option=self._vis_opt)
+        return np.ascontiguousarray(ren.render(), dtype=np.uint8)
+
     # ------------------------------------------------------------------
     # Safety, Contacts, Visibility & Scoring
     # ------------------------------------------------------------------
@@ -1639,12 +2365,93 @@ class NativeLocoManiLabEnv:
         """Alias for ``check_hand_target_contact`` (strictly scoped to resolved task target geoms)."""
         return self.check_hand_target_contact()
 
+    def check_hand_semantic_target_contact(self) -> dict[str, Any]:
+        """Detect Dex3 hand contacts with ANY semantic target geom (sibling fixture joints + task objects)."""
+        mujoco = self._mujoco
+        m = self._model
+        d = self._data
+        left_hit = False
+        right_hit = False
+        objects: set[str] = set()
+        if not self._semantic_target_geom_ids:
+            return {"left": False, "right": False, "any": False, "objects": []}
+        for i in range(int(d.ncon)):
+            c = d.contact[i]
+            g1, g2 = int(c.geom1), int(c.geom2)
+            for hand_g, other_g in ((g1, g2), (g2, g1)):
+                if other_g not in self._semantic_target_geom_ids:
+                    continue
+                if hand_g in self._left_hand_geom_ids:
+                    left_hit = True
+                    ob = int(m.geom_bodyid[other_g])
+                    objects.add(mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, ob) or f"b{ob}")
+                elif hand_g in self._right_hand_geom_ids:
+                    right_hit = True
+                    ob = int(m.geom_bodyid[other_g])
+                    objects.add(mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, ob) or f"b{ob}")
+        return {
+            "left": left_hit,
+            "right": right_hit,
+            "any": left_hit or right_hit,
+            "objects": sorted(objects),
+        }
+
+    def compute_semantic_target_speed_mps(self) -> float:
+        """Max LINEAR speed (m/s) across resolved slide joints and movable/task objects."""
+        mujoco = self._mujoco
+        max_v = 0.0
+        if not self._target_disp_is_angular:
+            max_v = self.compute_target_speed_mps()
+        for j in self._target_fixture_joints:
+            if j.get("jnt_type") == "slide":
+                max_v = max(max_v, abs(float(self._data.qvel[int(j["vadr"])])))
+        for obj in self._task_objects_info:
+            vadr = obj.get("vadr")
+            if vadr is not None:
+                spd = float(np.linalg.norm(self._data.qvel[int(vadr) : int(vadr) + 3]))
+            else:
+                vel6 = np.zeros(6, dtype=np.float64)
+                mujoco.mj_objectVelocity(
+                    self._model, self._data, mujoco.mjtObj.mjOBJ_BODY, int(obj["body_id"]), vel6, 0
+                )
+                spd = float(np.linalg.norm(vel6[3:6]))
+            if spd > max_v:
+                max_v = spd
+        return max_v
+
+    def compute_semantic_target_angvel_radps(self) -> float:
+        """Max ANGULAR speed (rad/s) across resolved hinge fixture joints."""
+        max_w = 0.0
+        if self._target_disp_is_angular and self._target_joint_vadr is not None:
+            max_w = max(max_w, abs(float(self._data.qvel[self._target_joint_vadr])))
+        for j in self._target_fixture_joints:
+            if j.get("jnt_type") == "hinge":
+                max_w = max(max_w, abs(float(self._data.qvel[int(j["vadr"])])))
+        return max_w
+
     def compute_target_displacement_m(self) -> float:
         """Displacement of resolved task target from reset (joint delta or 3D object displacement)."""
         if self._target_joint_qadr is not None and self._target_joint_init_qpos is not None:
             return abs(float(self._data.qpos[self._target_joint_qadr]) - self._target_joint_init_qpos)
         max_disp = 0.0
         for obj in self._target_free_objects:
+            bid = int(obj["body_id"])
+            disp = float(np.linalg.norm(self._data.xpos[bid] - obj["init_pos_w"]))
+            if disp > max_disp:
+                max_disp = disp
+        return max_disp
+
+    def compute_semantic_target_displacement_m(self) -> float:
+        """Max displacement across ALL target fixture joints and non-receptacle task objects from reset."""
+        max_disp = self.compute_target_displacement_m()
+        for j in self._target_fixture_joints:
+            init_q = float(j.get("init_qpos", 0.0))
+            disp = abs(float(self._data.qpos[int(j["qadr"])]) - init_q)
+            if disp > max_disp:
+                max_disp = disp
+        for obj in self._task_objects_info:
+            if obj["role"] == "receptacle":
+                continue
             bid = int(obj["body_id"])
             disp = float(np.linalg.norm(self._data.xpos[bid] - obj["init_pos_w"]))
             if disp > max_disp:
@@ -1866,17 +2673,19 @@ class NativeLocoManiLabEnv:
         kd_29: np.ndarray,
         hand_left_7: np.ndarray,
         hand_right_7: np.ndarray,
+        *,
+        is_idle: bool = False,
     ) -> dict[str, Any]:
         """Advance one 50 Hz control step (10 x 500 Hz physics substeps) with PD targets.
 
-        Strictly freezes physics stepping once ``step_count >= max_steps`` (unless ``ignore_step_budget``).
+        Strictly freezes physics stepping once ``step_count >= effective_max_steps`` (unless ``ignore_step_budget``).
         """
         pel_pos = self._data.xpos[self.phys_pelvis_id]
         pel_z = float(pel_pos[2])
         pel_xmat = self._data.xmat[self.phys_pelvis_id].reshape(3, 3)
         upright_cos = float(pel_xmat[2, 2])
 
-        if (not self.ignore_step_budget) and (self.step_count >= self.max_steps):
+        if (not self.ignore_step_budget) and (self.step_count >= self.effective_max_steps):
             return {
                 "step_count": self.step_count,
                 "sim_time_s": float(self._data.time),
@@ -1890,10 +2699,12 @@ class NativeLocoManiLabEnv:
                 "hand_obj_contact_left": False,
                 "hand_obj_contact_right": False,
                 "hand_target_contact": False,
+                "hand_semantic_target_contact": False,
                 "contact_object_names": [],
                 "object_max_speed_mps": 0.0,
                 "target_speed_mps": 0.0,
                 "target_disp_m": self.compute_target_displacement_m(),
+                "semantic_target_disp_m": self.compute_semantic_target_displacement_m(),
                 "pelvis_z": pel_z,
                 "upright_cos": upright_cos,
                 "task_success": self.achieved_success,
@@ -1916,8 +2727,58 @@ class NativeLocoManiLabEnv:
         ) = self.controller.consume_substep_stats()
         self_coll, coll_pairs = self.check_self_collision()
         hand_contacts = self.check_hand_target_contact()
+        sem_contacts = self.check_hand_semantic_target_contact()
         target_spd = self.compute_target_speed_mps()
+        sem_spd = self.compute_semantic_target_speed_mps()
+        sem_angvel = self.compute_semantic_target_angvel_radps()
         target_disp = self.compute_target_displacement_m()
+        sem_disp = self.compute_semantic_target_displacement_m()
+
+        # Update semantic tail linear & angular speed buffers (actual final 25 ticks including idle!)
+        self._recent_all_target_speeds.append(float(sem_spd))
+        self._recent_all_hinge_angvels.append(float(sem_angvel))
+        if not is_idle:
+            self._recent_active_target_speeds.append(float(sem_spd))
+        for j in self._target_fixture_joints:
+            jn = str(j["name"])
+            q_val = float(self._data.qpos[int(j["qadr"])])
+            cur_abs = abs(q_val)
+            if cur_abs > self._peak_fixture_joint_qpos.get(jn, 0.0):
+                self._peak_fixture_joint_qpos[jn] = cur_abs
+            ex = self._fixture_joint_extrema.get(jn)
+            if ex is None:
+                ex = {
+                    "init_q": float(j.get("init_qpos", q_val)),
+                    "min_q": q_val,
+                    "min_q_step": self.step_count,
+                    "max_q": q_val,
+                    "max_q_step": self.step_count,
+                    "min_abs_q": cur_abs,
+                    "min_abs_step": self.step_count,
+                    "max_abs_q": cur_abs,
+                    "max_abs_step": self.step_count,
+                    "post_min_max_abs_q": cur_abs,
+                    "post_min_max_abs_step": self.step_count,
+                }
+                self._fixture_joint_extrema[jn] = ex
+            else:
+                if q_val < ex["min_q"]:
+                    ex["min_q"] = q_val
+                    ex["min_q_step"] = self.step_count
+                if q_val > ex["max_q"]:
+                    ex["max_q"] = q_val
+                    ex["max_q_step"] = self.step_count
+                if cur_abs < ex["min_abs_q"]:
+                    ex["min_abs_q"] = cur_abs
+                    ex["min_abs_step"] = self.step_count
+                    ex["post_min_max_abs_q"] = cur_abs
+                    ex["post_min_max_abs_step"] = self.step_count
+                elif cur_abs > ex.get("post_min_max_abs_q", cur_abs):
+                    ex["post_min_max_abs_q"] = cur_abs
+                    ex["post_min_max_abs_step"] = self.step_count
+                if cur_abs > ex["max_abs_q"]:
+                    ex["max_abs_q"] = cur_abs
+                    ex["max_abs_step"] = self.step_count
 
         pel_pos = self._data.xpos[self.phys_pelvis_id]
         pel_z = float(pel_pos[2])
@@ -1930,12 +2791,16 @@ class NativeLocoManiLabEnv:
                 task_success = bool(self.base._check_success())
             except Exception:
                 task_success = False
-            if task_success and (self.ignore_step_budget or self.step_count <= self.max_steps):
+            if task_success and (self.ignore_step_budget or self.step_count <= self.effective_max_steps):
                 self.achieved_success = True
                 if self.first_success_step is None:
                     self.first_success_step = self.step_count
+            if task_success and self.step_count <= self.max_steps:
+                self.achieved_success_at_1x = True
+                if self.first_success_step_at_1x is None:
+                    self.first_success_step_at_1x = self.step_count
 
-        exhausted = (not self.ignore_step_budget) and (self.step_count >= self.max_steps)
+        exhausted = (not self.ignore_step_budget) and (self.step_count >= self.effective_max_steps)
         return {
             "step_count": self.step_count,
             "sim_time_s": float(self._data.time),
@@ -1949,16 +2814,119 @@ class NativeLocoManiLabEnv:
             "hand_obj_contact_left": hand_contacts["left"],
             "hand_obj_contact_right": hand_contacts["right"],
             "hand_target_contact": hand_contacts["any"],
+            "hand_semantic_target_contact": sem_contacts["any"],
             "contact_object_names": hand_contacts["objects"],
             "object_max_speed_mps": target_spd,
             "target_speed_mps": target_spd,
             "target_disp_m": target_disp,
+            "semantic_target_disp_m": sem_disp,
             "pelvis_z": pel_z,
             "upright_cos": upright_cos,
             "task_success": task_success,
             "budget_exhausted": exhausted,
             "step_budget_exhausted": exhausted,
             "stepped": True,
+        }
+
+    def _compute_final_tail_metrics(self) -> dict[str, Any]:
+        # ALWAYS use actual final 25 ticks (INCLUDING idle ticks — never mask idle instability!)
+        speeds = list(self._recent_all_target_speeds)
+        tail_max_spd = round(float(max(speeds)), 5) if speeds else 0.0
+        final5 = speeds[-5:] if speeds else []
+        tail_final5_mean = round(float(np.mean(final5)), 5) if final5 else 0.0
+        tail_final_spd = round(float(speeds[-1]), 5) if speeds else 0.0
+
+        angvels = list(self._recent_all_hinge_angvels)
+        has_hinges = bool(
+            self._target_disp_is_angular
+            or any(j.get("jnt_type") == "hinge" for j in self._target_fixture_joints)
+        )
+        tail_max_angvel = round(float(max(angvels)), 5) if (angvels and has_hinges) else None
+        ang_f5 = angvels[-5:] if (angvels and has_hinges) else []
+        tail_final5_angvel = round(float(np.mean(ang_f5)), 5) if ang_f5 else None
+        tail_final_angvel = round(float(angvels[-1]), 5) if (angvels and has_hinges) else None
+
+        has_source_objs = any(o["role"] != "receptacle" for o in self._task_objects_info)
+        tail_is_angular = bool(has_hinges and not has_source_objs)
+
+        # Check whether any primary/source task object (or target free object) is on floor
+        target_on_floor = False
+        primary_objs = [o for o in self._task_objects_info if o["role"] != "receptacle"]
+        if primary_objs:
+            target_on_floor = any(
+                self._is_object_on_floor(int(o["body_id"]), o["geom_ids"]) for o in primary_objs
+            )
+        elif self._target_free_objects:
+            for obj in self._target_free_objects:
+                bid = int(obj["body_id"])
+                geoms = obj.get("geom_ids") or frozenset()
+                if self._is_object_on_floor(bid, geoms):
+                    target_on_floor = True
+                    break
+
+        # Receptacle uprightness (minimum upright_cos across receptacles; None if none)
+        rec_cos_vals: list[float] = []
+        rec_objs = [o for o in self._task_objects_info if o["role"] == "receptacle"]
+        if rec_objs:
+            for o in rec_objs:
+                bid = int(o["body_id"])
+                rec_cos_vals.append(float(self._data.xmat[bid].reshape(3, 3)[2, 2]))
+        elif self._dest_body_ids:
+            for bid in sorted(self._dest_body_ids):
+                rec_cos_vals.append(float(self._data.xmat[bid].reshape(3, 3)[2, 2]))
+        final_rec_up = round(float(min(rec_cos_vals)), 5) if rec_cos_vals else None
+
+        final_hand_contact = bool(self.check_hand_semantic_target_contact()["any"])
+        peak_jnts = {k: round(float(v), 5) for k, v in self._peak_fixture_joint_qpos.items()}
+        joint_extrema: dict[str, dict[str, Any]] = {}
+        for j in self._target_fixture_joints:
+            jn = str(j["name"])
+            final_q = float(self._data.qpos[int(j["qadr"])])
+            ex = self._fixture_joint_extrema.get(jn)
+            if ex is None:
+                init_q = float(j.get("init_qpos", final_q))
+                joint_extrema[jn] = {
+                    "init_q": round(init_q, 5),
+                    "min_q": round(min(init_q, final_q), 5),
+                    "min_q_step": 0 if init_q <= final_q else self.step_count,
+                    "max_q": round(max(init_q, final_q), 5),
+                    "max_q_step": 0 if init_q >= final_q else self.step_count,
+                    "min_abs_q": round(min(abs(init_q), abs(final_q)), 5),
+                    "min_abs_step": 0 if abs(init_q) <= abs(final_q) else self.step_count,
+                    "max_abs_q": round(max(abs(init_q), abs(final_q)), 5),
+                    "max_abs_step": 0 if abs(init_q) >= abs(final_q) else self.step_count,
+                    "final_q": round(final_q, 5),
+                    "final_step": int(self.step_count),
+                }
+            else:
+                joint_extrema[jn] = {
+                    "init_q": round(float(ex["init_q"]), 5),
+                    "min_q": round(float(ex["min_q"]), 5),
+                    "min_q_step": int(ex["min_q_step"]),
+                    "max_q": round(float(ex["max_q"]), 5),
+                    "max_q_step": int(ex["max_q_step"]),
+                    "min_abs_q": round(float(ex["min_abs_q"]), 5),
+                    "min_abs_step": int(ex["min_abs_step"]),
+                    "max_abs_q": round(float(ex["max_abs_q"]), 5),
+                    "max_abs_step": int(ex["max_abs_step"]),
+                    "post_min_max_abs_q": round(float(ex.get("post_min_max_abs_q", abs(final_q))), 5),
+                    "post_min_max_abs_step": int(ex.get("post_min_max_abs_step", self.step_count)),
+                    "final_q": round(final_q, 5),
+                    "final_step": int(self.step_count),
+                }
+        return {
+            "tail_max_target_speed_mps": tail_max_spd,
+            "tail_final5_mean_speed_mps": tail_final5_mean,
+            "tail_final_speed_mps": tail_final_spd,
+            "tail_max_hinge_angvel_radps": tail_max_angvel,
+            "tail_final5_mean_hinge_angvel_radps": tail_final5_angvel,
+            "tail_final_hinge_angvel_radps": tail_final_angvel,
+            "tail_is_angular": tail_is_angular,
+            "final_target_on_floor": bool(target_on_floor),
+            "final_receptacle_upright_cos": final_rec_up,
+            "final_hand_target_contact": final_hand_contact,
+            "peak_fixture_joint_qpos": peak_jnts,
+            "fixture_joint_extrema": joint_extrema,
         }
 
     def score(self) -> dict[str, Any]:
@@ -1973,10 +2941,14 @@ class NativeLocoManiLabEnv:
                 final_success = bool(self.base._check_success())
             except Exception:
                 final_success = False
-            if final_success and (self.ignore_step_budget or self.step_count <= self.max_steps):
+            if final_success and (self.ignore_step_budget or self.step_count <= self.effective_max_steps):
                 self.achieved_success = True
                 if self.first_success_step is None:
                     self.first_success_step = self.step_count
+            if final_success and self.step_count <= self.max_steps:
+                self.achieved_success_at_1x = True
+                if self.first_success_step_at_1x is None:
+                    self.first_success_step_at_1x = self.step_count
 
         achieved_success = bool(self.achieved_success or final_success)
         genuine = bool(
@@ -1992,15 +2964,20 @@ class NativeLocoManiLabEnv:
             "episode": self.episode,
             "steps": self.step_count,
             "max_steps": self.max_steps,
+            "effective_max_steps": self.effective_max_steps,
+            "step_budget_multiplier": self.step_budget_multiplier,
             "genuine_min_steps": self.genuine_min_steps,
             "sim_time_s": round(float(self._data.time), 4),
             "success": bool(final_success),
             "achieved_success": achieved_success,
+            "achieved_success_at_1x": bool(self.achieved_success_at_1x),
+            "first_success_step_at_1x": self.first_success_step_at_1x,
             "genuine": genuine,
             "first_success_step": self.first_success_step,
             "upright": upright,
             "final_pelvis_z": round(pel_z, 4),
             "final_upright_cos": round(upright_cos, 4),
+            "final_tail_metrics": self._compute_final_tail_metrics(),
         }
         (self.record_dir / "benchmark_result.json").write_text(
             json.dumps(result, indent=2), encoding="utf-8"
