@@ -1,0 +1,1314 @@
+"""Dual-clock whole-body execution session connecting online.py -> Governor -> Sparse5 ONNX -> LocoManiLab.
+
+Supports:
+  - ``paused=True``: deterministic synchronous stepping only during ``execute()`` (0 idle ticks).
+  - ``paused=False`` (``--unpaused``): 1:1 real-time 50 Hz physics/EGL owner thread that continuously
+    holds the last 6-keypoint pose + active Dex3 finger targets while the agent thinks, marshaling all
+    ``observe()``, ``perceive()``, ``perceive_region()``, ``execute()``, and ``close()`` calls safely
+    onto the single MuJoCo/EGL owning thread.
+"""
+
+from __future__ import annotations
+
+import math
+import queue
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+import numpy as np
+from PIL import Image
+
+from harness.env_adapter import (
+    DEFAULT_LOCOMANILAB_ROOT,
+    DEFAULT_POLICY_YAML,
+    DEX3_GRASP_POCKET_IN_WRIST,
+    NativeLocoManiLabEnv,
+    add_axis_ticks,
+    get_dex3_preset,
+    perceive_points_in_O,
+    perceive_regions_in_O,
+    render_marked_rgb,
+)
+from s0_data.agent_synth.online import (
+    CommandRejectedError,
+    ObsFrameO,
+    OnlineSparse5Compiler,
+    OnlineStartState,
+    palm_axes_from_quat,
+    quat_angle_rad,
+    quat_to_mat_wxyz,
+    se2_from_pelvis,
+    wrist_to_palm_pose,
+    yaw_from_quat_wxyz,
+)
+
+_FALL_PELVIS_Z_M = 0.42
+_SETTLE_TICKS = 25  # 0.5 s at 50 Hz
+
+
+def _pack_kp_6x7(pos_w: np.ndarray, quat_w: np.ndarray) -> np.ndarray:
+    out = np.empty((6, 7), dtype=np.float32)
+    out[:, :3] = np.asarray(pos_w, dtype=np.float32).reshape(6, 3)
+    out[:, 3:7] = np.asarray(quat_w, dtype=np.float32).reshape(6, 4)
+    return out
+
+
+def _rpy_deg_from_quat_wxyz(q_wxyz: np.ndarray) -> list[float]:
+    R = quat_to_mat_wxyz(q_wxyz)
+    pitch = math.asin(max(-1.0, min(1.0, -float(R[2, 0]))))
+    roll = math.atan2(float(R[2, 1]), float(R[2, 2]))
+    yaw = math.atan2(float(R[1, 0]), float(R[0, 0]))
+    return [
+        round(math.degrees(roll), 2),
+        round(math.degrees(pitch), 2),
+        round(math.degrees(yaw), 2),
+    ]
+
+
+@dataclass
+class _ObsSnapshot:
+    observation_id: str
+    sim_time_s: float
+    obs_frame: ObsFrameO
+    pelvis_pos_w: np.ndarray
+    pelvis_yaw_w: float
+    rgb: np.ndarray
+    rgb_ticked: np.ndarray
+    depth: np.ndarray
+    cam_state: dict[str, Any]
+    public_state: dict[str, Any]
+
+
+@dataclass
+class _OwnerRequest:
+    fn: Callable[[], Any]
+    event: threading.Event
+    result: Any = None
+    error: BaseException | None = None
+
+
+class HarnessSession:
+    """Interactive dual-clock session over ``NativeLocoManiLabEnv`` + ``Sparse5RuntimePolicy``."""
+
+    def __init__(
+        self,
+        task_id: str,
+        record_dir: str | Path,
+        *,
+        seed: int = 0,
+        episode: int = 0,
+        paused: bool = True,
+        policy_yaml: str | Path = DEFAULT_POLICY_YAML,
+        locomanilab_root: str | Path = DEFAULT_LOCOMANILAB_ROOT,
+        record_video: bool = False,
+        max_duration_s: float = 10.0,
+        ignore_step_budget: bool = False,
+        head_width: int = 480,
+        head_height: int = 360,
+    ) -> None:
+        self.task_id = str(task_id)
+        self.record_dir = Path(record_dir).resolve()
+        self.record_dir.mkdir(parents=True, exist_ok=True)
+        self.seed = int(seed)
+        self.episode = int(episode)
+        self.paused = bool(paused)
+        self.policy_yaml = Path(policy_yaml).resolve()
+        self.locomanilab_root = Path(locomanilab_root).resolve()
+        self.record_video = bool(record_video)
+        self.max_duration_s = float(max_duration_s)
+        self.ignore_step_budget = bool(ignore_step_budget)
+        self.head_width = int(head_width)
+        self.head_height = int(head_height)
+
+        self.compiler = OnlineSparse5Compiler(fps=50.0, max_duration_s=self.max_duration_s)
+
+        # Runtime objects (owned strictly by physics/EGL thread when paused=False)
+        self._env: NativeLocoManiLabEnv | None = None
+        self._policy: Any = None
+        self._governor: Any = None
+
+        # Active hold targets & Dex3 grip state
+        self._hold_kp_6x7: np.ndarray | None = None
+        self._hand_left_7: np.ndarray = get_dex3_preset("open", "left")
+        self._hand_right_7: np.ndarray = get_dex3_preset("open", "right")
+        self._grip_mode: dict[str, str] = {"left": "open", "right": "open"}
+        self._seq: int = 0
+
+        # Observation cache (keyed by observation_id)
+        self._obs_counter: int = 0
+        self._latest_obs_id: str | None = None
+        self._obs_cache: dict[str, _ObsSnapshot] = {}
+
+        # Idle-hold metrics (for paused=False real-time verification)
+        self._idle_ticks: int = 0
+        self._idle_seg_active: bool = False
+        self._idle_seg_ticks: int = 0
+        self._idle_seg_start_pelvis_w: np.ndarray | None = None
+        self._idle_seg_start_palms_w: dict[str, np.ndarray] | None = None
+        self._idle_seg_hand_baseline_err: dict[str, float] = {}
+        self._idle_seg_held_objects: dict[str, dict[str, Any]] = {}
+        self._idle_max_pelvis_drift_m: float = 0.0
+        self._idle_max_palm_drift_m: float = 0.0
+        self._idle_drift_30s_pelvis_m: float | None = None
+        self._idle_drift_30s_palm_m: float | None = None
+        self._idle_drift_60s_pelvis_m: float | None = None
+        self._idle_drift_60s_palm_m: float | None = None
+        self._idle_grip_drop: bool = False
+        self._last_grip_change_step: int = -1000
+
+        # Triple-track 50 Hz telemetry buffers
+        self._telemetry: dict[str, list[Any]] = {
+            "l1_nominal_kp": [],
+            "l2_dispatched_kp": [],
+            "l2_measured_kp": [],
+            "q_des_29": [],
+            "raw_action_29": [],
+            "q_meas_29": [],
+            "qd_meas_29": [],
+            "hand_cmd_14": [],
+            "hand_meas_14": [],
+            "torque_sat_frac": [],
+            "max_torque_ratio": [],
+            "hand_torque_sat_frac": [],
+            "max_hand_torque_ratio": [],
+            "self_collision": [],
+            "pelvis_z": [],
+            "upright_cos": [],
+            "hand_obj_contact_left": [],
+            "hand_obj_contact_right": [],
+            "hand_object_contact": [],
+            "object_max_speed_mps": [],
+            "target_speed_mps": [],
+            "target_disp_m": [],
+            "is_idle": [],
+            "sim_time_s": [],
+            "wall_time_s": [],
+            "vis_measured": [],
+            "vis_in_fov": [],
+            "vis_los_clear": [],
+        }
+        self._video_frames: list[np.ndarray] = []
+        self._video_path: Path | None = None
+        self._fell: bool = False
+        self._native_terminal_reached: bool = False
+        self._closed: bool = False
+        self._t0_wall: float = time.monotonic()
+
+        # Background physics/EGL owner thread for paused=False
+        self._cmd_queue: queue.Queue[_OwnerRequest | None] = queue.Queue()
+        self._stop_event = threading.Event()
+        self._owner_dead = threading.Event()
+        self._owner_error: BaseException | None = None
+        self._owner_thread: threading.Thread | None = None
+
+        if self.paused:
+            self._init_runtime_on_owner_thread()
+        else:
+            ready = threading.Event()
+            init_err: list[BaseException] = []
+
+            def _owner_loop() -> None:
+                try:
+                    self._init_runtime_on_owner_thread()
+                except BaseException as exc:
+                    init_err.append(exc)
+                    self._owner_error = RuntimeError(f"Physics owner thread crashed during init: {exc}")
+                    self._owner_error.__cause__ = exc
+                    self._owner_dead.set()
+                    ready.set()
+                    return
+                ready.set()
+                self._run_unpaused_loop()
+
+            self._owner_thread = threading.Thread(
+                target=_owner_loop, name="s0-physics-egl-owner", daemon=True
+            )
+            self._owner_thread.start()
+            ready.wait()
+            if init_err:
+                raise init_err[0]
+
+    # ------------------------------------------------------------------
+    # Properties
+    # ------------------------------------------------------------------
+
+    @property
+    def task_prompt(self) -> str:
+        return self._call_owner(lambda: self._env.prompt if self._env is not None else "")
+
+    @property
+    def latest_observation_id(self) -> str | None:
+        return self._latest_obs_id
+
+    @property
+    def max_steps(self) -> int:
+        return self._call_owner(lambda: self._env.max_steps if self._env is not None else 5000)
+
+    # ------------------------------------------------------------------
+    # Owner Thread Marshaling & Real-Time 50 Hz Loop
+    # ------------------------------------------------------------------
+
+    def _fail_queued_requests(self, err: BaseException) -> None:
+        while True:
+            try:
+                req = self._cmd_queue.get_nowait()
+            except queue.Empty:
+                break
+            if req is not None:
+                req.error = err
+                req.event.set()
+
+    def _call_owner(self, fn: Callable[[], Any], timeout_s: float = 60.0) -> Any:
+        if self.paused or self._owner_thread is None or threading.current_thread() is self._owner_thread:
+            return fn()
+        if self._closed:
+            raise RuntimeError("HarnessSession is already closed")
+        if self._owner_dead.is_set():
+            raise self._owner_error or RuntimeError("Physics owner thread has exited")
+        req = _OwnerRequest(fn=fn, event=threading.Event())
+        self._cmd_queue.put(req)
+        deadline = time.monotonic() + float(timeout_s)
+        while not req.event.wait(timeout=0.05):
+            if self._owner_dead.is_set():
+                raise self._owner_error or RuntimeError("Physics owner thread crashed while waiting for request")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out after {timeout_s:.1f}s waiting for physics owner thread")
+        if req.error is not None:
+            raise req.error
+        return req.result
+
+    def _init_runtime_on_owner_thread(self) -> None:
+        import importlib.util
+        import sys
+        import types
+
+        # s0_bridge.agent_api.__init__ eagerly imports transport.py (pyzmq), which is
+        # not needed for in-process governor/schema usage and may be absent in locomanilab/.venv.
+        if (
+            "s0_bridge.agent_api" not in sys.modules
+            and importlib.util.find_spec("zmq") is None
+        ):
+            import s0_bridge  # noqa: F401
+
+            pkg_dir = Path(__file__).resolve().parents[1] / "s0_bridge" / "agent_api"
+            pkg = types.ModuleType("s0_bridge.agent_api")
+            pkg.__path__ = [str(pkg_dir)]  # type: ignore[attr-defined]
+            pkg.__package__ = "s0_bridge.agent_api"
+            sys.modules["s0_bridge.agent_api"] = pkg
+
+        from s0_bridge.agent_api.governor import AgentCommandGovernor, GovernorConfig
+        from s0_bridge.agent_api.schema import Sparse5Frame
+        from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig, Sparse5RuntimePolicy
+
+        self._Sparse5Frame = Sparse5Frame
+
+        self._env = NativeLocoManiLabEnv(
+            self.task_id,
+            self.record_dir,
+            seed=self.seed,
+            episode=self.episode,
+            policy_yaml=self.policy_yaml,
+            locomanilab_root=self.locomanilab_root,
+            ignore_step_budget=self.ignore_step_budget,
+        )
+        cfg = Sparse5PolicyConfig.from_yaml(self.policy_yaml)
+        self._policy = Sparse5RuntimePolicy(cfg, expected_robot="unitree_g1")
+        self._policy.activate()
+
+        # Critical governor configuration: arm_reach_m=0.72 relative to torso center!
+        self._governor = AgentCommandGovernor(
+            GovernorConfig(
+                control_dt=0.02,
+                window_steps=self._policy.W,
+                drift_kp=0.5,
+                drift_vmax=0.25,
+                arm_reach_m=0.72,
+                max_lin_vel_mps=2.5,
+                max_ang_vel_radps=8.0,
+                timeout_s=1e9,
+                enable_drift_feedback=True,
+                enable_reach_clamp=True,
+                enable_rate_limit=True,
+            )
+        )
+
+        # Initial standing settle (25 ticks = 0.5 s holding spawned grounded pose)
+        pos_w, quat_w = self._env.read_sparse5_world()
+        init_kp = _pack_kp_6x7(pos_w, quat_w)
+        self._hold_kp_6x7 = init_kp.copy()
+        self._governor.reset(init_kp, now_s=0.0)
+
+        win_init = np.repeat(init_kp[None, :, :], self._policy.W + 1, axis=0)
+        for i in range(_SETTLE_TICKS):
+            self._step_single_tick(
+                win_init,
+                is_idle=False,
+                record_telemetry=False,
+                check_visibility=(i % 5 == 0),
+            )
+        # Re-anchor hold pose to settled grounded pose
+        pos_w, quat_w = self._env.read_sparse5_world()
+        self._hold_kp_6x7 = _pack_kp_6x7(pos_w, quat_w)
+        self._governor.reset(self._hold_kp_6x7, now_s=float(self._env._data.time))
+
+    def _run_unpaused_loop(self) -> None:
+        dt = 0.02
+        next_tick = time.monotonic()
+        try:
+            while not self._stop_event.is_set():
+                # Drain all pending RPC requests immediately
+                while True:
+                    try:
+                        req = self._cmd_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if req is None:
+                        self._stop_event.set()
+                        break
+                    try:
+                        req.result = req.fn()
+                    except BaseException as exc:
+                        req.error = exc
+                    finally:
+                        req.event.set()
+                    # Reset pacing clock after synchronous RPC/execute finishes
+                    next_tick = time.monotonic()
+
+                if self._stop_event.is_set():
+                    break
+
+                now = time.monotonic()
+                if now >= next_tick:
+                    if (
+                        not self._fell
+                        and not self._budget_exhausted()
+                        and self._env is not None
+                        and self._hold_kp_6x7 is not None
+                    ):
+                        self._step_idle_hold_tick()
+                    next_tick += dt
+                    # Prevent runaway catch-up if system paused
+                    if next_tick < now - 0.1:
+                        next_tick = now + dt
+                else:
+                    # Wait briefly on command queue until next 50 Hz tick
+                    timeout = max(0.0005, min(next_tick - now, 0.005))
+                    try:
+                        req = self._cmd_queue.get(timeout=timeout)
+                    except queue.Empty:
+                        continue
+                    if req is None:
+                        self._stop_event.set()
+                        break
+                    try:
+                        req.result = req.fn()
+                    except BaseException as exc:
+                        req.error = exc
+                    finally:
+                        req.event.set()
+                    next_tick = time.monotonic()
+        except Exception as exc:
+            err = RuntimeError(f"Physics owner thread crashed: {exc}")
+            err.__cause__ = exc
+            self._owner_error = err
+            self._owner_dead.set()
+            self._fail_queued_requests(err)
+        finally:
+            self._owner_dead.set()
+            self._fail_queued_requests(
+                self._owner_error or RuntimeError("Physics owner thread exited")
+            )
+
+    # ------------------------------------------------------------------
+    # Core 50 Hz Control Tick & Idle Tracking
+    # ------------------------------------------------------------------
+
+    def _budget_exhausted(self) -> bool:
+        return (
+            self._env is not None
+            and (not self.ignore_step_budget)
+            and (self._env.step_count >= self._env.max_steps)
+        )
+
+    def _public_budget_fields(self) -> dict[str, Any]:
+        if self._env is None:
+            return {
+                "sim_time_budget_s": 0.0,
+                "sim_time_remaining_s": 0.0,
+                "steps_remaining": 0,
+            }
+        max_steps = int(self._env.max_steps)
+        used_steps = (
+            max(0, int(self._env.step_count) - int(self._idle_ticks))
+            if (not self.paused and self.ignore_step_budget)
+            else int(self._env.step_count)
+        )
+        steps_rem = max(0, max_steps - used_steps)
+        return {
+            "sim_time_budget_s": round(max_steps * 0.02, 3),
+            "sim_time_remaining_s": round(steps_rem * 0.02, 3),
+            "steps_remaining": steps_rem,
+        }
+
+    def _compute_palms_world(self, pos_w: np.ndarray, quat_w: np.ndarray) -> dict[str, np.ndarray]:
+        lp, _ = wrist_to_palm_pose(
+            pos_w[2],
+            quat_w[2],
+            DEX3_GRASP_POCKET_IN_WRIST["left"]["pos"],
+            DEX3_GRASP_POCKET_IN_WRIST["left"]["quat"],
+        )
+        rp, _ = wrist_to_palm_pose(
+            pos_w[3],
+            quat_w[3],
+            DEX3_GRASP_POCKET_IN_WRIST["right"]["pos"],
+            DEX3_GRASP_POCKET_IN_WRIST["right"]["quat"],
+        )
+        return {"left": lp, "right": rp}
+
+    def _compute_palm_poses_world(
+        self, pos_w: np.ndarray, quat_w: np.ndarray
+    ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        lp, lq = wrist_to_palm_pose(
+            pos_w[2],
+            quat_w[2],
+            DEX3_GRASP_POCKET_IN_WRIST["left"]["pos"],
+            DEX3_GRASP_POCKET_IN_WRIST["left"]["quat"],
+        )
+        rp, rq = wrist_to_palm_pose(
+            pos_w[3],
+            quat_w[3],
+            DEX3_GRASP_POCKET_IN_WRIST["right"]["pos"],
+            DEX3_GRASP_POCKET_IN_WRIST["right"]["quat"],
+        )
+        return {"left": (lp, lq), "right": (rp, rq)}
+
+    def _begin_idle_segment_if_needed(self) -> None:
+        if self._idle_seg_active or self._env is None:
+            return
+        pos_w, quat_w = self._env.read_sparse5_world()
+        palm_poses = self._compute_palm_poses_world(pos_w, quat_w)
+        self._idle_seg_active = True
+        self._idle_seg_ticks = 0
+        self._idle_seg_start_pelvis_w = pos_w[0].copy()
+        self._idle_seg_start_palms_w = {
+            "left": palm_poses["left"][0].copy(),
+            "right": palm_poses["right"][0].copy(),
+        }
+        proprio = self._env.read_proprio()
+        self._idle_seg_hand_baseline_err = {
+            "left": float(np.mean(np.abs(proprio["hand_left_q_7"] - self._hand_left_7))),
+            "right": float(np.mean(np.abs(proprio["hand_right_q_7"] - self._hand_right_7))),
+        }
+        # Snapshot any movable object currently held by an active closed grip
+        self._idle_seg_held_objects = {}
+        for side in ("left", "right"):
+            if self._grip_mode[side] == "open":
+                continue
+            palm_p, palm_q = palm_poses[side]
+            held = self._env.find_held_movable_object(
+                side, palm_pos_w=palm_p, palm_quat_w=palm_q, proximity_m=0.04
+            )
+            if held is not None:
+                self._idle_seg_held_objects[side] = held
+
+    def _end_idle_segment(self) -> None:
+        self._idle_seg_active = False
+        self._idle_seg_held_objects = {}
+
+    def _step_idle_hold_tick(self) -> None:
+        assert self._env is not None and self._hold_kp_6x7 is not None
+        if self._budget_exhausted():
+            return
+        self._begin_idle_segment_if_needed()
+        win = np.repeat(self._hold_kp_6x7[None, :, :], self._policy.W + 1, axis=0)
+        tick_idx = len(self._telemetry["sim_time_s"])
+        info = self._step_single_tick(
+            win,
+            is_idle=True,
+            record_telemetry=True,
+            check_visibility=(tick_idx % 5 == 0),
+        )
+        if not info.get("stepped", True):
+            return
+        self._idle_ticks += 1
+        self._idle_seg_ticks += 1
+
+        if info["pelvis_z"] < _FALL_PELVIS_Z_M:
+            self._fell = True
+
+        # Measure idle drift from segment start
+        pos_w, quat_w = self._env.read_sparse5_world()
+        palm_poses = self._compute_palm_poses_world(pos_w, quat_w)
+        palms_w = {"left": palm_poses["left"][0], "right": palm_poses["right"][0]}
+        assert self._idle_seg_start_pelvis_w is not None and self._idle_seg_start_palms_w is not None
+
+        pel_drift = float(np.linalg.norm(pos_w[0] - self._idle_seg_start_pelvis_w))
+        palm_drift = max(
+            float(np.linalg.norm(palms_w["left"] - self._idle_seg_start_palms_w["left"])),
+            float(np.linalg.norm(palms_w["right"] - self._idle_seg_start_palms_w["right"])),
+        )
+        self._idle_max_pelvis_drift_m = max(self._idle_max_pelvis_drift_m, pel_drift)
+        self._idle_max_palm_drift_m = max(self._idle_max_palm_drift_m, palm_drift)
+
+        # Record 30 s (1500 ticks) and 60 s (3000 ticks) window maxima
+        if self._idle_seg_ticks == 1500:
+            self._idle_drift_30s_pelvis_m = self._idle_max_pelvis_drift_m
+            self._idle_drift_30s_palm_m = self._idle_max_palm_drift_m
+        elif self._idle_seg_ticks == 3000:
+            self._idle_drift_60s_pelvis_m = self._idle_max_pelvis_drift_m
+            self._idle_drift_60s_palm_m = self._idle_max_palm_drift_m
+
+        # Detect unexpected Dex3 grip release OR held movable object slip/drop during idle hold
+        if self._env.step_count - self._last_grip_change_step >= 25:
+            proprio = self._env.read_proprio()
+            for side, target_7, meas_7 in (
+                ("left", self._hand_left_7, proprio["hand_left_q_7"]),
+                ("right", self._hand_right_7, proprio["hand_right_q_7"]),
+            ):
+                if self._grip_mode[side] == "open":
+                    continue
+                target_norm = float(np.linalg.norm(target_7))
+                if target_norm > 0.2:
+                    closure_proj = float(np.dot(meas_7, target_7)) / (target_norm * target_norm)
+                    if closure_proj < 0.35:
+                        self._idle_grip_drop = True
+
+        for side, held_info in list(self._idle_seg_held_objects.items()):
+            if self._grip_mode[side] == "open":
+                continue
+            palm_p, palm_q = palm_poses[side]
+            if self._env.check_held_object_dropped(
+                held_info, side, palm_pos_w=palm_p, palm_quat_w=palm_q, slip_thresh_m=0.06
+            ):
+                self._idle_grip_drop = True
+
+    def _step_single_tick(
+        self,
+        ref_win: np.ndarray,
+        *,
+        is_idle: bool,
+        record_telemetry: bool = True,
+        check_visibility: bool = False,
+    ) -> dict[str, Any]:
+        assert self._env is not None and self._policy is not None and self._governor is not None
+        if self._budget_exhausted():
+            return self._env.step_pd(
+                self._env.default_qpos_29,
+                self._policy.cfg.joint_kp,
+                self._policy.cfg.joint_kd,
+                self._hand_left_7,
+                self._hand_right_7,
+            )
+
+        proprio = self._env.read_proprio()
+        pos_w_pre, _ = self._env.read_sparse5_world()
+        sim_t = float(self._env._data.time)
+        self._seq += 1
+
+        frame = self._Sparse5Frame(
+            keypoints=ref_win[0],
+            future_keypoints=ref_win,
+            timestamp_s=sim_t,
+            seq=self._seq,
+            hold=0.0,
+        )
+        self._governor.ingest(frame, now_s=sim_t)
+        governed_win = self._governor.step(
+            sim_pelvis_xy=pos_w_pre[0, :2].astype(np.float32), now_s=sim_t
+        )
+
+        q_des_29, raw_action = self._policy.step(
+            proprio["q_29"],
+            proprio["qd_29"],
+            proprio["root_quat_wxyz"],
+            proprio["root_angvel_b"],
+            governed_win,
+            hold=0.0,
+            input_in_target_order=False,
+        )
+        step_info = self._env.step_pd(
+            q_des_29,
+            self._policy.cfg.joint_kp,
+            self._policy.cfg.joint_kd,
+            self._hand_left_7,
+            self._hand_right_7,
+        )
+        if not step_info.get("stepped", True):
+            return step_info
+
+        vis_measured = False
+        vis_in_fov = False
+        vis_los_clear = False
+        if check_visibility:
+            vis = self._env.check_target_visibility_los(
+                width=self.head_width, height=self.head_height
+            )
+            vis_measured = True
+            vis_in_fov = bool(vis["in_fov"])
+            vis_los_clear = bool(vis["los_clear"])
+
+        if record_telemetry:
+            pos_w_post, quat_w_post = self._env.read_sparse5_world()
+            meas_kp = _pack_kp_6x7(pos_w_post, quat_w_post)
+            post_prop = self._env.read_proprio()
+
+            self._telemetry["l1_nominal_kp"].append(ref_win[0].astype(np.float32).copy())
+            self._telemetry["l2_dispatched_kp"].append(governed_win[0].astype(np.float32).copy())
+            self._telemetry["l2_measured_kp"].append(meas_kp)
+            self._telemetry["q_des_29"].append(q_des_29.astype(np.float32).copy())
+            self._telemetry["raw_action_29"].append(raw_action.astype(np.float32).copy())
+            self._telemetry["q_meas_29"].append(post_prop["q_29"].copy())
+            self._telemetry["qd_meas_29"].append(post_prop["qd_29"].copy())
+            self._telemetry["hand_cmd_14"].append(
+                np.concatenate([self._hand_left_7, self._hand_right_7]).astype(np.float32)
+            )
+            self._telemetry["hand_meas_14"].append(
+                np.concatenate(
+                    [post_prop["hand_left_q_7"], post_prop["hand_right_q_7"]]
+                ).astype(np.float32)
+            )
+            self._telemetry["torque_sat_frac"].append(float(step_info["torque_sat_frac"]))
+            self._telemetry["max_torque_ratio"].append(float(step_info["max_torque_ratio"]))
+            self._telemetry["hand_torque_sat_frac"].append(
+                float(step_info.get("hand_torque_sat_frac", 0.0))
+            )
+            self._telemetry["max_hand_torque_ratio"].append(
+                float(step_info.get("max_hand_torque_ratio", 0.0))
+            )
+            self._telemetry["self_collision"].append(bool(step_info["self_collision"]))
+            self._telemetry["pelvis_z"].append(float(step_info["pelvis_z"]))
+            self._telemetry["upright_cos"].append(float(step_info["upright_cos"]))
+            self._telemetry["hand_obj_contact_left"].append(bool(step_info["hand_obj_contact_left"]))
+            self._telemetry["hand_obj_contact_right"].append(bool(step_info["hand_obj_contact_right"]))
+            self._telemetry["hand_object_contact"].append(
+                bool(
+                    step_info.get(
+                        "hand_target_contact",
+                        step_info["hand_obj_contact_left"] or step_info["hand_obj_contact_right"],
+                    )
+                )
+            )
+            target_spd = float(step_info.get("target_speed_mps", step_info["object_max_speed_mps"]))
+            self._telemetry["object_max_speed_mps"].append(target_spd)
+            self._telemetry["target_speed_mps"].append(target_spd)
+            self._telemetry["target_disp_m"].append(float(step_info.get("target_disp_m", 0.0)))
+            self._telemetry["is_idle"].append(bool(is_idle))
+            self._telemetry["sim_time_s"].append(float(step_info["sim_time_s"]))
+            self._telemetry["wall_time_s"].append(float(time.monotonic() - self._t0_wall))
+            self._telemetry["vis_measured"].append(vis_measured)
+            self._telemetry["vis_in_fov"].append(vis_in_fov)
+            self._telemetry["vis_los_clear"].append(vis_los_clear)
+
+            if self.record_video and (len(self._telemetry["sim_time_s"]) % 2 == 0):
+                self._capture_video_frame()
+
+        return step_info
+
+    def _capture_video_frame(self) -> None:
+        assert self._env is not None
+        try:
+            head_rgb, _, _ = self._env.render_head_rgbd(width=320, height=240)
+            over_rgb = self._env.render_overview_rgb(width=320, height=240)
+            frame = np.concatenate([head_rgb, over_rgb], axis=1)
+            self._video_frames.append(frame)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Public Agent-Facing Operations (All Marshaled Safely onto Owner)
+    # ------------------------------------------------------------------
+
+    def _observe_impl(self) -> dict[str, Any]:
+        assert self._env is not None
+        rgb, depth, cam_state = self._env.render_head_rgbd(
+            width=self.head_width, height=self.head_height
+        )
+        rgb_ticked = add_axis_ticks(rgb)
+        pos_w, quat_w = self._env.read_sparse5_world()
+        obs_frame = se2_from_pelvis(pos_w[0], quat_w[0])
+        pos_O, quat_O = obs_frame.world_to_O_pose(pos_w, quat_w)
+
+        hands_O: dict[str, Any] = {}
+        for side, w_idx in (("left", 2), ("right", 3)):
+            p_loc = DEX3_GRASP_POCKET_IN_WRIST[side]["pos"]
+            q_loc = DEX3_GRASP_POCKET_IN_WRIST[side]["quat"]
+            palm_p, palm_q = wrist_to_palm_pose(pos_O[w_idx], quat_O[w_idx], p_loc, q_loc)
+            normal, fingers, thumb = palm_axes_from_quat(palm_q, side)  # type: ignore[arg-type]
+            hands_O[side] = {
+                "palm_pos_O": [round(float(x), 4) for x in palm_p],
+                "palm_normal_O": [round(float(x), 3) for x in normal],
+                "fingers_dir_O": [round(float(x), 3) for x in fingers],
+                "thumb_dir_O": [round(float(x), 3) for x in thumb],
+                "grip": self._grip_mode[side],
+            }
+
+        self._obs_counter += 1
+        obs_id = f"obs_{self._obs_counter:04d}"
+        sim_t = float(self._env._data.time)
+        pel_xmat = self._env._data.xmat[self._env.phys_pelvis_id].reshape(3, 3)
+        upright_cos = float(pel_xmat[2, 2])
+        upright = (float(pos_w[0, 2]) >= _FALL_PELVIS_Z_M) and (upright_cos >= 0.75)
+
+        public_state = {
+            "observation_id": obs_id,
+            "task_prompt": self._env.prompt,
+            "sim_time_s": round(sim_t, 3),
+            **self._public_budget_fields(),
+            "pelvis_z_m": round(float(pos_w[0, 2]), 4),
+            "torso_rpy_deg": _rpy_deg_from_quat_wxyz(quat_O[1]),
+            "upright": upright,
+            "fell": self._fell,
+            "hands": hands_O,
+            "camera": {
+                "width": self.head_width,
+                "height": self.head_height,
+                "fovy_deg": round(float(cam_state["fovy_deg"]), 2),
+                "coord_range": [0, 1000],
+            },
+        }
+        snap = _ObsSnapshot(
+            observation_id=obs_id,
+            sim_time_s=sim_t,
+            obs_frame=obs_frame,
+            pelvis_pos_w=pos_w[0].copy(),
+            pelvis_yaw_w=float(yaw_from_quat_wxyz(quat_w[0])),
+            rgb=rgb,
+            rgb_ticked=rgb_ticked,
+            depth=depth,
+            cam_state=cam_state,
+            public_state=public_state,
+        )
+        self._obs_cache[obs_id] = snap
+        # Keep cache bounded
+        if len(self._obs_cache) > 16:
+            oldest = sorted(self._obs_cache.keys())[0]
+            del self._obs_cache[oldest]
+        self._latest_obs_id = obs_id
+
+        return {
+            **public_state,
+            "rgb": rgb_ticked,
+        }
+
+    def observe(self) -> dict[str, Any]:
+        """Capture fresh RGB-D head observation and proprioceptive summary in frame ``O``."""
+        return self._call_owner(self._observe_impl)
+
+    def _perceive_impl(self, points: Sequence[Any], observation_id: str) -> dict[str, Any]:
+        snap = self._obs_cache.get(str(observation_id))
+        if snap is None:
+            return {
+                "status": "rejected",
+                "reason": "STALE_OBSERVATION_ID",
+                "message": f"Unknown or expired observation_id={observation_id!r}; call robot_observe first.",
+            }
+        pts_O = perceive_points_in_O(
+            snap.depth,
+            points,
+            fovy_deg=snap.cam_state["fovy_deg"],
+            cam_pos_w=snap.cam_state["cam_pos_w"],
+            cam_rot_w=snap.cam_state["cam_rot_w"],
+            obs_frame=snap.obs_frame,
+        )
+        marked = render_marked_rgb(snap.rgb, points)
+        return {
+            "status": "ok",
+            "observation_id": snap.observation_id,
+            "points": pts_O,
+            "rgb": marked,
+        }
+
+    def perceive(self, points: Sequence[Any], observation_id: str) -> dict[str, Any]:
+        """Unproject 0-1000 image points from a cached head observation into frame ``O``."""
+        return self._call_owner(lambda: self._perceive_impl(points, observation_id))
+
+    def _perceive_region_impl(self, boxes: Sequence[Any], observation_id: str) -> dict[str, Any]:
+        snap = self._obs_cache.get(str(observation_id))
+        if snap is None:
+            return {
+                "status": "rejected",
+                "reason": "STALE_OBSERVATION_ID",
+                "message": f"Unknown or expired observation_id={observation_id!r}; call robot_observe first.",
+            }
+        regions_O = perceive_regions_in_O(
+            snap.depth,
+            boxes,
+            fovy_deg=snap.cam_state["fovy_deg"],
+            cam_pos_w=snap.cam_state["cam_pos_w"],
+            cam_rot_w=snap.cam_state["cam_rot_w"],
+            obs_frame=snap.obs_frame,
+        )
+        marked = render_marked_rgb(snap.rgb, [], boxes_0_1000=boxes)
+        return {
+            "status": "ok",
+            "observation_id": snap.observation_id,
+            "regions": regions_O,
+            "rgb": marked,
+        }
+
+    def perceive_region(self, boxes: Sequence[Any], observation_id: str) -> dict[str, Any]:
+        """Unproject 0-1000 bounding boxes from a cached head observation into 3D bounds in ``O``."""
+        return self._call_owner(lambda: self._perceive_region_impl(boxes, observation_id))
+
+    def _execute_impl(
+        self, command_dict: dict[str, Any], observation_id: str | None = None
+    ) -> dict[str, Any]:
+        assert self._env is not None and self._policy is not None
+        if self._fell:
+            fresh_obs = self._observe_impl()
+            return {
+                "status": "stopped",
+                "stop_reason": "fell",
+                "message": "Robot has already fallen (pelvis_z < 0.42 m); call robot_finish.",
+                "steps_executed": 0,
+                "duration_s": 0.0,
+                "fell": True,
+                "episode_budget_exhausted": self._budget_exhausted(),
+                **self._public_budget_fields(),
+                "observation": fresh_obs,
+            }
+
+        if self._budget_exhausted():
+            fresh_obs = self._observe_impl()
+            return {
+                "status": "stopped",
+                "stop_reason": "step_budget_exhausted",
+                "message": "Native episode step budget exhausted; call robot_finish.",
+                "steps_executed": 0,
+                "duration_s": 0.0,
+                "fell": self._fell,
+                "episode_budget_exhausted": True,
+                **self._public_budget_fields(),
+                "observation": fresh_obs,
+            }
+
+        # Preserve captured ObsFrameO snapshot & reject stale drifted observations
+        pos_w_start, quat_w_start = self._env.read_sparse5_world()
+        if observation_id is not None:
+            snap = self._obs_cache.get(str(observation_id))
+            if snap is None:
+                return {
+                    "status": "rejected",
+                    "reason": "OBSERVATION_STALE",
+                    "message": (
+                        f"Unknown or expired observation_id={observation_id!r}; "
+                        "call robot_observe again."
+                    ),
+                    "observation_id": observation_id,
+                    **self._public_budget_fields(),
+                }
+            xy_drift = float(np.linalg.norm(pos_w_start[0, :2] - snap.pelvis_pos_w[:2]))
+            live_yaw = float(yaw_from_quat_wxyz(quat_w_start[0]))
+            dyaw = math.atan2(
+                math.sin(live_yaw - snap.pelvis_yaw_w), math.cos(live_yaw - snap.pelvis_yaw_w)
+            )
+            yaw_drift_deg = abs(math.degrees(dyaw))
+            if xy_drift > 0.10 or yaw_drift_deg > 10.0:
+                return {
+                    "status": "rejected",
+                    "reason": "OBSERVATION_STALE",
+                    "message": (
+                        f"Observation {observation_id!r} is stale: pelvis drifted "
+                        f"{xy_drift:.3f} m XY and {yaw_drift_deg:.1f} deg yaw since capture "
+                        "(limits: 0.10 m XY, 10.0 deg yaw). Call robot_observe again before executing."
+                    ),
+                    "details": {
+                        "xy_drift_m": round(xy_drift, 4),
+                        "yaw_drift_deg": round(yaw_drift_deg, 2),
+                        "max_xy_drift_m": 0.10,
+                        "max_yaw_drift_deg": 10.0,
+                    },
+                    "observation_id": observation_id,
+                    **self._public_budget_fields(),
+                }
+            pos_O_start, quat_O_start = snap.obs_frame.world_to_O_pose(pos_w_start, quat_w_start)
+            start_state = OnlineStartState(
+                robot="unitree_g1",
+                obs_frame=snap.obs_frame,
+                sparse5_pos_O=pos_O_start,
+                sparse5_quat_O=quat_O_start,
+                sparse5_pos_W=pos_w_start,
+                sparse5_quat_W=quat_w_start,
+                palm_pos_in_wrist_l=DEX3_GRASP_POCKET_IN_WRIST["left"]["pos"],
+                palm_quat_in_wrist_l=DEX3_GRASP_POCKET_IN_WRIST["left"]["quat"],
+                palm_pos_in_wrist_r=DEX3_GRASP_POCKET_IN_WRIST["right"]["pos"],
+                palm_quat_in_wrist_r=DEX3_GRASP_POCKET_IN_WRIST["right"]["quat"],
+            )
+        else:
+            start_state = OnlineStartState.from_world(
+                "unitree_g1",
+                pos_w_start,
+                quat_w_start,
+                palm_pos_in_wrist_l=DEX3_GRASP_POCKET_IN_WRIST["left"]["pos"],
+                palm_quat_in_wrist_l=DEX3_GRASP_POCKET_IN_WRIST["left"]["quat"],
+                palm_pos_in_wrist_r=DEX3_GRASP_POCKET_IN_WRIST["right"]["pos"],
+                palm_quat_in_wrist_r=DEX3_GRASP_POCKET_IN_WRIST["right"]["quat"],
+            )
+
+        self._end_idle_segment()
+
+        try:
+            traj = self.compiler.compile(start_state, command_dict)
+        except CommandRejectedError as exc:
+            return {
+                "status": "rejected",
+                "reason": exc.reason,
+                "message": exc.message,
+                "details": exc.details,
+                "observation_id": observation_id or self._latest_obs_id,
+                **self._public_budget_fields(),
+            }
+
+        n_frames = int(traj.sparse5_pos_W.shape[0])
+        kp_traj = np.concatenate([traj.sparse5_pos_W, traj.sparse5_quat_W], axis=-1).astype(
+            np.float32
+        )  # (T, 6, 7)
+
+        # Build frame -> list of (side, grip_mode)
+        sched_by_frame: dict[int, list[tuple[str, str]]] = {}
+        for f_idx, side, mode in traj.finger_schedule:
+            sched_by_frame.setdefault(int(f_idx), []).append((str(side), str(mode)))
+
+        w_steps = self._policy.W
+        steps_executed = 0
+        stop_reason = "completed"
+        dt = 0.02
+        next_tick = time.monotonic()
+
+        for t in range(n_frames):
+            if self._budget_exhausted():
+                stop_reason = "step_budget_exhausted"
+                break
+
+            # Apply scheduled Dex3 finger target updates (persists across turns & idle!)
+            if t in sched_by_frame:
+                for side, mode in sched_by_frame[t]:
+                    preset = get_dex3_preset(mode, side)
+                    if side == "left":
+                        self._hand_left_7 = preset
+                    else:
+                        self._hand_right_7 = preset
+                    self._grip_mode[side] = mode
+                    self._last_grip_change_step = self._env.step_count
+
+            # Assemble (W+1, 6, 7) future lookahead window clamped at n_frames - 1
+            idxs = np.minimum(t + np.arange(w_steps + 1), n_frames - 1)
+            ref_win = kp_traj[idxs]
+            self._hold_kp_6x7 = ref_win[0].copy()
+
+            tick_idx = len(self._telemetry["sim_time_s"])
+            step_info = self._step_single_tick(
+                ref_win,
+                is_idle=False,
+                record_telemetry=True,
+                check_visibility=(tick_idx == 0 or (t % 5 == 0)),
+            )
+            if not step_info.get("stepped", True):
+                stop_reason = "step_budget_exhausted"
+                break
+            steps_executed += 1
+
+            # NEVER break out early on private native _check_success()!
+            # Only public stop conditions (fell or public step budget) may terminate early.
+            if step_info["pelvis_z"] < _FALL_PELVIS_Z_M:
+                self._fell = True
+                stop_reason = "fell"
+                break
+            if step_info["budget_exhausted"]:
+                stop_reason = "step_budget_exhausted"
+                break
+
+            if not self.paused:
+                next_tick += dt
+                rem = next_tick - time.monotonic()
+                if rem > 0.0:
+                    time.sleep(rem)
+
+        # Compute cmd vs measured tracking receipt in start observation frame O
+        pos_w_end, quat_w_end = self._env.read_sparse5_world()
+        end_pos_O, end_quat_O = start_state.obs_frame.world_to_O_pose(pos_w_end, quat_w_end)
+
+        cmd_end_idx = min(max(steps_executed - 1, 0), n_frames - 1)
+        cmd_pel_O = traj.sparse5_pos_O[cmd_end_idx, 0].astype(np.float64)
+        cmd_pel_yaw = math.degrees(yaw_from_quat_wxyz(traj.sparse5_quat_O[cmd_end_idx, 0]))
+        meas_pel_yaw = math.degrees(yaw_from_quat_wxyz(end_quat_O[0]))
+
+        cmd_palms_O = {}
+        meas_palms_O = {}
+        palm_err_m = {}
+        for side, w_idx in (("left", 2), ("right", 3)):
+            p_loc = DEX3_GRASP_POCKET_IN_WRIST[side]["pos"]
+            q_loc = DEX3_GRASP_POCKET_IN_WRIST[side]["quat"]
+            cp_w = traj.palm_target_pos_W[side][cmd_end_idx].astype(np.float64)
+            cp_O = start_state.obs_frame.world_to_O_point(cp_w)
+            mp_O, _ = wrist_to_palm_pose(end_pos_O[w_idx], end_quat_O[w_idx], p_loc, q_loc)
+            cmd_palms_O[side] = [round(float(x), 4) for x in cp_O]
+            meas_palms_O[side] = [round(float(x), 4) for x in mp_O]
+            palm_err_m[side] = round(float(np.linalg.norm(mp_O - cp_O)), 4)
+
+        fresh_obs = self._observe_impl()
+        receipt = {
+            "status": "ok" if not self._fell else "stopped",
+            "stop_reason": stop_reason,
+            "steps_executed": steps_executed,
+            "duration_s": round(steps_executed * 0.02, 3),
+            "stretched": bool(traj.notes.get("stretched", False)),
+            "stretched_duration_s": traj.notes.get("stretched_duration_s"),
+            "fell": self._fell,
+            "episode_budget_exhausted": self._budget_exhausted(),
+            **self._public_budget_fields(),
+            "cmd_vs_measured": {
+                "pelvis_cmd_O": [round(float(x), 4) for x in cmd_pel_O],
+                "pelvis_meas_O": [round(float(x), 4) for x in end_pos_O[0]],
+                "pelvis_pos_err_m": round(float(np.linalg.norm(end_pos_O[0] - cmd_pel_O)), 4),
+                "pelvis_yaw_cmd_deg": round(cmd_pel_yaw, 2),
+                "pelvis_yaw_meas_deg": round(meas_pel_yaw, 2),
+                "left_palm_cmd_O": cmd_palms_O["left"],
+                "left_palm_meas_O": meas_palms_O["left"],
+                "left_palm_err_m": palm_err_m["left"],
+                "right_palm_cmd_O": cmd_palms_O["right"],
+                "right_palm_meas_O": meas_palms_O["right"],
+                "right_palm_err_m": palm_err_m["right"],
+                "grip": dict(self._grip_mode),
+            },
+            "observation": fresh_obs,
+        }
+        return receipt
+
+    def execute(
+        self, command_dict: dict[str, Any], observation_id: str | None = None
+    ) -> dict[str, Any]:
+        """Compile and execute a whole-body ``Sparse5Command`` and return receipt + fresh observation."""
+        return self._call_owner(lambda: self._execute_impl(command_dict, observation_id))
+
+    def get_private_score(self) -> dict[str, Any]:
+        """Evaluate private native benchmark score (NEVER exposed to the agent!)."""
+        return self._call_owner(lambda: self._env.score() if self._env is not None else {})
+
+    def get_idle_stats(self) -> dict[str, Any]:
+        """Return measured idle-hold drift & grip retention diagnostics."""
+        return self._call_owner(
+            lambda: {
+                "paused": self.paused,
+                "idle_ticks": int(self._idle_ticks),
+                "idle_duration_s": round(self._idle_ticks * 0.02, 3),
+                "idle_max_pelvis_drift_m": round(float(self._idle_max_pelvis_drift_m), 5),
+                "idle_max_palm_drift_m": round(float(self._idle_max_palm_drift_m), 5),
+                "idle_drift_30s_pelvis_m": (
+                    None
+                    if self._idle_drift_30s_pelvis_m is None
+                    else round(float(self._idle_drift_30s_pelvis_m), 5)
+                ),
+                "idle_drift_30s_palm_m": (
+                    None
+                    if self._idle_drift_30s_palm_m is None
+                    else round(float(self._idle_drift_30s_palm_m), 5)
+                ),
+                "idle_drift_60s_pelvis_m": (
+                    None
+                    if self._idle_drift_60s_pelvis_m is None
+                    else round(float(self._idle_drift_60s_pelvis_m), 5)
+                ),
+                "idle_drift_60s_palm_m": (
+                    None
+                    if self._idle_drift_60s_palm_m is None
+                    else round(float(self._idle_drift_60s_palm_m), 5)
+                ),
+                "idle_grip_drop": bool(self._idle_grip_drop),
+            }
+        )
+
+    def _save_telemetry_impl(self) -> Path:
+        out_path = self.record_dir / "exec_50hz.npz"
+        n = len(self._telemetry["sim_time_s"])
+        if n == 0:
+            l1_kp = np.zeros((0, 6, 7), dtype=np.float32)
+            l2_kp = np.zeros((0, 6, 7), dtype=np.float32)
+            meas_kp = np.zeros((0, 6, 7), dtype=np.float32)
+            q_meas = np.zeros((0, 29), dtype=np.float32)
+            qd_meas = np.zeros((0, 29), dtype=np.float32)
+            sim_t = np.zeros((0,), dtype=np.float64)
+            arrays = {
+                "time_s": sim_t,
+                "sim_time_s": sim_t,
+                "wall_time_s": np.zeros((0,), dtype=np.float64),
+                "qpos": q_meas,
+                "qvel": qd_meas,
+                "q_meas_29": q_meas,
+                "qd_meas_29": qd_meas,
+                "q_des_29": np.zeros((0, 29), dtype=np.float32),
+                "raw_action_29": np.zeros((0, 29), dtype=np.float32),
+                "hand_cmd_14": np.zeros((0, 14), dtype=np.float32),
+                "hand_meas_14": np.zeros((0, 14), dtype=np.float32),
+                "l1_nominal_kp": l1_kp,
+                "l2_dispatched_kp": l2_kp,
+                "l2_measured_kp": meas_kp,
+                "l1_sparse5_pos_W": np.zeros((0, 6, 3), dtype=np.float32),
+                "l2_ref_kp_W": l2_kp,
+                "meas_sparse5_pos_W": np.zeros((0, 6, 3), dtype=np.float32),
+                "torque_sat_frac": np.zeros((0,), dtype=np.float32),
+                "max_torque_ratio": np.zeros((0,), dtype=np.float32),
+                "hand_torque_sat_frac": np.zeros((0,), dtype=np.float32),
+                "max_hand_torque_ratio": np.zeros((0,), dtype=np.float32),
+                "self_collision": np.zeros((0,), dtype=np.bool_),
+                "pelvis_z": np.zeros((0,), dtype=np.float32),
+                "upright_cos": np.zeros((0,), dtype=np.float32),
+                "hand_obj_contact_left": np.zeros((0,), dtype=np.bool_),
+                "hand_obj_contact_right": np.zeros((0,), dtype=np.bool_),
+                "hand_object_contact": np.zeros((0,), dtype=np.bool_),
+                "object_max_speed_mps": np.zeros((0,), dtype=np.float32),
+                "target_speed_mps": np.zeros((0,), dtype=np.float32),
+                "target_disp_m": np.zeros((0,), dtype=np.float32),
+                "is_idle": np.zeros((0,), dtype=np.bool_),
+                "vis_measured": np.zeros((0,), dtype=np.bool_),
+                "vis_in_fov": np.zeros((0,), dtype=np.bool_),
+                "vis_los_clear": np.zeros((0,), dtype=np.bool_),
+            }
+        else:
+            l1_kp = np.stack(self._telemetry["l1_nominal_kp"], axis=0)
+            l2_kp = np.stack(self._telemetry["l2_dispatched_kp"], axis=0)
+            meas_kp = np.stack(self._telemetry["l2_measured_kp"], axis=0)
+            q_meas = np.stack(self._telemetry["q_meas_29"], axis=0)
+            qd_meas = np.stack(self._telemetry["qd_meas_29"], axis=0)
+            sim_t = np.asarray(self._telemetry["sim_time_s"], dtype=np.float64)
+            target_spd = np.asarray(self._telemetry["target_speed_mps"], dtype=np.float32)
+            arrays = {
+                "time_s": sim_t,
+                "sim_time_s": sim_t,
+                "wall_time_s": np.asarray(self._telemetry["wall_time_s"], dtype=np.float64),
+                "qpos": q_meas,
+                "qvel": qd_meas,
+                "q_meas_29": q_meas,
+                "qd_meas_29": qd_meas,
+                "q_des_29": np.stack(self._telemetry["q_des_29"], axis=0),
+                "raw_action_29": np.stack(self._telemetry["raw_action_29"], axis=0),
+                "hand_cmd_14": np.stack(self._telemetry["hand_cmd_14"], axis=0),
+                "hand_meas_14": np.stack(self._telemetry["hand_meas_14"], axis=0),
+                "l1_nominal_kp": l1_kp,
+                "l2_dispatched_kp": l2_kp,
+                "l2_measured_kp": meas_kp,
+                "l1_sparse5_pos_W": l1_kp[:, :, :3].copy(),
+                "l2_ref_kp_W": l2_kp,
+                "meas_sparse5_pos_W": meas_kp[:, :, :3].copy(),
+                "torque_sat_frac": np.asarray(self._telemetry["torque_sat_frac"], dtype=np.float32),
+                "max_torque_ratio": np.asarray(self._telemetry["max_torque_ratio"], dtype=np.float32),
+                "hand_torque_sat_frac": np.asarray(
+                    self._telemetry["hand_torque_sat_frac"], dtype=np.float32
+                ),
+                "max_hand_torque_ratio": np.asarray(
+                    self._telemetry["max_hand_torque_ratio"], dtype=np.float32
+                ),
+                "self_collision": np.asarray(self._telemetry["self_collision"], dtype=np.bool_),
+                "pelvis_z": np.asarray(self._telemetry["pelvis_z"], dtype=np.float32),
+                "upright_cos": np.asarray(self._telemetry["upright_cos"], dtype=np.float32),
+                "hand_obj_contact_left": np.asarray(
+                    self._telemetry["hand_obj_contact_left"], dtype=np.bool_
+                ),
+                "hand_obj_contact_right": np.asarray(
+                    self._telemetry["hand_obj_contact_right"], dtype=np.bool_
+                ),
+                "hand_object_contact": np.asarray(
+                    self._telemetry["hand_object_contact"], dtype=np.bool_
+                ),
+                "object_max_speed_mps": target_spd,
+                "target_speed_mps": target_spd,
+                "target_disp_m": np.asarray(self._telemetry["target_disp_m"], dtype=np.float32),
+                "is_idle": np.asarray(self._telemetry["is_idle"], dtype=np.bool_),
+                "vis_measured": np.asarray(self._telemetry["vis_measured"], dtype=np.bool_),
+                "vis_in_fov": np.asarray(self._telemetry["vis_in_fov"], dtype=np.bool_),
+                "vis_los_clear": np.asarray(self._telemetry["vis_los_clear"], dtype=np.bool_),
+            }
+        # Scalar idle metadata packed into npz for verifier
+        arrays["idle_ticks"] = np.array(self._idle_ticks, dtype=np.int64)
+        arrays["idle_max_pelvis_drift_m"] = np.array(self._idle_max_pelvis_drift_m, dtype=np.float32)
+        arrays["idle_max_palm_drift_m"] = np.array(self._idle_max_palm_drift_m, dtype=np.float32)
+        arrays["idle_grip_drop"] = np.array(self._idle_grip_drop, dtype=np.bool_)
+
+        np.savez_compressed(out_path, **arrays)
+        return out_path
+
+    def save_telemetry(self) -> Path:
+        """Persist triple-track 50 Hz telemetry to ``record_dir / 'exec_50hz.npz'``."""
+        return self._call_owner(self._save_telemetry_impl)
+
+    def _save_video_if_recorded(self) -> Path | None:
+        if not self.record_video or not self._video_frames:
+            return None
+        mp4_path = self.record_dir / "rollout.mp4"
+        try:
+            import imageio
+
+            imageio.mimwrite(str(mp4_path), self._video_frames, fps=25)
+            self._video_path = mp4_path
+            return mp4_path
+        except Exception:
+            webp_path = self.record_dir / "rollout.webp"
+            pil_frames = [Image.fromarray(f, mode="RGB") for f in self._video_frames]
+            pil_frames[0].save(
+                str(webp_path),
+                save_all=True,
+                append_images=pil_frames[1:],
+                duration=40,
+                loop=0,
+                quality=75,
+            )
+            self._video_path = webp_path
+            return webp_path
+
+    def _close_impl(self) -> dict[str, Any]:
+        score = {}
+        if self._env is not None:
+            try:
+                score = self._env.score()
+            except Exception:
+                score = {}
+        self._save_telemetry_impl()
+        if self._env is not None:
+            self._env.close()
+            self._env = None
+        return score
+
+    def close(self) -> dict[str, Any]:
+        """Finalize telemetry, benchmark score, optional video, and release MuJoCo/EGL cleanly.
+
+        Owner-thread EGL shutdown is strictly bounded to <= 5 s and never deadlocks even if the
+        background physics thread crashed; CPU-only video encoding runs on the caller thread after
+        EGL teardown so long ``--unpaused`` recordings cannot time out ``_close_impl()``.
+        """
+        if self._closed:
+            return {}
+        t_start = time.monotonic()
+        score: dict[str, Any] = {}
+        try:
+            if self.paused or self._owner_thread is None:
+                score = self._close_impl()
+            elif not self._owner_dead.is_set():
+                try:
+                    score = self._call_owner(self._close_impl, timeout_s=3.0)
+                except Exception:
+                    score = {}
+            else:
+                # Owner thread already crashed: save telemetry safely without touching EGL
+                try:
+                    self._save_telemetry_impl()
+                except Exception:
+                    pass
+        finally:
+            self._closed = True
+            if self._owner_thread is not None:
+                self._stop_event.set()
+                try:
+                    self._cmd_queue.put_nowait(None)
+                except Exception:
+                    pass
+                remaining = max(0.1, 5.0 - (time.monotonic() - t_start))
+                self._owner_thread.join(timeout=remaining)
+                self._owner_thread = None
+        try:
+            self._save_video_if_recorded()
+        except Exception:
+            pass
+        return score

@@ -1,0 +1,704 @@
+"""Zero-leakage UNIX-socket RobotBroker and isolated Codex MCP episode runner."""
+
+from __future__ import annotations
+
+import base64
+import http.server
+import io
+import json
+import os
+import shutil
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+from PIL import Image
+
+from harness.verifier import FORBIDDEN_PATH_RE, FORBIDDEN_PRIVATE_TOKENS
+
+ALLOWED_BROKER_OPS: frozenset[str] = frozenset(
+    {"observe", "perceive", "perceive_region", "execute", "finish"}
+)
+
+DEFAULT_PRIVATE_TOKENS: tuple[str, ...] = FORBIDDEN_PRIVATE_TOKENS
+
+PROVENANCE_PUBLIC_MCP: dict[str, str] = {
+    "interface": "mcp",
+    "tool_surface": "public_mcp",
+    "perception_mode": "visual_only",
+    "actor_type": "llm_mcp",
+}
+
+
+def encode_rgb_jpeg_b64(rgb: np.ndarray, quality: int = 85) -> tuple[str, bytes]:
+    """Encode an ``(H, W, 3)`` uint8 RGB array to JPEG bytes and base64 ASCII string."""
+    arr = np.asarray(rgb, dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(arr, mode="RGB").save(buf, format="JPEG", quality=int(quality))
+    raw = buf.getvalue()
+    return base64.b64encode(raw).decode("ascii"), raw
+
+
+class _UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class RobotBroker:
+    """Strict P2 visual-only zero-leakage broker mediating MCP calls to ``HarnessSession``.
+
+    Enforces:
+      - Op whitelist (``observe``, ``perceive``, ``perceive_region``, ``execute``, ``finish``)
+      - Fresh ``observation_id`` validation on ``perceive``, ``perceive_region``, and ``execute``
+      - Call budget & wall-clock deadline (``finish`` is always allowed)
+      - Recursive output sanitization stripping ``record_dir`` and private tokens/canaries
+      - L0 provenance logging to ``record_dir / 'agent_turns.jsonl'``
+      - Private UNIX domain socket (``0o600``) inside a ``0o700`` temp dir
+    """
+
+    def __init__(
+        self,
+        session: Any,
+        record_dir: str | Path,
+        *,
+        max_calls: int = 20,
+        wall_clock_budget_s: float = 600.0,
+        public_image_dir: str | Path | None = None,
+        extra_forbidden_tokens: Sequence[str] = (),
+        jpeg_quality: int = 85,
+    ) -> None:
+        self.session = session
+        self.record_dir = Path(record_dir).resolve()
+        self.record_dir.mkdir(parents=True, exist_ok=True)
+        self.max_calls = int(max_calls)
+        self.wall_clock_budget_s = float(wall_clock_budget_s)
+        self.public_image_dir = (
+            None if public_image_dir is None else Path(public_image_dir).resolve()
+        )
+        if self.public_image_dir is not None:
+            self.public_image_dir.mkdir(parents=True, exist_ok=True)
+        self.jpeg_quality = int(jpeg_quality)
+
+        self._turn_images_dir = self.record_dir / "turn_images"
+        self._turn_images_dir.mkdir(parents=True, exist_ok=True)
+        self._turns_path = self.record_dir / "agent_turns.jsonl"
+
+        # Build redaction list (longest first so full paths are redacted cleanly)
+        tokens: list[str] = [
+            str(self.record_dir),
+            self.record_dir.name,
+            *DEFAULT_PRIVATE_TOKENS,
+            *[str(t) for t in extra_forbidden_tokens if t],
+        ]
+        # Deduplicate while preserving longest-first order
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for tok in sorted(tokens, key=len, reverse=True):
+            if tok and tok not in seen:
+                seen.add(tok)
+                ordered.append(tok)
+        self._forbidden_tokens: tuple[str, ...] = tuple(ordered)
+
+        self._lock = threading.Lock()
+        self._start_wall_s: float = time.monotonic()
+        self._calls_used: int = 0
+        self._turn_index: int = 0
+        self._current_obs_id: str | None = None
+        self._finished: bool = False
+        self._finish_report: dict[str, Any] | None = None
+
+        self._sock_dir: Path | None = None
+        self._socket_path: Path | None = None
+        self._server: _UnixHTTPServer | None = None
+        self._server_thread: threading.Thread | None = None
+
+    # ------------------------------------------------------------------
+    # Properties
+    # ------------------------------------------------------------------
+
+    @property
+    def calls_used(self) -> int:
+        return self._calls_used
+
+    @property
+    def current_observation_id(self) -> str | None:
+        return self._current_obs_id
+
+    @property
+    def finish_report(self) -> dict[str, Any] | None:
+        return None if self._finish_report is None else dict(self._finish_report)
+
+    @property
+    def socket_path(self) -> Path | None:
+        return self._socket_path
+
+    # ------------------------------------------------------------------
+    # Sanitization & Logging
+    # ------------------------------------------------------------------
+
+    def _sanitize_str(self, text: str) -> str:
+        out = text
+        for tok in self._forbidden_tokens:
+            if tok in out:
+                out = out.replace(tok, "[REDACTED]")
+        out = FORBIDDEN_PATH_RE.sub("[REDACTED_PATH]", out)
+        return out
+
+    def _sanitize_payload(self, obj: Any) -> Any:
+        if isinstance(obj, str):
+            return self._sanitize_str(obj)
+        if isinstance(obj, dict):
+            return {
+                self._sanitize_str(str(k)): (
+                    v if (str(k) == "image_jpeg_b64" and isinstance(v, str)) else self._sanitize_payload(v)
+                )
+                for k, v in obj.items()
+            }
+        if isinstance(obj, list):
+            return [self._sanitize_payload(x) for x in obj]
+        if isinstance(obj, tuple):
+            return [self._sanitize_payload(x) for x in obj]
+        if isinstance(obj, np.ndarray):
+            return obj.tolist()
+        if isinstance(obj, (np.floating, np.integer)):
+            return obj.item()
+        if isinstance(obj, np.bool_):
+            return bool(obj)
+        return obj
+
+    def _log_turn(
+        self,
+        op: str,
+        params: dict[str, Any],
+        response: dict[str, Any],
+        image_rel_path: str | None,
+        elapsed_ms: float,
+    ) -> None:
+        self._turn_index += 1
+        resp_summary = {
+            k: v
+            for k, v in response.items()
+            if k not in ("image_jpeg_b64", "rgb")
+        }
+        if "observation" in resp_summary and isinstance(resp_summary["observation"], dict):
+            resp_summary["observation"] = {
+                k: v
+                for k, v in resp_summary["observation"].items()
+                if k not in ("image_jpeg_b64", "rgb")
+            }
+        record = {
+            "turn_index": self._turn_index,
+            "timestamp_s": round(time.time(), 4),
+            "elapsed_ms": round(elapsed_ms, 2),
+            "op": op,
+            "calls_used": self._calls_used,
+            "request": self._sanitize_payload(params),
+            "response": self._sanitize_payload(resp_summary),
+            "image_rel_path": image_rel_path,
+            **PROVENANCE_PUBLIC_MCP,
+        }
+        with self._turns_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def _extract_and_encode_image(self, payload: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        """Pull out ``rgb`` array (top-level or nested under ``observation``), JPEG-encode, save privately."""
+        rgb = None
+        if isinstance(payload.get("rgb"), np.ndarray):
+            rgb = payload.pop("rgb")
+        elif isinstance(payload.get("observation"), dict) and isinstance(
+            payload["observation"].get("rgb"), np.ndarray
+        ):
+            rgb = payload["observation"].pop("rgb")
+
+        image_rel_path: str | None = None
+        if rgb is not None:
+            b64, raw_bytes = encode_rgb_jpeg_b64(rgb, quality=self.jpeg_quality)
+            payload["image_jpeg_b64"] = b64
+            payload["image_mime"] = "image/jpeg"
+            img_name = f"turn_{self._turn_index + 1:03d}.jpg"
+            (self._turn_images_dir / img_name).write_bytes(raw_bytes)
+            image_rel_path = f"turn_images/{img_name}"
+            if self.public_image_dir is not None:
+                pub_path = self.public_image_dir / img_name
+                pub_path.write_bytes(raw_bytes)
+        return payload, image_rel_path
+
+    # ------------------------------------------------------------------
+    # Synchronous Request Dispatcher
+    # ------------------------------------------------------------------
+
+    def handle_request(self, op: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Process one whitelisted broker operation safely and return sanitized JSON dict."""
+        t0 = time.monotonic()
+        params = dict(params or {})
+
+        with self._lock:
+            if op not in ALLOWED_BROKER_OPS:
+                resp = self._sanitize_payload(
+                    {
+                        "status": "error",
+                        "reason": "FORBIDDEN_OP",
+                        "message": f"Operation {op!r} is not allowed; permitted: {sorted(ALLOWED_BROKER_OPS)}",
+                    }
+                )
+                return resp
+
+            # Enforce call budget & wall-clock deadline (finish is ALWAYS permitted!)
+            elapsed_wall = time.monotonic() - self._start_wall_s
+            if op != "finish":
+                if self._finished:
+                    resp = self._sanitize_payload(
+                        {
+                            "status": "rejected",
+                            "reason": "EPISODE_FINISHED",
+                            "message": "Episode has already finished.",
+                        }
+                    )
+                    self._log_turn(op, params, resp, None, (time.monotonic() - t0) * 1000.0)
+                    return resp
+                if self._calls_used >= self.max_calls:
+                    resp = self._sanitize_payload(
+                        {
+                            "status": "rejected",
+                            "reason": "BUDGET_EXCEEDED",
+                            "message": (
+                                f"Call budget exhausted ({self._calls_used}/{self.max_calls}). "
+                                "Call robot_finish now."
+                            ),
+                            "calls_used": self._calls_used,
+                            "max_calls": self.max_calls,
+                        }
+                    )
+                    self._log_turn(op, params, resp, None, (time.monotonic() - t0) * 1000.0)
+                    return resp
+                if elapsed_wall >= self.wall_clock_budget_s:
+                    resp = self._sanitize_payload(
+                        {
+                            "status": "rejected",
+                            "reason": "WALL_CLOCK_EXCEEDED",
+                            "message": (
+                                f"Wall-clock budget exceeded ({elapsed_wall:.1f}s >= {self.wall_clock_budget_s:.1f}s). "
+                                "Call robot_finish now."
+                            ),
+                        }
+                    )
+                    self._log_turn(op, params, resp, None, (time.monotonic() - t0) * 1000.0)
+                    return resp
+
+            # Validate observation_id freshness on perceive, perceive_region, and execute
+            if op in ("perceive", "perceive_region", "execute"):
+                obs_id = params.get("observation_id")
+                if not obs_id or self._current_obs_id is None or str(obs_id) != self._current_obs_id:
+                    self._calls_used += 1
+                    resp = self._sanitize_payload(
+                        {
+                            "status": "rejected",
+                            "reason": "STALE_OBSERVATION_ID",
+                            "message": (
+                                f"Invalid or stale observation_id={obs_id!r} "
+                                f"(current={self._current_obs_id!r}); call robot_observe first."
+                            ),
+                            "expected_observation_id": self._current_obs_id,
+                            "calls_remaining": max(0, self.max_calls - self._calls_used),
+                        }
+                    )
+                    self._log_turn(op, params, resp, None, (time.monotonic() - t0) * 1000.0)
+                    return resp
+
+            # Dispatch to session
+            image_rel_path: str | None = None
+            try:
+                if op == "observe":
+                    self._calls_used += 1
+                    raw = dict(self.session.observe())
+                    self._current_obs_id = str(raw["observation_id"])
+                    raw["status"] = "ok"
+                    raw["calls_remaining"] = max(0, self.max_calls - self._calls_used)
+                    raw, image_rel_path = self._extract_and_encode_image(raw)
+                    resp = self._sanitize_payload(raw)
+
+                elif op == "perceive":
+                    self._calls_used += 1
+                    points = params.get("points")
+                    if not isinstance(points, list) or len(points) == 0:
+                        resp = self._sanitize_payload(
+                            {
+                                "status": "rejected",
+                                "reason": "INVALID_SCHEMA",
+                                "message": "perceive requires a non-empty list 'points'.",
+                                "calls_remaining": max(0, self.max_calls - self._calls_used),
+                            }
+                        )
+                    else:
+                        raw = dict(self.session.perceive(points, str(params["observation_id"])))
+                        raw["calls_remaining"] = max(0, self.max_calls - self._calls_used)
+                        raw, image_rel_path = self._extract_and_encode_image(raw)
+                        resp = self._sanitize_payload(raw)
+
+                elif op == "perceive_region":
+                    self._calls_used += 1
+                    boxes = params.get("boxes")
+                    if not isinstance(boxes, list) or len(boxes) == 0:
+                        resp = self._sanitize_payload(
+                            {
+                                "status": "rejected",
+                                "reason": "INVALID_SCHEMA",
+                                "message": "perceive_region requires a non-empty list 'boxes'.",
+                                "calls_remaining": max(0, self.max_calls - self._calls_used),
+                            }
+                        )
+                    else:
+                        raw = dict(
+                            self.session.perceive_region(boxes, str(params["observation_id"]))
+                        )
+                        raw["calls_remaining"] = max(0, self.max_calls - self._calls_used)
+                        raw, image_rel_path = self._extract_and_encode_image(raw)
+                        resp = self._sanitize_payload(raw)
+
+                elif op == "execute":
+                    self._calls_used += 1
+                    cmd = params.get("command")
+                    if cmd is None:
+                        # Also tolerate flat Sparse5Command fields passed alongside observation_id
+                        cmd = {
+                            k: v
+                            for k, v in params.items()
+                            if k != "observation_id" and v is not None
+                        }
+                    raw = dict(self.session.execute(cmd, str(params["observation_id"])))
+                    obs_block = raw.get("observation")
+                    if isinstance(obs_block, dict) and obs_block.get("observation_id"):
+                        self._current_obs_id = str(obs_block["observation_id"])
+                    raw["calls_remaining"] = max(0, self.max_calls - self._calls_used)
+                    raw, image_rel_path = self._extract_and_encode_image(raw)
+                    resp = self._sanitize_payload(raw)
+
+                else:  # finish (always permitted)
+                    status_str = str(params.get("status", "failed")).strip().lower()
+                    if status_str not in ("success", "failed", "aborted"):
+                        status_str = "failed"
+                    summary = str(params.get("summary", ""))
+                    self._finished = True
+                    self._finish_report = {
+                        "status": status_str,
+                        "summary": self._sanitize_str(summary),
+                        "calls_used": self._calls_used,
+                        "wall_time_s": round(time.monotonic() - self._start_wall_s, 3),
+                    }
+                    resp = self._sanitize_payload(
+                        {
+                            "status": "ok",
+                            "finished": True,
+                            "reported_status": status_str,
+                            "message": "Episode finish recorded.",
+                        }
+                    )
+            except Exception as exc:
+                resp = self._sanitize_payload(
+                    {
+                        "status": "error",
+                        "reason": type(exc).__name__,
+                        "message": str(exc),
+                        "calls_remaining": max(0, self.max_calls - self._calls_used),
+                    }
+                )
+
+            self._log_turn(op, params, resp, image_rel_path, (time.monotonic() - t0) * 1000.0)
+            return resp
+
+    # ------------------------------------------------------------------
+    # Private UNIX Domain Socket HTTP Server
+    # ------------------------------------------------------------------
+
+    def start(self) -> Path:
+        """Start JSON-over-HTTP broker on a private ``0o600`` UNIX domain socket."""
+        if self._server is not None and self._socket_path is not None:
+            return self._socket_path
+
+        sock_dir = Path(tempfile.mkdtemp(prefix="s0_broker_"))
+        os.chmod(sock_dir, 0o700)
+        sock_path = sock_dir / "broker.sock"
+        broker_ref = self
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/health":
+                    self._send_json(200, {"ok": True})
+                else:
+                    self._send_json(404, {"status": "error", "reason": "NOT_FOUND"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                if self.path != "/rpc":
+                    self._send_json(404, {"status": "error", "reason": "NOT_FOUND"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw_body = self.rfile.read(length) if length > 0 else b"{}"
+                    req = json.loads(raw_body.decode("utf-8"))
+                    op = str(req.get("op", ""))
+                    params = req.get("params") or {}
+                    resp = broker_ref.handle_request(op, params)
+                    self._send_json(200, resp)
+                except Exception as exc:
+                    self._send_json(
+                        400,
+                        broker_ref._sanitize_payload(
+                            {"status": "error", "reason": "BAD_REQUEST", "message": str(exc)}
+                        ),
+                    )
+
+        server = _UnixHTTPServer(str(sock_path), _Handler)
+        os.chmod(sock_path, 0o600)
+        thread = threading.Thread(
+            target=server.serve_forever, name="s0-robot-broker", daemon=True
+        )
+        thread.start()
+
+        self._sock_dir = sock_dir
+        self._socket_path = sock_path
+        self._server = server
+        self._server_thread = thread
+        return sock_path
+
+    def stop(self) -> None:
+        if self._server is not None:
+            try:
+                self._server.shutdown()
+                self._server.server_close()
+            except Exception:
+                pass
+            self._server = None
+        if self._server_thread is not None:
+            self._server_thread.join(timeout=3.0)
+            self._server_thread = None
+        if self._sock_dir is not None:
+            shutil.rmtree(self._sock_dir, ignore_errors=True)
+            self._sock_dir = None
+            self._socket_path = None
+
+
+# ---------------------------------------------------------------------------
+# Isolated Codex MCP Episode Runner
+# ---------------------------------------------------------------------------
+
+
+def build_codex_system_prompt(task_prompt: str, max_calls: int) -> str:
+    """Build concise, zero-leakage system instructions for native G1FloatingBody MCP evaluation."""
+    return f"""You are controlling a Unitree G1 humanoid robot with native 7-DoF Dex3 hands in a physics simulator.
+
+TASK GOAL:
+{task_prompt}
+
+AVAILABLE MCP TOOLS (budget: {max_calls} calls; robot_finish is always allowed):
+1. `robot_observe()`: Capture a fresh ego RGB image (with 0-1000 X/Y axis ticks) and current proprioception in robot-centric frame `O` (origin on ground under pelvis, +X forward, +Y left, +Z up).
+2. `robot_perceive(observation_id, points)`: Unproject normalized `[x, y]` (0-1000) pixel coordinates from the current image into exact 3D metric coordinates `[x, y, z]` in frame `O`.
+3. `robot_perceive_region(observation_id, boxes)`: Unproject `[x1, y1, x2, y2]` (0-1000) boxes into robust 3D bounding boxes (`median_O`, `center_O`, `bbox_min_O`, `bbox_max_O`, `size_m`) in frame `O`.
+4. `robot_execute(observation_id, command)`: Execute a whole-body parallel command and receive a tracking receipt + fresh observation.
+5. `robot_finish(status, summary)`: End the episode. Set `status="success"` ONLY if you have visually confirmed the task goal is genuinely completed; otherwise set `status="failed"`.
+
+HARDWARE & CAMERA FACTS:
+- The head camera (`robot0_head_camera`) is FIXED to the torso and pitched ~44 deg downward (there is NO neck pan/tilt). To look up/down/sideways, lean/twist the torso via `torso_rpy_deg` (`[roll, pitch, yaw]`, pitch in `[-15, 45]` deg, yaw in `[-45, 45]` deg) or turn the base via `base_move.turn_deg`.
+- Always call `robot_observe` first, then `robot_perceive` / `robot_perceive_region` on visible targets before reaching so your 3D coordinates in frame `O` are exact.
+- Native Dex3 hands support `grip`: `"open"`, `"closed"`, `"power"`, `"pinch"`, `"lateral"` with `grip_at`: `"start"` or `"end"`.
+- Palm orientation presets: `"inward"`, `"down"`, `"up"`, `"forward"`, or custom `{{"normal": [nx,ny,nz], "fingers": [fx,fy,fz]}}`.
+- Dex3 grasp orientation guidance:
+  - `orientation="down"` is most natural for horizontal bars/handles and top-down grasps;
+  - `orientation="inward"` is best for vertical handles, cans, bottles, and side grasps (note hand geometry: `left` hand `"inward"` palm faces right/`-Y`, `right` hand `"inward"` palm faces left/`+Y` — choose the hand whose fingers enter the open gap behind a vertical handle or approach an object from its clear side);
+  - Avoid `forward` or extreme `up` supination at chest height (wrist joint limits and awkward torque).
+
+COMMAND SCHEMA (`command` dict in `robot_execute`):
+- `duration_s` (optional float in [0.4, 8.0]), `wait_s` (optional float in [0.0, 4.0]), `auto_slow` (default true).
+- `base_move`: `{{"target_xy": [dx, dy], "turn_deg": deg}}` in frame `O` (can run simultaneously with `hands`, `pelvis_z`, `torso_rpy_deg`!).
+- `pelvis_z`: float in [0.55, 0.80] m (crouch lower for low drawers/tables).
+- `torso_rpy_deg`: `[roll, pitch, yaw]` in degrees.
+- `hands`: `{{"left": ..., "right": ...}}` where each hand takes:
+  - `frame`: `"O"` (world-fixed in current observation frame) or `"pelvis"` (moves with pelvis while walking/carrying),
+  - `waypoints`: list of `{{"pos": [x, y, z], "t_frac": 0.5, "orientation": "inward"|"down"|"up"|"forward"}}`,
+  - `home`: true (return arm to neutral stance),
+  - `grip`: `"open"|"closed"|"power"|"pinch"|"lateral"`, `grip_at`: `"start"|"end"`.
+
+STRATEGY & TIMING TIPS:
+- Every observation and execute receipt reports `sim_time_remaining_s` (out of `sim_time_budget_s`) and `steps_remaining`. Use brisk `duration_s` (`0.8-1.5 s` for reaches/pulls, `0.2-0.3 s` `wait_s` for grip close) and combine parallel motions (`base_move` + `hands` + `pelvis_z`) so episodes finish comfortably inside `sim_time_budget_s`.
+- Combine motions cleanly: e.g., walk closer (`base_move`) before reaching, or pull a door/drawer while stepping back or rotating the torso simultaneously (`base_move` + `torso_rpy_deg` + `hands` in `frame="O"`).
+- After closing fingers on an object (`grip: "power"` or `"pinch"`, `grip_at: "end"`, `wait_s: 0.25`), check the fresh image before lifting or transporting.
+- Completion hygiene before calling `robot_finish`:
+  - When placing an object into a container, open the gripper, withdraw the hand cleanly away (`home: true` or lift >= 15 cm), and settle briefly (`wait_s >= 0.8`) so the object rests completely untouched.
+  - When opening a drawer or hinged door, pull it generously open (at least halfway / clearly wide open along its slide or hinge arc, not just slightly ajar) and hold briefly (`wait_s >= 0.5`) so it does not rebound.
+- Be honest with `robot_finish`: never claim `"success"` unless the final image clearly shows the goal satisfied.
+"""
+
+
+def run_codex_episode(
+    task_id: str,
+    record_dir: str | Path,
+    *,
+    seed: int = 0,
+    episode: int = 0,
+    paused: bool = True,
+    model: str = "gpt-6.2-sol",
+    reasoning_effort: str = "medium",
+    max_calls: int = 20,
+    wall_clock_budget_s: float = 600.0,
+    record_video: bool = False,
+    policy_yaml: str | Path | None = None,
+    codex_bin: str = "codex",
+    mcp_python: str | None = None,
+    ignore_step_budget: bool = False,
+) -> dict[str, Any]:
+    """Run one zero-leakage Codex MCP episode and persist ``episode.json`` + ``codex_events.jsonl``."""
+    from harness.env_adapter import DEFAULT_POLICY_YAML
+    from harness.session import HarnessSession
+
+    rec_dir = Path(record_dir).resolve()
+    rec_dir.mkdir(parents=True, exist_ok=True)
+    repo_root = Path(__file__).resolve().parents[1]
+    pol_yaml = Path(policy_yaml).resolve() if policy_yaml is not None else DEFAULT_POLICY_YAML
+    py_exe = mcp_python or sys.executable
+
+    t0_wall = time.monotonic()
+    session = HarnessSession(
+        task_id=task_id,
+        record_dir=rec_dir,
+        seed=seed,
+        episode=episode,
+        paused=paused,
+        policy_yaml=pol_yaml,
+        record_video=record_video,
+        ignore_step_budget=ignore_step_budget,
+    )
+    broker = RobotBroker(
+        session,
+        rec_dir,
+        max_calls=max_calls,
+        wall_clock_budget_s=wall_clock_budget_s,
+    )
+
+    tmp_workspace = Path(tempfile.mkdtemp(prefix="s0_codex_ws_"))
+    tmp_codex_home = Path(tempfile.mkdtemp(prefix="s0_codex_home_"))
+    os.chmod(tmp_workspace, 0o700)
+    os.chmod(tmp_codex_home, 0o700)
+
+    # Copy ONLY ~/.codex/auth.json into isolated CODEX_HOME
+    user_auth = Path.home() / ".codex" / "auth.json"
+    if user_auth.is_file():
+        shutil.copy2(user_auth, tmp_codex_home / "auth.json")
+        os.chmod(tmp_codex_home / "auth.json", 0o600)
+
+    codex_returncode: int | None = None
+    codex_error: str | None = None
+    sock_path: Path | None = None
+
+    try:
+        sock_path = broker.start()
+        prompt_text = build_codex_system_prompt(session.task_prompt, max_calls=max_calls)
+
+        mcp_args_toml = json.dumps(["-m", "harness.mcp_server", "--socket", str(sock_path)])
+        cmd = [
+            codex_bin,
+            "exec",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--skip-git-repo-check",
+            "--json",
+            "--ephemeral",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-m",
+            str(model),
+            "-C",
+            str(tmp_workspace),
+            "-c",
+            f'model_reasoning_effort="{reasoning_effort}"',
+            "-c",
+            'approval_policy="never"',
+            "-c",
+            'web_search="disabled"',
+            "-c",
+            "features.multi_agent=false",
+            "-c",
+            "features.shell_tool=false",
+            "-c",
+            "features.apps=false",
+            "-c",
+            "mcp_servers.s0_robot.required=true",
+            "-c",
+            f'mcp_servers.s0_robot.command="{py_exe}"',
+            "-c",
+            f"mcp_servers.s0_robot.args={mcp_args_toml}",
+            "-c",
+            f'mcp_servers.s0_robot.env.PYTHONPATH="{repo_root}"',
+            "--",
+            prompt_text,
+        ]
+
+        env = os.environ.copy()
+        env["CODEX_HOME"] = str(tmp_codex_home)
+        env["PYTHONPATH"] = str(repo_root)
+
+        events_path = rec_dir / "codex_events.jsonl"
+        stderr_path = rec_dir / "codex_stderr.log"
+
+        with events_path.open("wb") as f_out, stderr_path.open("wb") as f_err:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(tmp_workspace),
+                env=env,
+                stdout=f_out,
+                stderr=f_err,
+                timeout=max(60.0, wall_clock_budget_s + 30.0),
+                check=False,
+            )
+            codex_returncode = int(proc.returncode)
+    except Exception as exc:
+        codex_error = f"{type(exc).__name__}: {exc}"
+    finally:
+        idle_stats = {}
+        try:
+            idle_stats = session.get_idle_stats()
+        except Exception:
+            pass
+        final_score = {}
+        try:
+            final_score = session.close()
+        except Exception:
+            pass
+        broker.stop()
+        shutil.rmtree(tmp_workspace, ignore_errors=True)
+        shutil.rmtree(tmp_codex_home, ignore_errors=True)
+
+    wall_total_s = round(time.monotonic() - t0_wall, 3)
+    episode_meta = {
+        "task_id": task_id,
+        "seed": seed,
+        "episode": episode,
+        "paused": paused,
+        "model": model,
+        "reasoning_effort": reasoning_effort,
+        "max_calls": max_calls,
+        "calls_used": broker.calls_used,
+        "wall_time_s": wall_total_s,
+        "codex_returncode": codex_returncode,
+        "codex_error": codex_error,
+        "finish_report": broker.finish_report,
+        "idle_stats": idle_stats,
+        "final_score": final_score,
+        **PROVENANCE_PUBLIC_MCP,
+    }
+    (rec_dir / "episode.json").write_text(json.dumps(episode_meta, indent=2), encoding="utf-8")
+    return episode_meta
