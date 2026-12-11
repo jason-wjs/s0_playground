@@ -1204,20 +1204,36 @@ class NativeLocoManiLabEnv:
                 scene_kwargs["scene_ids"] = int(scene_id)
             scene_kwargs["fixed_scene_seed"] = int(self.task_spec.get("scene_seed", 0))
 
-        self.env = robosuite.make(
-            env_name=env_name,
-            robots="G1FloatingBody",
-            controller_configs=ctrl_cfg,
-            has_renderer=False,
-            has_offscreen_renderer=False,
-            use_camera_obs=False,
-            control_freq=50,
-            ignore_done=True,
-            seed=self.seed,
-            **scene_kwargs,
-        )
-        self.base = getattr(self.env, "unwrapped", self.env)
-        obs = self.env.reset()
+        # Serialize robosuite.make + reset across parallel processes because robocasa's
+        # preprocess_scene_xml() rewrites <scene>.robocasa.xml in-place non-atomically.
+        import fcntl
+
+        lock_path = self.locomanilab_root / ".scene_init.lock"
+        try:
+            lock_fh = open(lock_path, "a+")
+        except OSError:
+            lock_fh = open("/tmp/s0_locomanilab_scene_init.lock", "a+")
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            self.env = robosuite.make(
+                env_name=env_name,
+                robots="G1FloatingBody",
+                controller_configs=ctrl_cfg,
+                has_renderer=False,
+                has_offscreen_renderer=False,
+                use_camera_obs=False,
+                control_freq=50,
+                ignore_done=True,
+                seed=self.seed,
+                **scene_kwargs,
+            )
+            self.base = getattr(self.env, "unwrapped", self.env)
+            obs = self.env.reset()
+        finally:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_fh.close()
 
         # Ensure spawn pose + floor snap on EmptyEnv as well as IThor/Holodeck scenes
         if self.is_empty:
