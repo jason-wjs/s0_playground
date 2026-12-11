@@ -1548,6 +1548,9 @@ def evaluate_sim2sim_checkpoint(
     *,
     robot_name: str | None = None,
     closed_chain: bool = False,
+    hand_name: str | None = None,
+    object_payload_kg: float | None = None,
+    run_dex_baseline: bool = False,
     run_tier1: bool = False,
     eval_5d: bool = False,
     synth_dir: Path | None = None,
@@ -1558,9 +1561,11 @@ def evaluate_sim2sim_checkpoint(
     """Evaluate an exported ``.yaml``/``.onnx`` policy via MuJoCo ``Sim2SimEvaluator`` (5D-capable)."""
     import mujoco
 
+    from s0_assets.hands import get_hand_spec
     from s0_assets.registry import get_robot_spec
     from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig, Sparse5RuntimePolicy
     from s0_bridge.sim2sim.runner import Sim2SimEvaluator
+    from s0_bridge.sim2sim.suite_dex_baseline import run_dex_baseline_suite
 
     yaml_path = _resolve_policy_yaml(ckpt_path)
     cfg = Sparse5PolicyConfig.from_yaml(yaml_path)
@@ -1572,8 +1577,9 @@ def evaluate_sim2sim_checkpoint(
     if not eff_robot:
         raise ValueError(f"Cannot resolve robot for checkpoint {ckpt_path}; pass --robot")
     spec = get_robot_spec(str(eff_robot))
+    hand_spec = get_hand_spec(spec.name, hand_name) if hand_name else None
     policy = Sparse5RuntimePolicy(cfg, expected_robot=spec.name)
-    evaluator = Sim2SimEvaluator(spec, closed_chain=closed_chain)
+    evaluator = Sim2SimEvaluator(spec, closed_chain=closed_chain, hand_spec=hand_spec)
 
     # Reference FK model (open-chain training MJCF matching tracked_bodies / sparse5_bodies)
     ref_model = mujoco.MjModel.from_xml_path(str(spec.mjcf_path))
@@ -1756,6 +1762,24 @@ def evaluate_sim2sim_checkpoint(
             label=label or ckpt_path.stem,
         )
 
+    # Optional M1 Mounted-Hand Baseline Suite (--dex-baseline requires --hand)
+    dex_baseline_res: dict[str, Any] | None = None
+    if run_dex_baseline:
+        if hand_spec is None:
+            raise ValueError("--dex-baseline requires --hand <hand_profile>")
+        synth_paths_for_dex: list[Path] | None = None
+        if synth_dir is not None:
+            s_entries = _resolve_synth_eval_entries(Path(synth_dir))
+            synth_paths_for_dex = [Path(e["path"]) for e in s_entries]
+        dex_baseline_res = run_dex_baseline_suite(
+            evaluator,
+            policy,
+            spec,
+            hand_spec,
+            object_payload_kg=object_payload_kg,
+            clip_paths=synth_paths_for_dex,
+        )
+
     agg = aggregate_clip_metrics(per_clip)
     mean_err = agg["mean_body_pos_err_mm"]
     pct_height = (
@@ -1803,6 +1827,10 @@ def evaluate_sim2sim_checkpoint(
         res["latency_sweep"] = latency_sweep
     if disturbance_test is not None:
         res["disturbance_test"] = disturbance_test
+    if hand_spec is not None:
+        res["hand"] = {"name": hand_spec.name, "spec_sha256": hand_spec.spec_sha256, "mass_kg": hand_spec.mass_kg}
+    if dex_baseline_res is not None:
+        res["dex_baseline"] = dex_baseline_res
     if saved_contact_sheet is not None:
         res["failure_contact_sheet"] = str(saved_contact_sheet)
     res["hard_gates"] = evaluate_hard_gates(res)
@@ -2072,6 +2100,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-clips-per-subset", type=int, default=None, help="Optional cap on clips per subset")
     parser.add_argument("--fast-proxy", action="store_true", help="Deterministic balanced screening slice (~25 clips: max 6/subset + up to 8 LAFAN1)")
     parser.add_argument("--closed-chain", action="store_true", help="Use closed-chain MJCF in MuJoCo Sim2Sim (e.g. AgiBot A3)")
+    parser.add_argument("--hand", type=str, default=None, help="Optional dexterous hand inertia profile (e.g. dex3_1, omnihand_std, inspire_rh56)")
+    parser.add_argument("--object-payload-kg", type=float, default=None, help="Optional grasped object payload (kg/hand) for --dex-baseline")
+    parser.add_argument("--dex-baseline", action="store_true", help="Run M1 mounted-hand baseline suite (Scenarios A/B/C + DexGates)")
     parser.add_argument("--tier1", action="store_true", help="Also compute Tier-1 stillness slip (mm/s)")
     parser.add_argument("--eval-5d", action="store_true", help="Enable full 5-dimension evaluation (latency sweep, push+payload, motor safety, contact sheet)")
     parser.add_argument("--contact-sheet", action="store_true", help="Render Top-4 failure diagnostic contact sheet PNG (when GL is available)")
@@ -2123,6 +2154,11 @@ def main(argv: list[str] | None = None) -> None:
 
         suffix = ckpt_path.suffix.lower()
         if suffix == ".pt":
+            if args.hand is not None or args.dex_baseline or args.object_payload_kg is not None:
+                raise ValueError(
+                    "--hand, --object-payload-kg, and --dex-baseline are only supported for CPU MuJoCo "
+                    f"Sim2Sim checkpoints (.yaml/.onnx), not GPU .pt checkpoint {ckpt_path}"
+                )
             res = evaluate_pt_checkpoint(
                 ckpt_path,
                 entries,
@@ -2141,6 +2177,9 @@ def main(argv: list[str] | None = None) -> None:
                 entries,
                 robot_name=args.robot,
                 closed_chain=args.closed_chain,
+                hand_name=args.hand,
+                object_payload_kg=args.object_payload_kg,
+                run_dex_baseline=bool(args.dex_baseline),
                 run_tier1=bool(args.tier1 or args.eval_5d),
                 eval_5d=args.eval_5d,
                 synth_dir=args.synth_dir,
@@ -2186,6 +2225,8 @@ def main(argv: list[str] | None = None) -> None:
             "agent_synth",
             "latency_sweep",
             "disturbance_test",
+            "hand",
+            "dex_baseline",
             "failure_contact_sheet",
             "hard_gates",
         ):

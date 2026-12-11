@@ -1,0 +1,24 @@
+# Dexterous hand inertia & virtual-palm profiles for AgiBot A3 (29 DoF body, Closed-Chain eval).
+# Pure rigid-body inertia (NO hand collision geometry is modified in training XML).
+# Local frame: left_hand_Link / right_hand_Link (coincident with wrist_yaw_Link; +X points distally).
+
+hands:
+  omnihand_std:
+    display_name: "AgiBot OmniHand Standard"
+    attach_mode: replace_body
+    target_bodies:
+      - left_hand_Link
+      - right_hand_Link
+    # AgiBot A3 XML has a dedicated child body left/right_hand_Link (0.20 kg silicone placeholder).
+    # Replace placeholder mass/COM/inertia cleanly with OmniHand Standard (0.53 kg, ~185 x 85 x 45 mm).
+    mass_kg: 0.530
+    com_offset_m: [0.090, -0.004, 0.005]
+    # Box approximation (0.185 x 0.085 x 0.045 m) about hand COM
+    diag_inertia: [0.000409, 0.001601, 0.001831]
+    # Virtual palm / grasp center (T_wrist_to_palm) in wrist_yaw_Link frame
+    palm_offset_m: [0.115, -0.010, 0.005]
+    palm_quat_wxyz: [1.0, 0.0, 0.0, 0.0]
+    # Offline self-collision audit envelope (half-extents around palm center; NOT added to training XML)
+    palm_envelope_half_extents_m: [0.093, 0.043, 0.023]
+    default_object_payload_kg: 0.50
+    mirror_right_y: true

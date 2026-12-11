@@ -26,6 +26,7 @@ from typing import Any, Callable
 import mujoco
 import numpy as np
 
+from s0_assets.hands import HandSpec, apply_hand_inertia, compute_virtual_palm_pose
 from s0_assets.registry import S0RobotSpec, get_robot_spec
 from s0_bridge.agent_api.governor import AgentCommandGovernor
 from s0_bridge.agent_api.schema import AgentFeedback
@@ -327,16 +328,35 @@ class Sim2SimEvaluator:
         closed_chain: bool = False,
         control_freq_hz: float = CONTROL_HZ,
         physics_freq_hz: float = PHYSICS_HZ,
+        hand_spec: HandSpec | None = None,
+        object_payload_kg: float = 0.0,
     ) -> None:
         self.spec = spec
         self.closed_chain = closed_chain
         self.control_freq_hz = float(control_freq_hz)
         self.physics_freq_hz = float(physics_freq_hz)
         self.decimation = max(1, int(round(self.physics_freq_hz / self.control_freq_hz)))
+        self.hand_spec = hand_spec
+        self.object_payload_kg = float(object_payload_kg)
 
         self.model = _build_eval_model(spec, closed_chain=closed_chain)
         self.model.opt.timestep = 1.0 / self.physics_freq_hz
         self.data = mujoco.MjData(self.model)
+        self._base_inertia_snapshot: dict[str, np.ndarray] = {
+            "body_mass": self.model.body_mass.copy(),
+            "body_ipos": self.model.body_ipos.copy(),
+            "body_inertia": self.model.body_inertia.copy(),
+            "body_iquat": self.model.body_iquat.copy(),
+        }
+        self.hand_inertia_info: dict[str, Any] | None = None
+        if hand_spec is not None:
+            self.hand_inertia_info = apply_hand_inertia(
+                self.model,
+                self.data,
+                spec,
+                hand_spec,
+                object_payload_kg=self.object_payload_kg,
+            )
 
         self.J = spec.num_joints
         self.default_qpos = np.array(spec.default_joint_pos_list(), dtype=np.float32)
@@ -466,6 +486,21 @@ class Sim2SimEvaluator:
             kp[k, :3] = self.data.xpos[bid]
             kp[k, 3:7] = quat_normalize(self.data.xquat[bid].astype(np.float32))
         return kp
+
+    def read_virtual_palm_poses(self, hand_spec: HandSpec | None = None) -> np.ndarray:
+        """Return ``(2, 7)`` float32 world-frame ``[pos, quat_wxyz]`` for left/right virtual palms."""
+        hs = self.hand_spec if hand_spec is None else hand_spec
+        out = np.zeros((2, 7), dtype=np.float32)
+        for idx, (side, wbid) in enumerate(zip(("left", "right"), self.wrist_bids)):
+            p, q = compute_virtual_palm_pose(
+                self.data.xpos[wbid],
+                self.data.xquat[wbid],
+                hs,
+                side=side,  # type: ignore[arg-type]
+            )
+            out[idx, :3] = p.astype(np.float32)
+            out[idx, 3:7] = q.astype(np.float32)
+        return out
 
     def read_foot_contacts_and_slip(self) -> tuple[tuple[bool, bool], float]:
         in_contact = [False, False]

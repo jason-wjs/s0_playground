@@ -1,0 +1,27 @@
+# Dexterous hand inertia & virtual-palm profiles for Unitree H2 (29 DoF body, locked neck).
+# Pure rigid-body inertia (NO hand collision geometry is injected into training XML).
+# Local frame: left_wrist_yaw_link / right_wrist_yaw_link (+X points distally along the hand).
+
+hands:
+  inspire_rh56:
+    display_name: "Inspire Robots RH56 (6 active DoF)"
+    attach_mode: replace_distal
+    target_bodies:
+      - left_wrist_yaw_link
+      - right_wrist_yaw_link
+    # Stock H2 left_wrist_yaw_link (0.6161 kg, ipos +8.0 cm) includes stock dummy hand (~0.436 kg) + wrist flange (~0.180 kg).
+    # Replace distal dummy hand with Inspire RH56 (0.58 kg, ~185 x 85 x 40 mm) via parallel-axis theorem.
+    flange_mass_kg: 0.180
+    flange_com_m: [0.025, 0.0, 0.0]
+    flange_diag_inertia: [0.000120, 0.000120, 0.000120]
+    mass_kg: 0.580
+    com_offset_m: [0.095, -0.005, 0.003]
+    # Box approximation (0.185 x 0.085 x 0.040 m) about hand COM
+    diag_inertia: [0.000427, 0.001731, 0.002003]
+    # Virtual palm / grasp center (T_wrist_to_palm) in wrist_yaw_link frame
+    palm_offset_m: [0.120, -0.010, 0.003]
+    palm_quat_wxyz: [1.0, 0.0, 0.0, 0.0]
+    # Offline self-collision audit envelope (half-extents around palm center; NOT added to training XML)
+    palm_envelope_half_extents_m: [0.093, 0.043, 0.020]
+    default_object_payload_kg: 0.50
+    mirror_right_y: true

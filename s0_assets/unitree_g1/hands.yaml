@@ -1,0 +1,27 @@
+# Dexterous hand inertia & virtual-palm profiles for Unitree G1 (29 DoF).
+# Pure rigid-body inertia (NO hand collision geometry is injected into training XML).
+# Local frame: left_wrist_yaw_link / right_wrist_yaw_link (+X points distally along the hand).
+
+hands:
+  dex3_1:
+    display_name: "Unitree Dex3-1 (7 DoF)"
+    attach_mode: replace_distal
+    target_bodies:
+      - left_wrist_yaw_link
+      - right_wrist_yaw_link
+    # Stock mjlab_g1 left_wrist_yaw_link (0.2546 kg) merges wrist flange (~0.085 kg) + rubber hand (~0.17 kg).
+    # Replace distal rubber hand with official Unitree Dex3-1 (0.68 kg, 175 x 88 x 77 mm) via parallel-axis theorem.
+    flange_mass_kg: 0.085
+    flange_com_m: [0.020, 0.0, 0.0]
+    flange_diag_inertia: [0.000045, 0.000045, 0.000045]
+    mass_kg: 0.680
+    com_offset_m: [0.085, 0.0, 0.0]
+    # Box approximation (0.175 x 0.088 x 0.077 m) about hand COM
+    diag_inertia: [0.000775, 0.002071, 0.002174]
+    # Virtual palm / grasp center (T_wrist_to_palm) in wrist_yaw_link frame
+    palm_offset_m: [0.110, -0.010, 0.0]
+    palm_quat_wxyz: [1.0, 0.0, 0.0, 0.0]
+    # Offline self-collision audit envelope (half-extents around palm center; NOT added to training XML)
+    palm_envelope_half_extents_m: [0.088, 0.044, 0.039]
+    default_object_payload_kg: 0.50
+    mirror_right_y: true

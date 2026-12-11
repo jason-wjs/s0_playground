@@ -18,6 +18,7 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
+from s0_assets.hands import audit_hand_envelope_clearance, get_hand_spec, list_hands, mounted_hand_context
 from s0_assets.registry import S0RobotSpec, get_robot_spec, list_robots
 
 
@@ -164,6 +165,29 @@ def validate_robot(name: str, sim_steps: int = 100) -> dict:
             "neq": int(m_eval.neq),
         }
 
+    # 6. Validate declared dexterous hand inertia profiles (pure rigid-body inertia, zero geom edits)
+    hands_report: dict[str, dict] = {}
+    for hname in list_hands(spec.name):
+        hspec = get_hand_spec(spec.name, hname)
+        with mounted_hand_context(m, d, spec, hspec, object_payload_kg=hspec.default_object_payload_kg) as hinfo:
+            mujoco.mj_resetData(m, d)
+            d.qpos[0:3] = spec.init_pos
+            d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
+            d.qpos[7 : 7 + spec.num_joints] = q0
+            d.ctrl[:] = q0
+            mujoco.mj_forward(m, d)
+            clr = audit_hand_envelope_clearance(m, d, spec, hspec)
+            for _ in range(10):
+                mujoco.mj_step(m, d)
+            if not np.all(np.isfinite(d.qpos)) or not np.all(np.isfinite(d.qvel)):
+                raise RuntimeError(f"[{spec.name}] NaN/Inf with mounted hand {hname!r}!")
+            hands_report[hname] = {
+                "spec_sha256": hspec.spec_sha256,
+                "mass_kg": hspec.mass_kg,
+                "sides": hinfo["sides"] if hinfo and "sides" in hinfo else {},
+                "nominal_clearance": clr,
+            }
+
     total_mass = float(m_raw.body_mass.sum())
     report = {
         "robot": spec.name,
@@ -177,6 +201,7 @@ def validate_robot(name: str, sim_steps: int = 100) -> dict:
         "max_tilt_deg": round(float(np.degrees(max_tilt)), 2),
         "self_collisions_gt_5mm": self_contacts,
         "eval_closed_chain": eval_closed_chain_ok,
+        "hands": hands_report,
         "passed": len(self_contacts) == 0 and final_pelvis_z > 0.5 * spec.morphology.standing_pelvis_z_m and max_tilt < 0.6,
     }
     if not report["passed"]:
