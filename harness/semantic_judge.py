@@ -23,7 +23,7 @@ from PIL import Image, ImageDraw
 from harness.env_adapter import classify_task_object_roles, extract_fixture_prefix
 from s0_data.agent_synth.online import quat_to_mat_wxyz
 
-JUDGE_SCHEMA_VERSION: str = "v2"
+JUDGE_SCHEMA_VERSION: str = "v3"
 
 
 def compute_judge_cache_fingerprint(
@@ -240,13 +240,70 @@ def _resolve_fixture_joints_state(
                     except Exception:
                         pass
 
+        peak_delta_from_init: float | None = None
+        if ex_info is not None and ex_info.get("peak_delta_from_init") is not None:
+            try:
+                peak_delta_from_init = abs(float(ex_info["peak_delta_from_init"]))
+            except Exception:
+                peak_delta_from_init = None
+        if (
+            peak_delta_from_init is None
+            and ex_info is not None
+            and (
+                ("min_q" in ex_info and ex_info["min_q"] is not None)
+                or ("max_q" in ex_info and ex_info["max_q"] is not None)
+            )
+        ):
+            delta_cands = [abs(final_q - init_q)]
+            for ek in ("min_q", "max_q", "final_q"):
+                if ek in ex_info and ex_info[ek] is not None:
+                    try:
+                        delta_cands.append(abs(float(ex_info[ek]) - init_q))
+                    except Exception:
+                        pass
+            peak_delta_from_init = max(delta_cands)
+        if peak_delta_from_init is None:
+            peak_delta_from_init = max(abs(final_q - init_q), abs(peak_abs - abs(init_q)))
+        peak_delta_from_init = max(float(peak_delta_from_init), abs(final_q - init_q))
+
+        closed_qpos: float | None = None
+        open_qpos: float | None = None
+        for src_d in (info_i, info_f, rng_info):
+            if closed_qpos is None and src_d.get("closed_qpos") is not None:
+                try:
+                    v_c = float(src_d["closed_qpos"])
+                    if math.isfinite(v_c):
+                        closed_qpos = v_c
+                except (TypeError, ValueError):
+                    pass
+            if open_qpos is None and src_d.get("open_qpos") is not None:
+                try:
+                    v_o = float(src_d["open_qpos"])
+                    if math.isfinite(v_o):
+                        open_qpos = v_o
+                except (TypeError, ValueError):
+                    pass
+        if (
+            closed_qpos is not None
+            and open_qpos is not None
+            and abs(open_qpos - closed_qpos) > 1e-4
+        ):
+            if stroke is None:
+                stroke = abs(open_qpos - closed_qpos)
+        else:
+            closed_qpos = None
+            open_qpos = None
+
         out[jn] = {
             "init_q": init_q,
             "final_q": final_q,
             "peak_abs": peak_abs,
+            "peak_delta_from_init": peak_delta_from_init,
             "range": jrange,
             "stroke": stroke,
             "jnt_type": jtype,
+            "closed_qpos": closed_qpos,
+            "open_qpos": open_qpos,
             "extrema": ex_info,
         }
     return out
@@ -421,31 +478,86 @@ def _joint_close_threshold(jinfo: dict[str, Any]) -> float:
     return 0.03 if is_slide else math.radians(12.0)
 
 
+def _signed_open_distance(q: float, closed_qpos: float, open_qpos: float) -> float:
+    sign = 1.0 if (open_qpos - closed_qpos) > 0.0 else -1.0
+    return float((q - closed_qpos) * sign)
+
+
+def _peak_open_distance_from_metadata(ji: dict[str, Any], closed_qpos: float, open_qpos: float) -> float:
+    init_q = float(ji["init_q"])
+    final_q = float(ji["final_q"])
+    cands = [
+        _signed_open_distance(init_q, closed_qpos, open_qpos),
+        _signed_open_distance(final_q, closed_qpos, open_qpos),
+    ]
+    ex = ji.get("extrema")
+    if isinstance(ex, dict):
+        for ek in ("min_q", "max_q", "final_q", "init_q"):
+            if ex.get(ek) is not None:
+                try:
+                    cands.append(_signed_open_distance(float(ex[ek]), closed_qpos, open_qpos))
+                except (TypeError, ValueError):
+                    pass
+    return max(cands)
+
+
 def _check_any_joint_opened(joints: dict[str, dict[str, Any]]) -> tuple[bool, dict[str, Any]]:
     best_name: str | None = None
     best_ratio = 0.0
     per_joint: dict[str, Any] = {}
     any_ok = False
     for jn, ji in joints.items():
-        thresh = _joint_open_threshold(ji)
-        init_abs = abs(ji["init_q"])
-        final_abs = abs(ji["final_q"])
-        peak_abs = max(float(ji["peak_abs"]), final_abs)
-        delta_abs = abs(ji["final_q"] - ji["init_q"])
-        # Opened cleanly beyond threshold without rebounding closed
-        opened_enough = (final_abs >= thresh) and (delta_abs >= 0.25 * thresh or final_abs >= init_abs + 0.25 * thresh)
-        no_rebound = (peak_abs <= 1e-6) or (final_abs >= 0.80 * peak_abs)
-        ok = bool(opened_enough and no_rebound)
-        ratio = final_abs / max(thresh, 1e-6)
-        per_joint[jn] = {
-            "jnt_type": ji["jnt_type"],
-            "init_q": round(ji["init_q"], 4),
-            "final_q": round(ji["final_q"], 4),
-            "peak_abs": round(peak_abs, 4),
-            "threshold": round(thresh, 4),
-            "no_rebound": no_rebound,
-            "opened_ok": ok,
-        }
+        init_q = float(ji["init_q"])
+        final_q = float(ji["final_q"])
+        closed_qpos = ji.get("closed_qpos")
+        open_qpos = ji.get("open_qpos")
+        has_meta_dir = (
+            closed_qpos is not None
+            and open_qpos is not None
+            and abs(float(open_qpos) - float(closed_qpos)) > 1e-4
+        )
+        if has_meta_dir:
+            cq, oq = float(closed_qpos), float(open_qpos)
+            thresh = _joint_open_threshold({**ji, "stroke": abs(oq - cq)})
+            d_init = _signed_open_distance(init_q, cq, oq)
+            d_final = _signed_open_distance(final_q, cq, oq)
+            d_peak = _peak_open_distance_from_metadata(ji, cq, oq)
+            opened_enough = (d_final >= thresh) and ((d_final - d_init) >= 0.25 * thresh)
+            no_rebound = (d_peak <= 1e-6) or (d_final >= 0.80 * d_peak)
+            ok = bool(opened_enough and no_rebound)
+            ratio = d_final / max(thresh, 1e-6)
+            per_joint[jn] = {
+                "jnt_type": ji["jnt_type"],
+                "init_q": round(init_q, 4),
+                "final_q": round(final_q, 4),
+                "closed_qpos": round(cq, 4),
+                "open_qpos": round(oq, 4),
+                "open_dist_init": round(d_init, 4),
+                "open_dist_final": round(d_final, 4),
+                "open_dist_peak": round(d_peak, 4),
+                "threshold": round(thresh, 4),
+                "no_rebound": no_rebound,
+                "opened_ok": ok,
+            }
+        else:
+            # Strict conventional directionality (closed_qpos == 0.0) when fixture metadata is absent
+            thresh = _joint_open_threshold(ji)
+            init_abs = abs(init_q)
+            final_abs = abs(final_q)
+            peak_abs = max(float(ji["peak_abs"]), final_abs)
+            opened_enough = (final_abs >= thresh) and ((final_abs - init_abs) >= 0.25 * thresh)
+            no_rebound = (peak_abs <= 1e-6) or (final_abs >= 0.80 * peak_abs)
+            ok = bool(opened_enough and no_rebound)
+            ratio = final_abs / max(thresh, 1e-6)
+            per_joint[jn] = {
+                "jnt_type": ji["jnt_type"],
+                "init_q": round(init_q, 4),
+                "final_q": round(final_q, 4),
+                "peak_abs": round(peak_abs, 4),
+                "threshold": round(thresh, 4),
+                "no_rebound": no_rebound,
+                "opened_ok": ok,
+            }
         if ratio > best_ratio:
             best_ratio = ratio
             best_name = jn
@@ -458,21 +570,53 @@ def _check_any_joint_closed(joints: dict[str, dict[str, Any]]) -> tuple[bool, di
     per_joint: dict[str, Any] = {}
     any_ok = False
     for jn, ji in joints.items():
-        close_thresh = _joint_close_threshold(ji)
-        init_abs = abs(ji["init_q"])
-        final_abs = abs(ji["final_q"])
-        moved_toward = (init_abs - final_abs) >= 0.30 * max(init_abs, 1e-4)
-        ended_closed = final_abs <= close_thresh
-        ok = bool((init_abs > close_thresh * 0.5) and moved_toward and ended_closed)
-        per_joint[jn] = {
-            "jnt_type": ji["jnt_type"],
-            "init_q": round(ji["init_q"], 4),
-            "final_q": round(ji["final_q"], 4),
-            "close_threshold": round(close_thresh, 4),
-            "moved_toward": moved_toward,
-            "ended_closed": ended_closed,
-            "closed_ok": ok,
-        }
+        init_q = float(ji["init_q"])
+        final_q = float(ji["final_q"])
+        closed_qpos = ji.get("closed_qpos")
+        open_qpos = ji.get("open_qpos")
+        has_meta_dir = (
+            closed_qpos is not None
+            and open_qpos is not None
+            and abs(float(open_qpos) - float(closed_qpos)) > 1e-4
+        )
+        if has_meta_dir:
+            cq, oq = float(closed_qpos), float(open_qpos)
+            close_thresh = _joint_close_threshold({**ji, "stroke": abs(oq - cq)})
+            d_init = _signed_open_distance(init_q, cq, oq)
+            d_final = _signed_open_distance(final_q, cq, oq)
+            moved_toward = (d_init - d_final) >= 0.30 * max(d_init, 1e-4)
+            ended_closed = abs(final_q - cq) <= close_thresh
+            ok = bool((d_init > close_thresh * 0.5) and moved_toward and ended_closed)
+            per_joint[jn] = {
+                "jnt_type": ji["jnt_type"],
+                "init_q": round(init_q, 4),
+                "final_q": round(final_q, 4),
+                "closed_qpos": round(cq, 4),
+                "open_qpos": round(oq, 4),
+                "open_dist_init": round(d_init, 4),
+                "open_dist_final": round(d_final, 4),
+                "close_threshold": round(close_thresh, 4),
+                "moved_toward": moved_toward,
+                "ended_closed": ended_closed,
+                "closed_ok": ok,
+            }
+        else:
+            # Strict conventional directionality (closed_qpos == 0.0) when fixture metadata is absent
+            close_thresh = _joint_close_threshold(ji)
+            init_abs = abs(init_q)
+            final_abs = abs(final_q)
+            moved_toward = (init_abs - final_abs) >= 0.30 * max(init_abs, 1e-4)
+            ended_closed = final_abs <= close_thresh
+            ok = bool((init_abs > close_thresh * 0.5) and moved_toward and ended_closed)
+            per_joint[jn] = {
+                "jnt_type": ji["jnt_type"],
+                "init_q": round(init_q, 4),
+                "final_q": round(final_q, 4),
+                "close_threshold": round(close_thresh, 4),
+                "moved_toward": moved_toward,
+                "ended_closed": ended_closed,
+                "closed_ok": ok,
+            }
         if ok:
             any_ok = True
     return any_ok, {"joints": per_joint}
@@ -1104,15 +1248,218 @@ def evaluate_semantic_physics(
 # ---------------------------------------------------------------------------
 
 
+def is_degenerate_audit_montage(img_path: str | Path) -> bool:
+    """Return True if ``img_path`` is a 2x2 montage whose TR, BL, and BR panels are near-identical."""
+    p = Path(img_path)
+    if not p.is_file() or p.stat().st_size <= 0:
+        return False
+    try:
+        with Image.open(p) as im:
+            arr = np.asarray(im.convert("RGB"), dtype=np.float32)
+    except Exception:
+        return False
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        return False
+    h, w, _ = arr.shape
+    if h < 120 or w < 160:
+        return False
+    ratio = float(w) / float(h)
+    is_dual_2x2 = (w == 1280 and h == 480) or (2.40 <= ratio <= 2.95)
+    is_single_2x2 = (1.20 <= ratio <= 1.45) and (h >= 240)
+    if not (is_dual_2x2 or is_single_2x2):
+        return False
+    ph = h // 2
+    pw = w // 2
+    if ph <= 28 or pw <= 8:
+        return False
+    tr = arr[24:ph, pw : 2 * pw, :]
+    bl = arr[ph + 24 : 2 * ph, 0:pw, :]
+    br = arr[ph + 24 : 2 * ph, pw : 2 * pw, :]
+    diff_tr_br = float(np.mean(np.abs(tr - br)))
+    diff_bl_br = float(np.mean(np.abs(bl - br)))
+    return bool((diff_tr_br < 1.5) and (diff_bl_br < 1.5))
+
+
+def _turn_sort_key(path: Path) -> tuple[int, str]:
+    m = re.search(r"(\d+)", path.stem)
+    return (int(m.group(1)) if m is not None else 0, path.name)
+
+
+def _turn_number_label(path: Path, fallback_idx: int) -> str:
+    m = re.search(r"(\d+)", path.stem)
+    return str(int(m.group(1))) if m is not None else str(fallback_idx)
+
+
+def _extract_third_person_tend_from_legacy_montage(montage_path: Path | None) -> Image.Image | None:
+    """Extract the clean 3rd-person right half of the bottom-right ``t_end`` quadrant from a 2x2 dual-view montage."""
+    if montage_path is None or not montage_path.is_file() or montage_path.stat().st_size <= 0:
+        return None
+    try:
+        with Image.open(montage_path) as im:
+            lw, lh = im.size
+            if lw >= 640 and lh >= 240 and abs((float(lw) / float(lh)) - (8.0 / 3.0)) < 0.25:
+                # Bottom-right quadrant is (lw//2, lh//2, lw, lh); its right half is the 3rd-person t_end view
+                return im.crop((lw * 3 // 4, lh // 2, lw, lh)).convert("RGB").copy()
+    except Exception:
+        return None
+    return None
+
+
+def _build_v3_storyboard_from_turns(
+    turn_jpgs: list[Path],
+    *,
+    out_path: Path,
+    legacy_montage: Path | None = None,
+) -> Path | None:
+    """Assemble a 6-panel (3x2) chronological progression storyboard from ``turn_images``."""
+    ordered = sorted(turn_jpgs, key=_turn_sort_key)
+    n = len(ordered)
+    if n < 3:
+        return None
+
+    tp_tend = _extract_third_person_tend_from_legacy_montage(legacy_montage)
+    panels: list[tuple[str, Image.Image]] = []
+    if tp_tend is not None:
+        idxs = [int(round(x)) for x in np.linspace(0, n - 1, 5)]
+        stage_names = ("start", "early", "mid", "late", "final ego")
+        for stage, idx in zip(stage_names, idxs):
+            p = ordered[idx]
+            try:
+                with Image.open(p) as im:
+                    panels.append((f"{stage} (turn {_turn_number_label(p, idx)})", im.convert("RGB").copy()))
+            except Exception:
+                continue
+        if len(panels) == 5:
+            panels.append(("t_end (3rd-person)", tp_tend))
+    if len(panels) < 6:
+        panels = []
+        idxs = [int(round(x)) for x in np.linspace(0, n - 1, 6)]
+        stage_names6 = ("start", "early", "mid", "mid-late", "penultimate", "final")
+        for stage, idx in zip(stage_names6, idxs):
+            p = ordered[idx]
+            try:
+                with Image.open(p) as im:
+                    panels.append((f"{stage} (turn {_turn_number_label(p, idx)})", im.convert("RGB").copy()))
+            except Exception:
+                continue
+    if not panels:
+        return None
+    while len(panels) < 6:
+        panels.append((panels[-1][0], panels[-1][1].copy()))
+
+    w, h = panels[0][1].size
+    canvas = Image.new("RGB", (w * 3, h * 2), (0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    coords = [(0, 0), (w, 0), (w * 2, 0), (0, h), (w, h), (w * 2, h)]
+    for (label, im), (ox, oy) in zip(panels[:6], coords):
+        if im.size != (w, h):
+            im = im.resize((w, h), Image.Resampling.BILINEAR)
+        canvas.paste(im, (ox, oy))
+        box_w = max(130, min(w - 8, len(label) * 7 + 14))
+        draw.rectangle([ox + 4, oy + 4, ox + box_w, oy + 20], fill=(0, 0, 0))
+        draw.text((ox + 8, oy + 6), label, fill=(255, 255, 0))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(str(out_path), format="JPEG", quality=85)
+    return out_path
+
+
+def _is_valid_image_file(path: Path) -> bool:
+    """Return True ONLY if ``path`` exists, is non-empty, and decodes cleanly with PIL."""
+    try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
+        with Image.open(path) as im:
+            im.load()
+            w, h = im.size
+            return bool(w >= 16 and h >= 16)
+    except Exception:
+        return False
+
+
+def resolve_audit_montage_path(
+    ep_dir: str | Path,
+    *,
+    allow_write: bool = True,
+    fallback_temp_dir: str | Path | None = None,
+) -> tuple[Path | None, str]:
+    """Resolve the best non-degenerate, decodable audit montage for ``ep_dir`` without overwriting ``audit_keyframes.jpg``.
+
+    When ``allow_write=False``, NEVER writes to disk. When ``allow_write=True`` and ``ep_dir`` is
+    read-only, falls back to writing ``audit_keyframes_v3.jpg`` inside ``fallback_temp_dir`` if given.
+    """
+    rec = Path(ep_dir).resolve()
+    existing = rec / "audit_keyframes.jpg"
+    existing_decodable = _is_valid_image_file(existing)
+    existing_corrupt = existing.is_file() and existing.stat().st_size > 0 and (not existing_decodable)
+    existing_degenerate = existing_decodable and is_degenerate_audit_montage(existing)
+
+    if existing_decodable and not existing_degenerate:
+        return existing, "audit_keyframes"
+
+    v3_existing = rec / "audit_keyframes_v3.jpg"
+    if _is_valid_image_file(v3_existing) and (not allow_write):
+        return v3_existing, "audit_keyframes_v3"
+
+    tdir = rec / "turn_images"
+    turn_jpgs = sorted(tdir.glob("turn_*.jpg"), key=_turn_sort_key) if tdir.is_dir() else []
+    if allow_write and len(turn_jpgs) >= 3:
+        legacy_for_tp = existing if existing_decodable else None
+        dest_candidates = [v3_existing]
+        if fallback_temp_dir is not None:
+            dest_candidates.append(Path(fallback_temp_dir).resolve() / "audit_keyframes_v3.jpg")
+        for dest in dest_candidates:
+            try:
+                built = _build_v3_storyboard_from_turns(
+                    turn_jpgs,
+                    out_path=dest,
+                    legacy_montage=legacy_for_tp,
+                )
+            except OSError:
+                built = None
+            except Exception:
+                built = None
+            if built is not None and _is_valid_image_file(built):
+                if existing_degenerate:
+                    src = "audit_keyframes_v3_from_degenerate"
+                elif existing_corrupt:
+                    src = "audit_keyframes_v3_from_corrupt"
+                else:
+                    src = "audit_keyframes_v3_from_turns"
+                return built, src
+
+    if _is_valid_image_file(v3_existing):
+        return v3_existing, "audit_keyframes_v3"
+
+    if existing_decodable:
+        return existing, "audit_keyframes_degenerate_fallback"
+
+    return None, "corrupt" if existing_corrupt else "missing"
+
+
 def build_legacy_audit_montage(
     ep_dir: str | Path,
     out_path: str | Path | None = None,
 ) -> Path | None:
-    """Return existing ``audit_keyframes.jpg`` or synthesize a 2x2 montage from legacy artifacts."""
+    """Return non-degenerate audit montage or synthesize a 6-panel (v3) / 2x2 montage from legacy artifacts."""
     rec = Path(ep_dir).resolve()
     existing = rec / "audit_keyframes.jpg"
-    if existing.is_file() and existing.stat().st_size > 0:
-        return existing
+    if out_path is None:
+        resolved, _src = resolve_audit_montage_path(rec)
+        if resolved is not None:
+            return resolved
+
+    tdir = rec / "turn_images"
+    turn_jpgs = sorted(tdir.glob("turn_*.jpg"), key=_turn_sort_key) if tdir.is_dir() else []
+    if len(turn_jpgs) >= 3:
+        dest_v3 = Path(out_path).resolve() if out_path is not None else (rec / "audit_keyframes_v3.jpg")
+        built = _build_v3_storyboard_from_turns(
+            turn_jpgs,
+            out_path=dest_v3,
+            legacy_montage=existing if (existing.is_file() and existing.stat().st_size > 0) else None,
+        )
+        if built is not None:
+            return built
 
     frames: list[Image.Image] = []
     # 1. Try animated rollout.webp
@@ -1129,33 +1476,35 @@ def build_legacy_audit_montage(
             frames = []
 
     used_turn_images = False
-    # 2. Fallback to turn_images/turn_*.jpg
-    if not frames:
-        tdir = rec / "turn_images"
-        if tdir.is_dir():
-            jpgs = sorted(tdir.glob("turn_*.jpg"))
-            if jpgs:
-                used_turn_images = True
-                n = len(jpgs)
-                idxs = [0, n // 2, max(0, n - 2), n - 1]
-                for idx in idxs:
-                    try:
-                        with Image.open(jpgs[idx]) as im:
-                            frames.append(im.convert("RGB").copy())
-                    except Exception:
-                        pass
+    turn_labels: list[str] = []
+    # 2. Fallback to turn_images/turn_*.jpg (1-2 images)
+    if not frames and turn_jpgs:
+        used_turn_images = True
+        n = len(turn_jpgs)
+        idxs = [0, n // 2, max(0, n - 2), n - 1]
+        stage_names = ("start", "mid", "penultimate", "final")
+        for stage, idx in zip(stage_names, idxs):
+            p = turn_jpgs[idx]
+            try:
+                with Image.open(p) as im:
+                    frames.append(im.convert("RGB").copy())
+                    turn_labels.append(f"{stage} (turn {_turn_number_label(p, idx)})")
+            except Exception:
+                pass
 
     if not frames:
         return None
     while len(frames) < 4:
         frames.append(frames[-1].copy())
+        if used_turn_images and turn_labels:
+            turn_labels.append(turn_labels[-1])
 
     w, h = frames[0].size
     canvas = Image.new("RGB", (w * 2, h * 2), (0, 0, 0))
     draw = ImageDraw.Draw(canvas)
     labels = (
-        ("turn 1 (start)", "mid turn", "penultimate turn", "final turn")
-        if used_turn_images
+        tuple(turn_labels[:4])
+        if used_turn_images and len(turn_labels) >= 4
         else ("t=0", "mid", "t_end - 0.5s", "t_end")
     )
     coords = [(0, 0), (w, 0), (0, h), (w, h)]
@@ -1163,7 +1512,8 @@ def build_legacy_audit_montage(
         if im.size != (w, h):
             im = im.resize((w, h), Image.Resampling.BILINEAR)
         canvas.paste(im, (ox, oy))
-        draw.rectangle([ox + 4, oy + 4, ox + 140, oy + 20], fill=(0, 0, 0))
+        box_w = max(140, min(w - 8, len(label) * 7 + 14))
+        draw.rectangle([ox + 4, oy + 4, ox + box_w, oy + 20], fill=(0, 0, 0))
         draw.text((ox + 8, oy + 6), label, fill=(255, 255, 0))
 
     dest = Path(out_path).resolve() if out_path is not None else existing
@@ -1191,26 +1541,33 @@ def build_blind_judge_prompt(task_prompt: str) -> str:
     return (
         "You are a strict, independent visual evaluator auditing a humanoid robot rollout.\n"
         f"TASK GOAL: {task_prompt.strip()}\n\n"
-        "The attached 2x2 montage shows four keyframes in chronological order: "
-        "top-left = start, top-right = mid / peak-contact, "
-        "bottom-left = penultimate frame (t_end - 0.5s or penultimate turn), "
-        "bottom-right = final frame (t_end). "
-        "Each panel may show ego head view (left) and a 3rd-person view (right).\n\n"
+        "The attached image is a chronological progression storyboard (4-panel or 6-panel grid, "
+        "read left-to-right, top-to-bottom) from the start of the episode (top-left) through early, "
+        "mid/peak-progress, and late/penultimate stages to the final state (bottom-right). "
+        "Individual panels may show a dual view (ego head camera on left | 3rd-person camera on right), "
+        "ego head views across turns, or a dedicated final 3rd-person view in the bottom-right panel.\n\n"
         "EVALUATION RULES:\n"
-        "1. PASS ONLY if the final frame (bottom-right) clearly shows the FULL task goal functionally "
-        "completed and cleanly resting/supported. Use the bottom-left penultimate frame as progression "
-        "and stability context: if the final action happened between the two frames, accept when the "
-        "final frame clearly shows the object/door cleanly settled in the goal state (not mid-air, not "
-        "falling, not rebounding closed).\n"
-        "2. STRICTLY REJECT (FAIL) mid-air drops, objects still falling or bouncing, objects knocked off "
-        "tables/desks onto the floor (unless the goal explicitly asks to place on the floor), tipped-over "
-        "receptacles, fallen robot, or any uncompleted step of a multi-step instruction.\n"
-        "3. ACCEPT (PASS) functionally completed goals regardless of which symmetric door/drawer on the "
-        "target fixture was opened, or minor hand hover near the placed object/handle after completion.\n"
-        "4. Set `observed_subtask` to a short factual description of what the robot actually accomplished.\n"
-        "5. If `verdict` is `FAIL` AND the robot cleanly and stably completed a meaningful partial subtask "
-        "(e.g., walking up to the desk, opening a drawer, picking up an item), set `hindsight_label` to a "
-        "concise imperative task instruction describing that completed subtask; otherwise set `hindsight_label` to \"\".\n"
+        "1. PASS ONLY if the final panel(s) clearly show the FULL task goal functionally completed "
+        "with all manipulated objects/doors cleanly settled and stably supported at rest. Use the "
+        "penultimate and final panels together as progression and stability context: if the final "
+        "action finished between them, accept when the final panel clearly shows the object/door "
+        "cleanly resting in the goal state (not mid-air, not falling, not rebounding closed).\n"
+        "2. MULTI-STAGE TASKS: For multi-stage instructions (e.g., open -> place/take -> close, "
+        "open -> close, or close -> open), verify BOTH that intermediate stage(s) visibly occurred "
+        "in the early/mid panels AND that the required final goal state and stability hold in the "
+        "final panel(s). Do NOT assume an unshown intermediate stage occurred.\n"
+        "3. STRICTLY REJECT (FAIL) mid-air drops, objects still falling or bouncing, objects "
+        "knocked off tables/desks onto the floor (unless the goal explicitly asks to place on the "
+        "floor), objects still outside the target destination/receptacle, tipped-over receptacles, "
+        "fallen robot, or any uncompleted step of a multi-step instruction.\n"
+        "4. ACCEPT (PASS) functionally completed goals regardless of which symmetric door/drawer on "
+        "the target fixture was opened, or minor hand hover near the placed object/handle after "
+        "completion.\n"
+        "5. Set `observed_subtask` to a short factual description of what the robot actually accomplished.\n"
+        "6. If `verdict` is `FAIL` AND the robot cleanly and stably completed a meaningful partial "
+        "subtask (e.g., walking up to the desk, opening a drawer, picking up an item), set "
+        "`hindsight_label` to a concise imperative task instruction describing that completed "
+        "subtask; otherwise set `hindsight_label` to \"\".\n"
         "Return ONLY JSON matching the output schema."
     )
 

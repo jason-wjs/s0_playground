@@ -3895,5 +3895,667 @@ def test_native_contract_6_wave0_fixture_joints_mult_and_audit_keyframes(tmp_pat
 
     montage = rec_dir / "audit_keyframes.jpg"
     assert montage.is_file() and montage.stat().st_size > 1000
+    with Image.open(montage) as im:
+        assert im.size == (1280, 720), f"Expected 6-panel 3x2 dual-view 1280x720, got {im.size}"
+
+
+def test_wave05_inverted_convention_articulated_joints() -> None:
+    """Wave 0.5 Fix 2: Task-agnostic inverted-convention Open/Close joint physics without task-name hardcoding."""
+    from harness.semantic_judge import evaluate_semantic_physics
+
+    def _joint_scene(
+        qpos: float,
+        *,
+        jrange: list[float] | None = None,
+        closed_qpos: float | None = None,
+        open_qpos: float | None = None,
+    ) -> dict[str, Any]:
+        jentry: dict[str, Any] = {
+            "qpos": qpos,
+            "range": list(jrange if jrange is not None else [0.0, 1.5708]),
+            "jnt_type": "hinge",
+        }
+        if closed_qpos is not None and open_qpos is not None:
+            jentry["closed_qpos"] = closed_qpos
+            jentry["open_qpos"] = open_qpos
+        return {
+            "is_navigation_only": False,
+            "target_joint": "articulated_lid_joint_0",
+            "target_disp_is_angular": True,
+            "target_fixture_joints": {"articulated_lid_joint_0": jentry},
+        }
+
+    def _laptop_scene(qpos: float) -> dict[str, Any]:
+        return _joint_scene(qpos, jrange=[0.0, 1.5708], closed_qpos=1.5708, open_qpos=0.0)
+
+    def _cabinet_scene(qpos: float, *, with_meta: bool = True, neg: bool = False) -> dict[str, Any]:
+        rng = [-1.5708, 0.0] if neg else [0.0, 1.5708]
+        if with_meta:
+            return _joint_scene(qpos, jrange=rng, closed_qpos=0.0, open_qpos=(-1.5708 if neg else 1.5708))
+        return _joint_scene(qpos, jrange=rng)
+
+    # 1. OpenLaptop inverted: 1.0472 -> 0.0 with peak_delta=1.1047 -> PASS
+    r_open_ok = evaluate_semantic_physics(
+        {"task_prompt": "open the laptop on the desk"},
+        {
+            "final_pelvis_z": 0.74,
+            "final_upright_cos": 0.99,
+            "final_tail_metrics": {
+                "tail_max_target_speed_mps": 0.0,
+                "tail_max_hinge_angvel_radps": 0.02,
+                "tail_final5_mean_hinge_angvel_radps": 0.01,
+                "fixture_joint_extrema": {
+                    "articulated_lid_joint_0": {
+                        "init_q": 1.0472,
+                        "min_q": -0.0575,
+                        "max_q": 1.0472,
+                        "peak_delta_from_init": 1.1047,
+                        "final_q": 0.0,
+                        "final_step": 120,
+                    }
+                },
+            },
+        },
+        _laptop_scene(1.0472),
+        _laptop_scene(0.0),
+        None,
+    )
+    assert r_open_ok["task_family"] == "articulation_open"
+    assert r_open_ok["physics_functional_ok"] is True
+    assert r_open_ok["final_stable_ok"] is True
+
+    # 2. Untouched OpenLaptop: 1.0472 -> 1.0472 -> FAIL
+    r_open_noop = evaluate_semantic_physics(
+        {"task_prompt": "open the laptop on the desk"},
+        {"final_pelvis_z": 0.74, "final_upright_cos": 0.99},
+        _laptop_scene(1.0472),
+        _laptop_scene(1.0472),
+        None,
+    )
+    assert r_open_noop["physics_functional_ok"] is False
+
+    # 3. Rebounded OpenLaptop: 1.0472 -> 0.0 -> 0.95 -> FAIL (and partial rebound 1.0472 -> 0.0 -> 0.45 -> FAIL)
+    for rebound_q in (0.95, 0.45):
+        r_rebound = evaluate_semantic_physics(
+            {"task_prompt": "open the laptop on the desk"},
+            {
+                "final_pelvis_z": 0.74,
+                "final_upright_cos": 0.99,
+                "final_tail_metrics": {
+                    "fixture_joint_extrema": {
+                        "articulated_lid_joint_0": {
+                            "init_q": 1.0472,
+                            "min_q": 0.0,
+                            "max_q": 1.0472,
+                            "final_q": rebound_q,
+                            "final_step": 120,
+                        }
+                    }
+                },
+            },
+            _laptop_scene(1.0472),
+            _laptop_scene(rebound_q),
+            None,
+        )
+        assert r_rebound["physics_functional_ok"] is False
+
+    # 4. Slightly pre-opened standard drawer (0.04 -> 0.05, range=[0, 0.20], thresh=0.06) -> FAIL
+    dr_init = {
+        "is_navigation_only": False,
+        "target_joint": "drawer_j0",
+        "target_disp_is_angular": False,
+        "target_fixture_joints": {"drawer_j0": {"qpos": 0.04, "range": [0.0, 0.20], "jnt_type": "slide"}},
+    }
+    dr_final = json.loads(json.dumps(dr_init))
+    dr_final["target_fixture_joints"]["drawer_j0"]["qpos"] = 0.05
+    assert (
+        evaluate_semantic_physics(
+            {"task_prompt": "open the drawer"},
+            {"final_pelvis_z": 0.74, "final_upright_cos": 0.99},
+            dr_init,
+            dr_final,
+            None,
+        )["physics_functional_ok"]
+        is False
+    )
+
+    # 5. CloseLaptop inverted: 0.2356 -> 1.4736 and 0.2356 -> 1.28 (range=[0, 1.5708]) -> PASS
+    for closed_q in (1.4736, 1.28):
+        r_close_ok = evaluate_semantic_physics(
+            {"task_prompt": "close the laptop lid"},
+            {
+                "final_pelvis_z": 0.74,
+                "final_upright_cos": 0.99,
+                "final_tail_metrics": {
+                    "tail_max_target_speed_mps": 0.0,
+                    "tail_max_hinge_angvel_radps": 0.01,
+                    "tail_final5_mean_hinge_angvel_radps": 0.01,
+                    "fixture_joint_extrema": {
+                        "articulated_lid_joint_0": {
+                            "init_q": 0.2356,
+                            "min_q": 0.2356,
+                            "max_q": closed_q,
+                            "peak_delta_from_init": abs(closed_q - 0.2356),
+                            "final_q": closed_q,
+                            "final_step": 100,
+                        }
+                    },
+                },
+            },
+            _laptop_scene(0.2356),
+            _laptop_scene(closed_q),
+            None,
+        )
+        assert r_close_ok["task_family"] == "articulation_close"
+        assert r_close_ok["physics_functional_ok"] is True
+
+    # 6. Untouched CloseLaptop: 0.2356 -> 0.2356 -> FAIL
+    r_close_noop = evaluate_semantic_physics(
+        {"task_prompt": "close the laptop lid"},
+        {"final_pelvis_z": 0.74, "final_upright_cos": 0.99},
+        _laptop_scene(0.2356),
+        _laptop_scene(0.2356),
+        None,
+    )
+    assert r_close_noop["physics_functional_ok"] is False
+
+    # 7. Adversarial opposite-goal motion MUST FAIL (with or without metadata, positive or negative range!)
+    for with_meta in (True, False):
+        for neg in (False, True):
+            s = -1.0 if neg else 1.0
+            # Open task where door is physically CLOSED (1.0 -> 0.0 or -1.0 -> 0.0) -> FAIL
+            r_open_opp = evaluate_semantic_physics(
+                {"task_prompt": "open the cabinet door"},
+                {"final_pelvis_z": 0.74, "final_upright_cos": 0.99},
+                _cabinet_scene(s * 1.0, with_meta=with_meta, neg=neg),
+                _cabinet_scene(0.0, with_meta=with_meta, neg=neg),
+                None,
+            )
+            assert r_open_opp["physics_functional_ok"] is False
+
+            # Close task where door is physically OPENED farther (0.3 -> 1.5 or 1.0 -> 1.5) -> FAIL
+            for q_start in (0.3, 1.0):
+                r_close_opp = evaluate_semantic_physics(
+                    {"task_prompt": "close the cabinet door"},
+                    {"final_pelvis_z": 0.74, "final_upright_cos": 0.99},
+                    _cabinet_scene(s * q_start, with_meta=with_meta, neg=neg),
+                    _cabinet_scene(s * 1.5, with_meta=with_meta, neg=neg),
+                    None,
+                )
+                assert r_close_opp["physics_functional_ok"] is False
+
+    # 8. Standard CloseCabinet (1.0 -> 0.0 and -1.0 -> 0.0) -> PASS
+    for with_meta in (True, False):
+        for neg in (False, True):
+            s = -1.0 if neg else 1.0
+            r_cab_ok = evaluate_semantic_physics(
+                {"task_prompt": "close the cabinet door"},
+                {"final_pelvis_z": 0.74, "final_upright_cos": 0.99},
+                _cabinet_scene(s * 1.0, with_meta=with_meta, neg=neg),
+                _cabinet_scene(0.0, with_meta=with_meta, neg=neg),
+                None,
+            )
+            assert r_cab_ok["physics_functional_ok"] is True
+
+
+def test_wave05_degenerate_montage_v3_fallback_cache_invalidation_and_backtest_breakdown(
+    tmp_path: Path,
+) -> None:
+    """Wave 0.5 Fix 1 & CLI: degenerate 2x2 detection, v3 turn fallback, v2->v3 cache invalidation, backtest breakdown."""
+    import argparse
+    import hashlib
+    from PIL import ImageDraw
+
+    from harness import cli
+    from harness.semantic_judge import (
+        JUDGE_SCHEMA_VERSION,
+        build_blind_judge_prompt,
+        compute_judge_cache_fingerprint,
+        is_degenerate_audit_montage,
+        resolve_audit_montage_path,
+    )
+
+    assert JUDGE_SCHEMA_VERSION == "v3"
+    assert "audit_keyframes_v3.jpg" in FORBIDDEN_PRIVATE_TOKENS
+    assert "audit_keyframes" in FORBIDDEN_PRIVATE_TOKENS
+    jp = build_blind_judge_prompt("open the drawer, put the apple inside, then close the drawer")
+    assert "6-panel" in jp and "multi-stage" in jp.lower()
+
+    # 1. Build a degenerate 2x2 dual-view audit_keyframes.jpg (1280x480) where TR, BL, BR are identical t_end
+    ep_deg = tmp_path / "ep_degenerate"
+    ep_deg.mkdir(parents=True)
+    tdir = ep_deg / "turn_images"
+    tdir.mkdir()
+    for i in range(1, 7):
+        arr = np.zeros((360, 480, 3), dtype=np.uint8)
+        arr[:, :, 0] = min(255, i * 35)
+        arr[:, :, 1] = min(255, 255 - i * 30)
+        arr[:, :, 2] = 80
+        Image.fromarray(arr, mode="RGB").save(tdir / f"turn_{i:03d}.jpg", format="JPEG")
+
+    panel_t0 = np.full((240, 640, 3), 40, dtype=np.uint8)
+    panel_tend = np.zeros((240, 640, 3), dtype=np.uint8)
+    panel_tend[:, :320, :] = [180, 70, 50]
+    panel_tend[:, 320:, :] = [60, 170, 210]  # distinct 3rd-person right half
+    deg_canvas = Image.new("RGB", (1280, 480), (0, 0, 0))
+    draw = ImageDraw.Draw(deg_canvas)
+    for (lbl, arr), (ox, oy) in zip(
+        [("t=0", panel_t0), ("mid", panel_tend), ("t_end - 0.5s", panel_tend), ("t_end", panel_tend)],
+        [(0, 0), (640, 0), (0, 240), (640, 240)],
+    ):
+        deg_canvas.paste(Image.fromarray(arr, mode="RGB"), (ox, oy))
+        draw.rectangle([ox + 4, oy + 4, ox + 175, oy + 20], fill=(0, 0, 0))
+        draw.text((ox + 8, oy + 6), lbl, fill=(255, 255, 0))
+    orig_montage = ep_deg / "audit_keyframes.jpg"
+    deg_canvas.save(orig_montage, format="JPEG", quality=85)
+    orig_sha = hashlib.sha256(orig_montage.read_bytes()).hexdigest()
+
+    assert is_degenerate_audit_montage(orig_montage) is True
+
+    # Non-degenerate 2x2 montage -> False
+    good_2x2 = ep_deg / "good_2x2.jpg"
+    g_canvas = Image.new("RGB", (1280, 480), (0, 0, 0))
+    for val, (ox, oy) in zip((20, 90, 160, 230), [(0, 0), (640, 0), (0, 240), (640, 240)]):
+        g_canvas.paste(Image.fromarray(np.full((240, 640, 3), val, dtype=np.uint8), mode="RGB"), (ox, oy))
+    g_canvas.save(good_2x2, format="JPEG", quality=85)
+    assert is_degenerate_audit_montage(good_2x2) is False
+
+    # resolve_audit_montage_path falls back cleanly to 6-panel audit_keyframes_v3.jpg WITHOUT overwriting audit_keyframes.jpg
+    resolved, src = resolve_audit_montage_path(ep_deg)
+    assert resolved is not None and resolved.name == "audit_keyframes_v3.jpg"
+    assert "v3" in src
+    assert hashlib.sha256(orig_montage.read_bytes()).hexdigest() == orig_sha
+    with Image.open(resolved) as im_v3:
+        assert im_v3.size == (480 * 3, 360 * 2)
+    assert is_degenerate_audit_montage(resolved) is False
+
+    # 2. Stale v2 judge cache MUST be invalidated under v3 schema
+    scene_init = {
+        "task_id": "IThorKitchenOpenDrawer_scene13",
+        "env": "IThorKitchenOpenDrawer",
+        "is_navigation_only": False,
+        "target_joint": "drawer_j0",
+        "target_disp_is_angular": False,
+        "target_body_names": ["drawer_body"],
+        "dest_body_names": [],
+        "target_fixture_joints": {"drawer_j0": {"qpos": 0.0, "range": [0.0, 0.35], "jnt_type": "slide"}},
+    }
+    scene_final = json.loads(json.dumps(scene_init))
+    scene_final["target_fixture_joints"]["drawer_j0"]["qpos"] = 0.24
+    h_c = np.zeros(100, dtype=np.bool_)
+    h_c[20:50] = True
+    ep_v2 = _write_wave0_episode(
+        tmp_path / "ep_v2_stale",
+        task_id="IThorKitchenOpenDrawer_scene13",
+        prompt="open the drawer",
+        scene_init=scene_init,
+        scene_final=scene_final,
+        hand_object_contact=h_c,
+        hand_semantic_contact=h_c,
+        final_tail_metrics={"tail_max_target_speed_mps": 0.01, "peak_fixture_joint_qpos": {"drawer_j0": 0.24}},
+    )
+    montage_p = ep_v2 / "audit_keyframes.jpg"
+    Image.fromarray(np.full((32, 32, 3), 90, dtype=np.uint8), mode="RGB").save(montage_p, format="JPEG")
+    fp_v2, msha_v2 = compute_judge_cache_fingerprint(
+        "open the drawer", montage_p, model="gpt-6.1-sol", reasoning_effort="high", schema_version="v2"
+    )
+    (ep_v2 / "semantic_judge.json").write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "verdict": "PASS",
+                "confidence": 0.95,
+                "reason": "Stale v2 pass.",
+                "observed_subtask": "opened drawer",
+                "hindsight_label": "",
+                "schema_version": "v2",
+                "cache_fingerprint": fp_v2,
+                "montage_sha256": msha_v2,
+                "task_prompt": "open the drawer",
+            }
+        ),
+        encoding="utf-8",
+    )
+    v_stale = verify_episode(ep_v2, write_verdict=False)
+    assert v_stale["V1_semantic"]["vlm_status"] == "skipped"
+    assert v_stale["V1_semantic"]["passed"] is False
+
+    # 3. backtest-dev includes breakdown while preserving all legacy keys
+    bt_out = tmp_path / "backtest_report.json"
+    bt_args = argparse.Namespace(
+        dirs=[str(ep_v2)],
+        out=str(bt_out),
+        run_vlm_judge=False,
+        judge_model="gpt-6.1-sol",
+        judge_reasoning_effort="high",
+        no_cache=False,
+    )
+    assert cli._cmd_backtest_dev(bt_args) == 0
+    bt_report = json.loads(bt_out.read_text(encoding="utf-8"))
+    for k in (
+        "total_episodes",
+        "run_vlm_judge",
+        "confusion_native_V1_vs_semantic_physics",
+        "confusion_native_V1_vs_semantic_V1",
+        "breakdown",
+        "episodes",
+    ):
+        assert k in bt_report
+    for sl in ("overall", "anchor", "held_out", "atomic", "composite"):
+        assert sl in bt_report["breakdown"]
+        assert "failure_taxonomy" in bt_report["breakdown"][sl]
+
+
+def test_wave05_review_regressions_readonly_corrupt_chronology_and_downsampling(tmp_path: Path) -> None:
+    """Regressions for GPT-6.1 sol High review findings (#2 read-only, #3 distinct pool, #4 chronology, #5 corrupt, #6 pruning)."""
+    import collections
+    import os
+    import stat
+
+    from harness.semantic_judge import resolve_audit_montage_path
+    from harness.session import HarnessSession
+    from harness.verifier import export_rua_sft, verify_episode
+
+    # Finding #5: corrupt audit_keyframes.jpg ("not a jpeg") recovers cleanly from turn_images
+    ep_corrupt = tmp_path / "ep_corrupt"
+    tdir = ep_corrupt / "turn_images"
+    tdir.mkdir(parents=True)
+    (ep_corrupt / "audit_keyframes.jpg").write_bytes(b"not a jpeg")
+    for i in range(1, 7):
+        arr = np.full((120, 160, 3), i * 30, dtype=np.uint8)
+        Image.fromarray(arr, mode="RGB").save(tdir / f"turn_{i:03d}.jpg", format="JPEG")
+    res_c, src_c = resolve_audit_montage_path(ep_corrupt, allow_write=True)
+    assert res_c is not None and res_c.name == "audit_keyframes_v3.jpg"
+    assert src_c == "audit_keyframes_v3_from_corrupt"
+    assert (ep_corrupt / "audit_keyframes.jpg").read_bytes() == b"not a jpeg"
+
+    # Finding #2: read-only episode dir with degenerate 2x2 montage + 3 turn images MUST NOT break verify_episode or native export
+    scene_init = {
+        "task_id": "IThorKitchenOpenDrawer_scene13",
+        "env": "IThorKitchenOpenDrawer",
+        "is_navigation_only": False,
+        "target_joint": "drawer_j0",
+        "target_disp_is_angular": False,
+        "target_body_names": ["drawer_body"],
+        "dest_body_names": [],
+        "target_fixture_joints": {"drawer_j0": {"qpos": 0.0, "range": [0.0, 0.35], "jnt_type": "slide"}},
+    }
+    scene_final = json.loads(json.dumps(scene_init))
+    scene_final["target_fixture_joints"]["drawer_j0"]["qpos"] = 0.30
+    h_c = np.zeros(100, dtype=np.bool_)
+    h_c[15:45] = True
+    ep_ro = _write_wave0_episode(
+        tmp_path / "ep_readonly_deg",
+        task_id="IThorKitchenOpenDrawer_scene13",
+        prompt="open the drawer",
+        scene_init=scene_init,
+        scene_final=scene_final,
+        native_success=True,
+        hand_object_contact=h_c,
+        hand_semantic_contact=h_c,
+        final_tail_metrics={"tail_max_target_speed_mps": 0.01, "peak_fixture_joint_qpos": {"drawer_j0": 0.30}},
+    )
+    # Add 3rd turn image and a degenerate 2x2 audit_keyframes.jpg
+    Image.fromarray(np.full((32, 32, 3), 200, dtype=np.uint8), mode="RGB").save(
+        ep_ro / "turn_images" / "turn_003.jpg", format="JPEG"
+    )
+    deg = Image.new("RGB", (1280, 480), (0, 0, 0))
+    deg.paste(Image.fromarray(np.full((240, 640, 3), 20, dtype=np.uint8), mode="RGB"), (0, 0))
+    for ox, oy in ((640, 0), (0, 240), (640, 240)):
+        deg.paste(Image.fromarray(np.full((240, 640, 3), 180, dtype=np.uint8), mode="RGB"), (ox, oy))
+    deg.save(ep_ro / "audit_keyframes.jpg", format="JPEG", quality=85)
+
+    orig_mode = ep_ro.stat().st_mode
+    try:
+        os.chmod(ep_ro, stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP)
+        v_ro = verify_episode(ep_ro, write_verdict=False, run_vlm_judge=False)
+        assert v_ro["V0"]["passed"] is True
+        assert v_ro["passed_eval"] is True
+        assert not (ep_ro / "audit_keyframes_v3.jpg").exists()
+
+        exp_out = tmp_path / "ro_native_export.jsonl"
+        exp = export_rua_sft([ep_ro], exp_out, mode="native")
+        assert exp["exported_count"] == 1
+        assert exp["audit"]["passed"] is True
+    finally:
+        os.chmod(ep_ro, orig_mode)
+
+    # Finding #6: streaming 100 evenly-spaced appends into _kf_progress_ring retains middle temporal coverage + peak
+    ring: list[tuple[int, float, np.ndarray]] = []
+    stub_frame = np.zeros((4, 8, 3), dtype=np.uint8)
+    for t_i in range(1, 101):
+        disp = 0.99 if t_i == 53 else 0.05
+        ring.append((t_i, disp, stub_frame))
+        if len(ring) > 32:
+            ring = HarnessSession._prune_progress_ring(ring, max_len=32)
+    retained_ticks = [item[0] for item in ring]
+    assert len(retained_ticks) == 32
+    assert retained_ticks[0] == 1 and retained_ticks[-1] == 100
+    assert 53 in retained_ticks
+    assert retained_ticks == sorted(retained_ticks)
+    assert any(40 <= t <= 60 for t in retained_ticks if t != 53)
+    max_gap = max(b - a for a, b in zip(retained_ticks, retained_ticks[1:]))
+    assert max_gap <= 6, f"Lost middle temporal coverage: max_gap={max_gap}, ticks={retained_ticks}"
+
+    # Finding #3: single execute ending at tick 200 with tail samples every 25 ticks picks 6 distinct timestamps
+    sess_f3, _ = _make_mock_session(tmp_path / "sess_f3")
+    sess_f3._total_tick_counter = 200
+    sess_f3._kf_t0 = np.full((240, 640, 3), 10, dtype=np.uint8)
+    sess_f3._kf_tend = np.full((240, 640, 3), 240, dtype=np.uint8)
+    sess_f3._kf_progress_ring = [(200, 0.20, np.full((240, 640, 3), 240, dtype=np.uint8))]
+    sess_f3._kf_tail_ring = collections.deque(
+        [(tk, np.full((240, 640, 3), min(230, tk), dtype=np.uint8)) for tk in range(25, 201, 25)],
+        maxlen=24,
+    )
+    sess_f3._kf_contact_best = None
+    sess_f3._kf_peak_disp_frame = None
+    p_f3 = sess_f3._save_audit_keyframes_montage()
+    assert p_f3 is not None and p_f3.is_file()
+    ticks_f3 = sess_f3._last_audit_panel_ticks
+    assert len(ticks_f3) == 6
+    assert len(set(ticks_f3)) == 6, f"Duplicate panel timestamps selected: {ticks_f3}"
+    assert ticks_f3 == sorted(ticks_f3)
+    assert ticks_f3[0] == 0 and ticks_f3[-2] == 175 and ticks_f3[-1] == 200
+
+    # Finding #4: peak at tick 170 with progress at 50/100/150/200 MUST remain strictly chronological!
+    sess_f4, _ = _make_mock_session(tmp_path / "sess_f4")
+    sess_f4._total_tick_counter = 200
+    sess_f4._kf_t0 = np.full((240, 640, 3), 10, dtype=np.uint8)
+    sess_f4._kf_tend = np.full((240, 640, 3), 240, dtype=np.uint8)
+    sess_f4._kf_progress_ring = [
+        (50, 0.05, np.full((240, 640, 3), 50, dtype=np.uint8)),
+        (100, 0.10, np.full((240, 640, 3), 100, dtype=np.uint8)),
+        (150, 0.15, np.full((240, 640, 3), 150, dtype=np.uint8)),
+        (200, 0.12, np.full((240, 640, 3), 200, dtype=np.uint8)),
+    ]
+    sess_f4._kf_peak_disp_frame = np.full((240, 640, 3), 170, dtype=np.uint8)
+    sess_f4._kf_peak_disp_val = 0.85
+    sess_f4._kf_peak_disp_tick = 170
+    sess_f4._kf_contact_best = None
+    sess_f4._kf_tail_ring = collections.deque(
+        [(175, np.full((240, 640, 3), 175, dtype=np.uint8))], maxlen=24
+    )
+    p_f4 = sess_f4._save_audit_keyframes_montage()
+    assert p_f4 is not None and p_f4.is_file()
+    ticks_f4 = sess_f4._last_audit_panel_ticks
+    assert ticks_f4 == sorted(ticks_f4), f"Out-of-order panel timestamps: {ticks_f4}"
+    assert 170 in ticks_f4 and 175 in ticks_f4
+    assert len(set(ticks_f4)) == 6
+
+    # Re-check Finding #2 (P2): <4 interior samples + _kf_mid_ring MUST NOT invent fake timestamps!
+    sess_pad, _ = _make_mock_session(tmp_path / "sess_pad")
+    sess_pad._total_tick_counter = 100
+    sess_pad._kf_t0 = np.full((240, 640, 3), 10, dtype=np.uint8)
+    sess_pad._kf_tend = np.full((240, 640, 3), 240, dtype=np.uint8)
+    sess_pad._kf_progress_ring = [(50, 0.10, np.full((240, 640, 3), 50, dtype=np.uint8))]
+    sess_pad._kf_mid_ring = [np.full((240, 640, 3), 50, dtype=np.uint8)]
+    sess_pad._kf_tail_ring = collections.deque(
+        [
+            (25, np.full((240, 640, 3), 25, dtype=np.uint8)),
+            (75, np.full((240, 640, 3), 75, dtype=np.uint8)),
+        ],
+        maxlen=24,
+    )
+    sess_pad._kf_contact_best = None
+    sess_pad._kf_peak_disp_frame = None
+    p_pad = sess_pad._save_audit_keyframes_montage()
+    assert p_pad is not None and p_pad.is_file()
+    # Declared ticks MUST match exact frame pixel intensities (padded with 75, NOT fabricated 25 for frame 50!)
+    assert sess_pad._last_audit_panel_ticks == [0, 25, 50, 75, 75, 100]
+    with Image.open(p_pad) as im_pad:
+        arr_pad = np.asarray(im_pad.convert("RGB"), dtype=np.float32)
+    coords = [(0, 0), (640, 0), (0, 240), (640, 240), (0, 480), (640, 480)]
+    means = [float(arr_pad[oy + 40 : oy + 200, ox + 40 : ox + 600].mean()) for ox, oy in coords]
+    assert abs(means[1] - 25.0) < 3.0
+    assert abs(means[2] - 50.0) < 3.0
+    assert abs(means[3] - 75.0) < 3.0
+    assert abs(means[4] - 75.0) < 3.0
+
+    # Re-check Finding #1 (P1): broker ThreadingMixIn request thread runs close_current_thread_renderers on exact request thread
+    import threading
+
+    req_tids: list[int] = []
+    close_tids: list[int] = []
+
+    class _TidTrackingSession(_FakeSession):
+        def observe(self) -> dict[str, Any]:
+            req_tids.append(threading.get_ident())
+            return super().observe()
+
+        def close_current_thread_renderers(self) -> None:
+            close_tids.append(threading.get_ident())
+
+    b_trk = RobotBroker(_TidTrackingSession(), tmp_path / "broker_tid_rec")
+    sock_p = b_trk.start()
+    try:
+        resp = UnixHTTPBrokerClient(sock_p).call("observe", {})
+        assert resp["status"] == "ok"
+    finally:
+        b_trk.stop()
+    assert len(req_tids) == 1
+    assert req_tids[0] in close_tids, f"Request thread {req_tids[0]} never ran EGL cleanup; cleaned={close_tids}"
+
+
+@pytest.mark.skipif(not _HAS_LOCOMANILAB, reason="Native LocoManiLab / MuJoCo / ONNX runtime unavailable")
+def test_native_contract_7_multithread_egl_renderer_and_6panel_storyboard(tmp_path: Path) -> None:
+    """Wave 0.5 Fix 1 native check: thread-local EGL renderers across Thread A/B + non-degenerate 6-panel montage."""
+    import threading
+
+    from harness.env_adapter import NativeLocoManiLabEnv, get_dex3_preset
+    from harness.semantic_judge import is_degenerate_audit_montage
+    from harness.session import HarnessSession
+
+    # 1. Direct multi-thread EGL test on NativeLocoManiLabEnv (Thread A init + render -> Thread B step + render)
+    env_dir = tmp_path / "mt_egl_env"
+    env = NativeLocoManiLabEnv("EmptyEnv", env_dir, ignore_step_budget=True)
+    try:
+        tp_a = env.render_third_person_rgb(width=320, height=240)
+        assert tp_a.shape == (240, 320, 3) and tp_a.dtype == np.uint8 and float(tp_a.std()) > 2.0
+
+        thread_b_out: dict[str, Any] = {}
+
+        def _worker_b() -> None:
+            try:
+                q_shifted = env.default_qpos_29.copy()
+                # Raise right arm slightly so the rendered view visibly changes
+                q_shifted[-7:] += 0.25
+                for _ in range(15):
+                    env.step_pd(
+                        q_shifted,
+                        env.default_kp_29,
+                        env.default_kd_29,
+                        get_dex3_preset("open", "left"),
+                        get_dex3_preset("closed", "right"),
+                    )
+                head_b, depth_b, _ = env.render_head_rgbd(width=320, height=240)
+                tp_b = env.render_third_person_rgb(width=320, height=240)
+                thread_b_out["head_b"] = head_b
+                thread_b_out["depth_b"] = depth_b
+                thread_b_out["tp_b"] = tp_b
+                thread_b_out["n_threads"] = len({k[0] for k in env._renderers.keys()})
+            except BaseException as exc:
+                thread_b_out["error"] = exc
+            finally:
+                env.close_current_thread_renderers()
+
+        tb = threading.Thread(target=_worker_b, name="test-egl-thread-b")
+        tb.start()
+        tb.join(timeout=30.0)
+        assert not tb.is_alive(), "Thread B hung during EGL rendering"
+        assert "error" not in thread_b_out, f"Thread B EGL error: {thread_b_out.get('error')}"
+        head_b = thread_b_out["head_b"]
+        tp_b = thread_b_out["tp_b"]
+        assert head_b.shape == (240, 320, 3) and float(head_b.std()) > 2.0
+        assert tp_b.shape == (240, 320, 3) and float(tp_b.std()) > 2.0
+        assert float(np.mean(np.abs(tp_a.astype(np.float32) - tp_b.astype(np.float32)))) > 0.5
+        # Verify distinct thread-keyed renderers were allocated & worker closed its own cleanly
+        assert thread_b_out["n_threads"] >= 2
+        assert all(k[0] == threading.get_ident() for k in env._renderers.keys())
+    finally:
+        # Must close cleanly on Thread A without crashing on exited Thread B's renderer
+        env.close()
+
+    # 2. HarnessSession paused=True initialized on main thread, observe()/execute() called from broker-like worker thread
+    sess_dir = tmp_path / "mt_session_6panel"
+    sess = HarnessSession("EmptyEnv", sess_dir, paused=True, ignore_step_budget=True)
+    worker_err: list[BaseException] = []
+    try:
+        def _broker_like_worker() -> None:
+            try:
+                obs0 = sess.observe()
+                rec1 = sess.execute(
+                    {"base_move": {"target_xy": [0.35, 0.0], "turn_deg": 25.0}, "wait_s": 0.2},
+                    observation_id=obs0["observation_id"],
+                )
+                assert rec1["status"] == "ok"
+                obs1 = rec1["observation"]
+                rec2 = sess.execute(
+                    {
+                        "duration_s": 1.2,
+                        "base_move": {"target_xy": [0.30, 0.15], "turn_deg": -45.0},
+                        "hands": {
+                            "right": {
+                                "frame": "O",
+                                "waypoints": [{"pos": [0.32, -0.16, 0.96], "orientation": "inward"}],
+                                "grip": "closed",
+                            }
+                        },
+                        "wait_s": 0.2,
+                    },
+                    observation_id=obs1["observation_id"],
+                )
+                assert rec2["status"] == "ok"
+                obs2 = rec2["observation"]
+                rec3 = sess.execute(
+                    {"base_move": {"target_xy": [-0.20, 0.0], "turn_deg": 35.0}, "wait_s": 0.3},
+                    observation_id=obs2["observation_id"],
+                )
+                assert rec3["status"] == "ok"
+            except BaseException as exc:
+                worker_err.append(exc)
+
+        tw = threading.Thread(target=_broker_like_worker, name="test-broker-socket-thread")
+        tw.start()
+        tw.join(timeout=60.0)
+        assert not tw.is_alive(), "Broker-like worker thread timed out"
+        assert not worker_err, f"Broker-like worker error: {worker_err[0]}"
+        assert len(sess._kf_progress_ring) >= 3
+        assert len(sess._kf_tail_ring) >= 2
+    finally:
+        sess.close()
+
+    montage = sess_dir / "audit_keyframes.jpg"
+    assert montage.is_file() and montage.stat().st_size > 2000
+    assert is_degenerate_audit_montage(montage) is False
+    with Image.open(montage) as im:
+        assert im.size == (1280, 720)
+        arr = np.asarray(im.convert("RGB"), dtype=np.float32)
+    # Panels in 3x2 grid (2 cols x 3 rows, each 640x240): exclude top 24px label bar
+    p_early = arr[24:240, 640:1280, :]
+    p_mid = arr[240 + 24 : 480, 0:640, :]
+    p_end = arr[480 + 24 : 720, 640:1280, :]
+    assert float(np.mean(np.abs(p_early - p_end))) > 1.5, "Early panel should differ from t_end!"
+    assert float(np.mean(np.abs(p_mid - p_end))) > 1.5, "Mid panel should differ from t_end!"
+
 
 

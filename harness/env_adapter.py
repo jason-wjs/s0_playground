@@ -13,6 +13,7 @@ import math
 import os
 import re
 import sys
+import threading
 import types
 from pathlib import Path
 from typing import Any, Sequence
@@ -1315,8 +1316,8 @@ class NativeLocoManiLabEnv:
 
         self._build_collision_and_object_sets()
 
-        # Lazy MuJoCo offscreen renderers (created on demand on the owning thread!)
-        self._renderers: dict[tuple[int, int], Any] = {}
+        # Lazy MuJoCo offscreen renderers keyed by (thread_id, width, height) for EGL thread affinity
+        self._renderers: dict[tuple[int, int, int], Any] = {}
         self._vis_opt = mujoco.MjvOption()
         self._vis_opt.geomgroup[0] = 0
         self._vis_opt.geomgroup[1] = 1
@@ -1550,6 +1551,7 @@ class NativeLocoManiLabEnv:
                             seen_jnames.add(jname)
                             fixture_jnts.append(j)
                     self._target_fixture_joints = fixture_jnts
+                    self._attach_semantic_joint_endpoints()
                     self._peak_fixture_joint_qpos = {}
                     self._fixture_joint_extrema = {}
                     for j in fixture_jnts:
@@ -1569,6 +1571,8 @@ class NativeLocoManiLabEnv:
                             "max_abs_step": 0,
                             "post_min_max_abs_q": abs(q0),
                             "post_min_max_abs_step": 0,
+                            "peak_delta_from_init": 0.0,
+                            "peak_delta_step": 0,
                         }
         else:
             # 2. Task-specific manipulable objects dict (e.g. item/source/target + receptacle)
@@ -1634,6 +1638,120 @@ class NativeLocoManiLabEnv:
             and (self._target_joint_name is None)
             and (len(self._target_body_ids) == 0)
         )
+        self._attach_semantic_joint_endpoints()
+
+    def _extract_semantic_joint_endpoints(self) -> dict[str, tuple[float, float]]:
+        """Extract explicit ``(closed_qpos, open_qpos)`` from LocoManiLab/RoboCasa fixture metadata."""
+        endpoints: dict[str, tuple[float, float]] = {}
+
+        def _record(jname: Any, c_val: Any, o_val: Any) -> None:
+            if not isinstance(jname, str) or not jname.strip():
+                return
+            try:
+                cq = float(c_val)
+                oq = float(o_val)
+            except (TypeError, ValueError):
+                return
+            if math.isfinite(cq) and math.isfinite(oq) and abs(oq - cq) > 1e-4:
+                endpoints[jname.strip()] = (cq, oq)
+
+        def _inspect_joint_obj(jobj: Any) -> None:
+            if jobj is None:
+                return
+            jname = getattr(jobj, "name", None) or getattr(jobj, "joint_name", None)
+            cq = getattr(jobj, "closed_qpos", None)
+            oq = getattr(jobj, "open_qpos", None)
+            if cq is not None and oq is not None:
+                _record(jname, cq, oq)
+
+        def _inspect_fixture(fix: Any) -> None:
+            if fix is None:
+                return
+            jmap = getattr(fix, "joints", None)
+            if isinstance(jmap, dict):
+                for jv in jmap.values():
+                    _inspect_joint_obj(jv)
+            elif isinstance(jmap, (list, tuple)):
+                for jv in jmap:
+                    _inspect_joint_obj(jv)
+            jnames = getattr(fix, "joint_names", None)
+            sj_fn = getattr(fix, "semantic_joint", None)
+            if callable(sj_fn) and isinstance(jnames, (list, tuple)):
+                for jn in jnames:
+                    try:
+                        _inspect_joint_obj(sj_fn(jn))
+                    except Exception:
+                        continue
+
+        for host in (self.env, self.base):
+            if host is None:
+                continue
+            _inspect_joint_obj(getattr(host, "target_semantic_joint", None))
+            _inspect_fixture(getattr(host, "target_fixture", None))
+            frefs = getattr(host, "fixture_refs", None)
+            if isinstance(frefs, dict):
+                for fix in frefs.values():
+                    _inspect_fixture(fix)
+            # Spec dicts carrying explicit closed_qpos / open_qpos alongside joint name
+            for attr, jkeys in (
+                ("laptop_spec", ("joint", "target_joint", "laptop_joint")),
+                ("laptop_task_spec", ("joint", "target_joint", "laptop_joint")),
+                ("drawer_task_spec", ("joint", "target_joint", "drawer_joint")),
+                ("task_spec", ("joint", "target_joint")),
+            ):
+                spec = getattr(host, attr, None)
+                if not isinstance(spec, dict):
+                    continue
+                if "closed_qpos" in spec and "open_qpos" in spec:
+                    jname = None
+                    for jk in jkeys:
+                        if isinstance(spec.get(jk), str) and spec[jk].strip():
+                            jname = spec[jk].strip()
+                            break
+                    if jname is None and attr.startswith("laptop"):
+                        lj = getattr(host, "laptop_joint", None)
+                        if isinstance(lj, str) and lj.strip():
+                            jname = lj.strip()
+                        elif isinstance(self._target_joint_name, str) and self._target_joint_name:
+                            jname = self._target_joint_name
+                    elif jname is None and isinstance(self._target_joint_name, str) and self._target_joint_name:
+                        jname = self._target_joint_name
+                    if jname is not None:
+                        _record(jname, spec["closed_qpos"], spec["open_qpos"])
+
+        # Fallback for target_joint when env defines CLOSED_QPOS and joint has a valid MuJoCo range
+        if (
+            isinstance(self._target_joint_name, str)
+            and self._target_joint_name
+            and self._target_joint_name not in endpoints
+        ):
+            cq_attr = getattr(self.env, "CLOSED_QPOS", getattr(self.base, "CLOSED_QPOS", None))
+            if cq_attr is not None:
+                try:
+                    cq = float(cq_attr)
+                except (TypeError, ValueError):
+                    cq = float("nan")
+                if math.isfinite(cq):
+                    for j in self._articulated_joints:
+                        if str(j["name"]) == self._target_joint_name:
+                            rng = j.get("range")
+                            if isinstance(rng, (list, tuple)) and len(rng) == 2:
+                                lo_r, hi_r = float(rng[0]), float(rng[1])
+                                oq = hi_r if abs(hi_r - cq) >= abs(lo_r - cq) else lo_r
+                                _record(self._target_joint_name, cq, oq)
+                            break
+        return endpoints
+
+    def _attach_semantic_joint_endpoints(self) -> None:
+        endpoints = self._extract_semantic_joint_endpoints()
+        if not endpoints:
+            return
+        for jlist in (self._articulated_joints, self._target_fixture_joints):
+            for j in jlist:
+                ep = endpoints.get(str(j["name"]))
+                if ep is not None:
+                    j["closed_qpos"] = round(float(ep[0]), 5)
+                    j["open_qpos"] = round(float(ep[1]), 5)
 
     def _build_collision_and_object_sets(self) -> None:
         mujoco = self._mujoco
@@ -2009,17 +2127,25 @@ class NativeLocoManiLabEnv:
         joint_ranges: dict[str, Any] = {}
         for j in self._articulated_joints:
             joints_state[j["name"]] = round(float(self._data.qpos[j["qadr"]]), 5)
-            joint_ranges[j["name"]] = {
+            jr_entry: dict[str, Any] = {
                 "range": list(j.get("range", [0.0, 0.0])),
                 "jnt_type": str(j.get("jnt_type", "slide")),
             }
+            if j.get("closed_qpos") is not None and j.get("open_qpos") is not None:
+                jr_entry["closed_qpos"] = float(j["closed_qpos"])
+                jr_entry["open_qpos"] = float(j["open_qpos"])
+            joint_ranges[j["name"]] = jr_entry
         target_fixture_joints: dict[str, Any] = {}
         for j in self._target_fixture_joints:
-            target_fixture_joints[j["name"]] = {
+            tfj_entry: dict[str, Any] = {
                 "qpos": round(float(self._data.qpos[j["qadr"]]), 5),
                 "range": list(j.get("range", [0.0, 0.0])),
                 "jnt_type": str(j.get("jnt_type", "slide")),
             }
+            if j.get("closed_qpos") is not None and j.get("open_qpos") is not None:
+                tfj_entry["closed_qpos"] = float(j["closed_qpos"])
+                tfj_entry["open_qpos"] = float(j["open_qpos"])
+            target_fixture_joints[j["name"]] = tfj_entry
         task_objects: dict[str, Any] = {}
         for obj in self._task_objects_info:
             bid = int(obj["body_id"])
@@ -2177,10 +2303,10 @@ class NativeLocoManiLabEnv:
     # ------------------------------------------------------------------
 
     def _get_renderer(self, width: int, height: int):
-        key = (int(width), int(height))
+        key = (threading.get_ident(), int(width), int(height))
         ren = self._renderers.get(key)
         if ren is None:
-            ren = self._mujoco.Renderer(self._model, height=key[1], width=key[0])
+            ren = self._mujoco.Renderer(self._model, height=key[2], width=key[1])
             self._renderers[key] = ren
         return ren
 
@@ -2763,8 +2889,10 @@ class NativeLocoManiLabEnv:
                 self._peak_fixture_joint_qpos[jn] = cur_abs
             ex = self._fixture_joint_extrema.get(jn)
             if ex is None:
+                init_q0 = float(j.get("init_qpos", q_val))
+                delta0 = abs(q_val - init_q0)
                 ex = {
-                    "init_q": float(j.get("init_qpos", q_val)),
+                    "init_q": init_q0,
                     "min_q": q_val,
                     "min_q_step": self.step_count,
                     "max_q": q_val,
@@ -2775,9 +2903,15 @@ class NativeLocoManiLabEnv:
                     "max_abs_step": self.step_count,
                     "post_min_max_abs_q": cur_abs,
                     "post_min_max_abs_step": self.step_count,
+                    "peak_delta_from_init": delta0,
+                    "peak_delta_step": self.step_count,
                 }
                 self._fixture_joint_extrema[jn] = ex
             else:
+                delta_from_init = abs(q_val - float(ex["init_q"]))
+                if delta_from_init > float(ex.get("peak_delta_from_init", 0.0)):
+                    ex["peak_delta_from_init"] = delta_from_init
+                    ex["peak_delta_step"] = self.step_count
                 if q_val < ex["min_q"]:
                     ex["min_q"] = q_val
                     ex["min_q_step"] = self.step_count
@@ -2901,6 +3035,7 @@ class NativeLocoManiLabEnv:
             ex = self._fixture_joint_extrema.get(jn)
             if ex is None:
                 init_q = float(j.get("init_qpos", final_q))
+                delta_f = abs(final_q - init_q)
                 joint_extrema[jn] = {
                     "init_q": round(init_q, 5),
                     "min_q": round(min(init_q, final_q), 5),
@@ -2911,10 +3046,16 @@ class NativeLocoManiLabEnv:
                     "min_abs_step": 0 if abs(init_q) <= abs(final_q) else self.step_count,
                     "max_abs_q": round(max(abs(init_q), abs(final_q)), 5),
                     "max_abs_step": 0 if abs(init_q) >= abs(final_q) else self.step_count,
+                    "peak_delta_from_init": round(delta_f, 5),
+                    "peak_delta_step": 0 if delta_f <= 1e-9 else int(self.step_count),
                     "final_q": round(final_q, 5),
                     "final_step": int(self.step_count),
                 }
             else:
+                peak_delta = max(
+                    float(ex.get("peak_delta_from_init", 0.0)),
+                    abs(final_q - float(ex["init_q"])),
+                )
                 joint_extrema[jn] = {
                     "init_q": round(float(ex["init_q"]), 5),
                     "min_q": round(float(ex["min_q"]), 5),
@@ -2927,6 +3068,8 @@ class NativeLocoManiLabEnv:
                     "max_abs_step": int(ex["max_abs_step"]),
                     "post_min_max_abs_q": round(float(ex.get("post_min_max_abs_q", abs(final_q))), 5),
                     "post_min_max_abs_step": int(ex.get("post_min_max_abs_step", self.step_count)),
+                    "peak_delta_from_init": round(peak_delta, 5),
+                    "peak_delta_step": int(ex.get("peak_delta_step", self.step_count)),
                     "final_q": round(final_q, 5),
                     "final_step": int(self.step_count),
                 }
@@ -3004,16 +3147,24 @@ class NativeLocoManiLabEnv:
         )
         return result
 
+    def close_current_thread_renderers(self) -> None:
+        """Close and remove ONLY EGL renderers created on the current thread."""
+        cur_tid = threading.get_ident()
+        for key in list(self._renderers.keys()):
+            if isinstance(key, tuple) and len(key) >= 1 and key[0] != cur_tid:
+                continue
+            ren = self._renderers.pop(key, None)
+            if ren is not None:
+                try:
+                    ren.close()
+                except Exception:
+                    pass
+
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        for ren in self._renderers.values():
-            try:
-                ren.close()
-            except Exception:
-                pass
-        self._renderers.clear()
+        self.close_current_thread_renderers()
         try:
             self.env.close()
         except Exception:

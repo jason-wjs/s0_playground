@@ -6,6 +6,7 @@ import json
 import math
 import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -26,6 +27,8 @@ FORBIDDEN_PRIVATE_TOKENS: tuple[str, ...] = (
     "record_dir",
     "agent_turns.jsonl",
     "audit_keyframes.jpg",
+    "audit_keyframes_v3.jpg",
+    "audit_keyframes",
     "semantic_judge",
     "V1_semantic",
     "hindsight_subtask",
@@ -597,6 +600,7 @@ def verify_episode(
         build_legacy_audit_montage,
         compute_judge_cache_fingerprint,
         evaluate_semantic_physics,
+        resolve_audit_montage_path,
         run_blind_vlm_judge,
     )
 
@@ -626,16 +630,37 @@ def verify_episode(
         native_manifest=native_manifest,
     )
 
-    # Blind VLM judge (fail-closed if skipped, stale, malformed, or errored!)
+    # Blind VLM judge (fail-closed if skipped, stale, malformed, or errored; never breaks native verify/export!)
     judge_cache_path = rec_dir / "semantic_judge.json"
-    existing_montage = rec_dir / "audit_keyframes.jpg"
     judge_prompt = task_prompt or task_id
-    expected_fp, current_montage_sha = compute_judge_cache_fingerprint(
-        judge_prompt,
-        existing_montage if existing_montage.is_file() else None,
-        model=judge_model,
-        reasoning_effort=judge_reasoning_effort,
-    )
+    montage_tmp_dir: Path | None = None
+    resolved_montage: Path | None = None
+    montage_source = "missing"
+    expected_fp = ""
+    current_montage_sha = ""
+    montage_err: str | None = None
+    if run_vlm_judge:
+        try:
+            montage_tmp_dir = Path(tempfile.mkdtemp(prefix="s0_judge_montage_"))
+        except Exception:
+            montage_tmp_dir = None
+
+    try:
+        resolved_montage, montage_source = resolve_audit_montage_path(
+            rec_dir,
+            allow_write=bool(run_vlm_judge),
+            fallback_temp_dir=montage_tmp_dir,
+        )
+        expected_fp, current_montage_sha = compute_judge_cache_fingerprint(
+            judge_prompt,
+            resolved_montage if (resolved_montage is not None and resolved_montage.is_file()) else None,
+            model=judge_model,
+            reasoning_effort=judge_reasoning_effort,
+        )
+    except Exception as exc:
+        resolved_montage = None
+        montage_source = "error"
+        montage_err = f"Montage resolution error: {exc}"
 
     def _parse_judge_payload(payload: Any) -> tuple[str, str | None, float, str, str, str]:
         if not isinstance(payload, dict):
@@ -662,86 +687,106 @@ def verify_episode(
         )
 
     judge_used_cache = False
-    vlm_status = "skipped"
+    vlm_status = "error" if montage_err is not None else "skipped"
     vlm_verdict: str | None = None
     vlm_confidence = 0.0
-    vlm_reason = ""
+    vlm_reason = montage_err or ""
     observed_subtask = ""
     hindsight_label = ""
 
-    if use_cached_judge and judge_cache_path.is_file():
-        try:
-            cached = json.loads(judge_cache_path.read_text(encoding="utf-8"))
-            p_status, p_verdict, p_conf, p_reason, p_obs, p_hs = _parse_judge_payload(cached)
-            if p_status != "ok":
-                # NEVER treat cached error/timeout/invalid status as cached PASS/FAIL!
+    try:
+        if use_cached_judge and judge_cache_path.is_file():
+            try:
+                cached = json.loads(judge_cache_path.read_text(encoding="utf-8"))
+                p_status, p_verdict, p_conf, p_reason, p_obs, p_hs = _parse_judge_payload(cached)
+                if p_status != "ok":
+                    # NEVER treat cached error/timeout/invalid status as cached PASS/FAIL!
+                    vlm_status = "error"
+                    vlm_verdict = None
+                    vlm_confidence = 0.0
+                    vlm_reason = p_reason
+                else:
+                    stale_reason: str | None = None
+                    cached_fp = str(cached.get("cache_fingerprint") or "").strip()
+                    if not current_montage_sha:
+                        stale_reason = "Cached semantic_judge.json invalidated (missing audit_keyframes.jpg montage)"
+                    elif not cached_fp or cached_fp != expected_fp:
+                        stale_reason = "Cached semantic_judge.json invalidated (missing or mismatched cache_fingerprint)"
+                    if stale_reason is not None:
+                        vlm_status = "skipped"
+                        vlm_verdict = None
+                        vlm_confidence = 0.0
+                        vlm_reason = stale_reason
+                    else:
+                        judge_used_cache = True
+                        vlm_status = "cached"
+                        vlm_verdict = p_verdict
+                        vlm_confidence = p_conf
+                        vlm_reason = p_reason
+                        observed_subtask = p_obs
+                        hindsight_label = p_hs
+            except Exception as exc:
                 vlm_status = "error"
                 vlm_verdict = None
                 vlm_confidence = 0.0
-                vlm_reason = p_reason
-            else:
-                stale_reason: str | None = None
-                cached_fp = str(cached.get("cache_fingerprint") or "").strip()
-                if not current_montage_sha:
-                    stale_reason = "Cached semantic_judge.json invalidated (missing audit_keyframes.jpg montage)"
-                elif not cached_fp or cached_fp != expected_fp:
-                    stale_reason = "Cached semantic_judge.json invalidated (missing or mismatched cache_fingerprint)"
-                if stale_reason is not None:
-                    vlm_status = "skipped"
-                    vlm_verdict = None
-                    vlm_confidence = 0.0
-                    vlm_reason = stale_reason
-                else:
-                    judge_used_cache = True
-                    vlm_status = "cached"
+                vlm_reason = f"Malformed semantic_judge.json: {exc}"
+
+        if (not judge_used_cache) and run_vlm_judge:
+            montage = resolved_montage
+            if montage is None:
+                try:
+                    montage = build_legacy_audit_montage(rec_dir)
+                except OSError:
+                    if montage_tmp_dir is not None:
+                        try:
+                            montage = build_legacy_audit_montage(
+                                rec_dir,
+                                out_path=montage_tmp_dir / "audit_keyframes_v3.jpg",
+                            )
+                        except Exception:
+                            montage = None
+                    else:
+                        montage = None
+                except Exception:
+                    montage = None
+            if montage is not None:
+                judge_result = run_blind_vlm_judge(
+                    montage,
+                    judge_prompt,
+                    model=judge_model,
+                    reasoning_effort=judge_reasoning_effort,
+                    codex_bin=judge_codex_bin,
+                    timeout_s=judge_timeout_s,
+                )
+                try:
+                    judge_cache_path.write_text(json.dumps(judge_result, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+                try:
+                    p_status, p_verdict, p_conf, p_reason, p_obs, p_hs = _parse_judge_payload(judge_result)
+                    vlm_status = p_status
                     vlm_verdict = p_verdict
                     vlm_confidence = p_conf
                     vlm_reason = p_reason
                     observed_subtask = p_obs
                     hindsight_label = p_hs
-        except Exception as exc:
-            vlm_status = "error"
-            vlm_verdict = None
-            vlm_confidence = 0.0
-            vlm_reason = f"Malformed semantic_judge.json: {exc}"
-
-    if (not judge_used_cache) and run_vlm_judge:
-        montage = build_legacy_audit_montage(rec_dir)
-        if montage is not None:
-            judge_result = run_blind_vlm_judge(
-                montage,
-                judge_prompt,
-                model=judge_model,
-                reasoning_effort=judge_reasoning_effort,
-                codex_bin=judge_codex_bin,
-                timeout_s=judge_timeout_s,
-            )
-            try:
-                judge_cache_path.write_text(json.dumps(judge_result, indent=2), encoding="utf-8")
-            except Exception:
-                pass
-            try:
-                p_status, p_verdict, p_conf, p_reason, p_obs, p_hs = _parse_judge_payload(judge_result)
-                vlm_status = p_status
-                vlm_verdict = p_verdict
-                vlm_confidence = p_conf
-                vlm_reason = p_reason
-                observed_subtask = p_obs
-                hindsight_label = p_hs
-            except Exception as exc:
+                except Exception as exc:
+                    vlm_status = "error"
+                    vlm_verdict = None
+                    vlm_confidence = 0.0
+                    vlm_reason = f"Malformed judge output: {exc}"
+                    observed_subtask = ""
+                    hindsight_label = ""
+            else:
                 vlm_status = "error"
                 vlm_verdict = None
                 vlm_confidence = 0.0
-                vlm_reason = f"Malformed judge output: {exc}"
+                vlm_reason = "No audit keyframes, rollout.webp, or turn_images available for VLM judge."
                 observed_subtask = ""
                 hindsight_label = ""
-        else:
-            vlm_status = "error"
-            vlm_verdict = None
-            vlm_confidence = 0.0
-            vlm_reason = "No audit keyframes, rollout.webp, or turn_images available for VLM judge."
-            observed_subtask = ""
-            hindsight_label = ""
+    finally:
+        if montage_tmp_dir is not None:
+            shutil.rmtree(montage_tmp_dir, ignore_errors=True)
 
     v1_sem_passed = bool(
         sem_phys["physics_functional_ok"]
@@ -757,6 +802,7 @@ def verify_episode(
         "vlm_verdict": vlm_verdict,
         "vlm_confidence": round(vlm_confidence, 4),
         "vlm_reason": vlm_reason,
+        "montage_source": montage_source,
         "task_family": str(sem_phys["task_family"]),
         "details": sem_phys["details"],
     }

@@ -465,11 +465,32 @@ class RobotBroker:
                             {"status": "error", "reason": "BAD_REQUEST", "message": str(exc)}
                         ),
                     )
+                finally:
+                    # Each ThreadingMixIn request runs on its own thread; close any EGL renderers
+                    # created on this request thread right here on the exact owning thread.
+                    close_fn = getattr(broker_ref.session, "close_current_thread_renderers", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
 
         server = _UnixHTTPServer(str(sock_path), _Handler)
         os.chmod(sock_path, 0o600)
+
+        def _serve_and_cleanup() -> None:
+            try:
+                server.serve_forever()
+            finally:
+                close_fn = getattr(broker_ref.session, "close_current_thread_renderers", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+
         thread = threading.Thread(
-            target=server.serve_forever, name="s0-robot-broker", daemon=True
+            target=_serve_and_cleanup, name="s0-robot-broker", daemon=True
         )
         thread.start()
 
@@ -676,6 +697,8 @@ def run_codex_episode(
     except Exception as exc:
         codex_error = f"{type(exc).__name__}: {exc}"
     finally:
+        # Stop broker first so its socket worker thread closes its own thread-local EGL renderers cleanly!
+        broker.stop()
         idle_stats = {}
         try:
             idle_stats = session.get_idle_stats()
@@ -686,7 +709,6 @@ def run_codex_episode(
             final_score = session.close()
         except Exception:
             pass
-        broker.stop()
         shutil.rmtree(tmp_workspace, ignore_errors=True)
         shutil.rmtree(tmp_codex_home, ignore_errors=True)
 

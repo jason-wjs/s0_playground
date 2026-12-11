@@ -197,14 +197,21 @@ class HarnessSession:
         }
         self._video_frames: list[np.ndarray] = []
         self._video_path: Path | None = None
-        # Private 4-keyframe dual-view audit montage buffers (never exposed to agent!)
+        # Private 6-keyframe dual-view audit montage buffers (never exposed to agent!)
         self._kf_t0: np.ndarray | None = None
         self._kf_contact_best: np.ndarray | None = None
         self._kf_contact_best_disp: float = -1.0
+        self._kf_contact_best_tick: int = -1
         self._kf_last_contact_tick: int = -100
+        self._kf_peak_disp_frame: np.ndarray | None = None
+        self._kf_peak_disp_val: float = -1.0
+        self._kf_peak_disp_tick: int = -1
+        self._kf_last_peak_disp_tick: int = -100
         self._kf_mid_ring: list[np.ndarray] = []
-        self._kf_tail_ring: collections.deque[tuple[int, np.ndarray]] = collections.deque(maxlen=6)
+        self._kf_progress_ring: list[tuple[int, float, np.ndarray]] = []
+        self._kf_tail_ring: collections.deque[tuple[int, np.ndarray]] = collections.deque(maxlen=24)
         self._kf_tend: np.ndarray | None = None
+        self._last_audit_panel_ticks: list[int] = []
         self._active_tick_counter: int = 0
         self._total_tick_counter: int = 0
         self._fell: bool = False
@@ -747,7 +754,8 @@ class HarnessSession:
                 self._total_tick_counter = int(getattr(self, "_total_tick_counter", 0)) + 1
                 if not is_idle:
                     self._active_tick_counter = int(getattr(self, "_active_tick_counter", 0)) + 1
-                # Capture private peak-contact keyframe (throttled) and actual tail rolling frames every 25 total ticks (0.5 s, including idle!)
+                # Capture private peak-contact keyframe (throttled), peak-displacement keyframe
+                # (even if contact momentarily broke), and actual tail rolling frames every 25 total ticks
                 if hand_sem_c and (
                     getattr(self, "_kf_contact_best", None) is None
                     or (
@@ -759,16 +767,73 @@ class HarnessSession:
                     if kf is not None:
                         self._kf_contact_best = kf
                         self._kf_contact_best_disp = sem_disp_val
+                        self._kf_contact_best_tick = self._total_tick_counter
                         self._kf_last_contact_tick = self._total_tick_counter
+                prior_peak_disp = float(getattr(self, "_kf_peak_disp_val", -1.0))
+                if sem_disp_val >= max(0.02, prior_peak_disp + 0.02) and (
+                    self._total_tick_counter - int(getattr(self, "_kf_last_peak_disp_tick", -100)) >= 20
+                ):
+                    kf_peak = self._capture_dual_keyframe()
+                    if kf_peak is not None:
+                        self._kf_peak_disp_frame = kf_peak
+                        self._kf_peak_disp_val = sem_disp_val
+                        self._kf_peak_disp_tick = self._total_tick_counter
+                        self._kf_last_peak_disp_tick = self._total_tick_counter
                 if self._total_tick_counter % 25 == 0:
                     kf_tail = self._capture_dual_keyframe()
                     if kf_tail is not None:
                         self._kf_tail_ring.append((self._total_tick_counter, kf_tail))
+                        if self._total_tick_counter % 50 == 0 and hasattr(self, "_kf_progress_ring"):
+                            self._append_progress_keyframe(
+                                self._total_tick_counter, float(sem_disp_val), kf_tail
+                            )
 
             if self.record_video and (len(self._telemetry["sim_time_s"]) % 2 == 0):
                 self._capture_video_frame()
 
         return step_info
+
+    @staticmethod
+    def _prune_progress_ring(
+        ring: list[tuple[int, float, np.ndarray]], max_len: int = 32
+    ) -> list[tuple[int, float, np.ndarray]]:
+        """Downsample ``ring`` temporally via min-neighbor-gap pruning, keeping endpoints & peak disp."""
+        if len(ring) <= max_len:
+            return ring
+        ring = sorted(ring, key=lambda item: item[0])
+        while len(ring) > max_len:
+            n = len(ring)
+            peak_idx = max(range(n), key=lambda i: ring[i][1])
+            protected = {0, n - 1, peak_idx}
+            candidates = [i for i in range(n) if i not in protected]
+            if not candidates:
+                ring.pop(1)
+                continue
+            drop_i = min(
+                candidates,
+                key=lambda i: (
+                    ring[i + 1][0] - ring[i - 1][0],
+                    ring[i][1],
+                    i,
+                ),
+            )
+            ring.pop(drop_i)
+        return ring
+
+    def _append_progress_keyframe(
+        self, tick: int, disp: float, frame: np.ndarray, max_len: int = 32
+    ) -> None:
+        ring = getattr(self, "_kf_progress_ring", None)
+        if ring is None:
+            return
+        # Deduplicate identical tick, keeping higher displacement
+        if ring and ring[-1][0] == tick:
+            if disp >= ring[-1][1]:
+                ring[-1] = (int(tick), float(disp), frame)
+            return
+        ring.append((int(tick), float(disp), frame))
+        if len(ring) > max_len:
+            self._kf_progress_ring = self._prune_progress_ring(ring, max_len=max_len)
 
     def _capture_dual_keyframe(self, width: int = 320, height: int = 240) -> np.ndarray | None:
         if self._env is None or not hasattr(self._env, "render_third_person_rgb"):
@@ -1122,11 +1187,21 @@ class HarnessSession:
             meas_palms_O[side] = [round(float(x), 4) for x in mp_O]
             palm_err_m[side] = round(float(np.linalg.norm(mp_O - cp_O)), 4)
 
-        # Capture a candidate mid-episode dual-view keyframe (private audit montage fallback)
-        if hasattr(self, "_kf_mid_ring") and len(self._kf_mid_ring) < 12:
+        # Capture a candidate post-execute dual-view keyframe into _kf_progress_ring (temporal pruning, cap 32)
+        if hasattr(self, "_kf_progress_ring") or hasattr(self, "_kf_mid_ring"):
+            sem_disp_buf = self._telemetry.get("semantic_target_disp_m") or []
+            last_sem_disp = float(sem_disp_buf[-1]) if sem_disp_buf else 0.0
             kf_mid = self._capture_dual_keyframe()
             if kf_mid is not None:
-                self._kf_mid_ring.append(kf_mid)
+                if hasattr(self, "_kf_mid_ring") and len(self._kf_mid_ring) < 32:
+                    self._kf_mid_ring.append(kf_mid)
+                if hasattr(self, "_kf_progress_ring"):
+                    self._append_progress_keyframe(
+                        int(getattr(self, "_total_tick_counter", 0)),
+                        float(last_sem_disp),
+                        kf_mid,
+                        max_len=32,
+                    )
 
         fresh_obs = self._observe_impl()
         receipt = {
@@ -1350,53 +1425,191 @@ class HarnessSession:
             return webp_path
 
     def _save_audit_keyframes_montage(self) -> Path | None:
-        """Assemble private 2x2 dual-view audit montage at ``record_dir / 'audit_keyframes.jpg'``."""
+        """Assemble private 3x2 (6-panel) strictly chronological dual-view storyboard at ``audit_keyframes.jpg``."""
         t0 = getattr(self, "_kf_t0", None)
         tend = getattr(self, "_kf_tend", None)
-        mid_ring = getattr(self, "_kf_mid_ring", None) or []
-        if t0 is None and tend is None and not mid_ring:
+        mid_ring = list(getattr(self, "_kf_mid_ring", None) or [])
+        prog_ring = list(getattr(self, "_kf_progress_ring", None) or [])
+        tail_ring = list(getattr(self, "_kf_tail_ring", None) or [])
+        contact_best = getattr(self, "_kf_contact_best", None)
+        contact_best_tick = int(getattr(self, "_kf_contact_best_tick", -1))
+        contact_best_disp = float(getattr(self, "_kf_contact_best_disp", -1.0))
+        peak_disp_frame = getattr(self, "_kf_peak_disp_frame", None)
+        peak_disp_val = float(getattr(self, "_kf_peak_disp_val", -1.0))
+        peak_disp_tick = int(getattr(self, "_kf_peak_disp_tick", -1))
+
+        if t0 is None and tend is None and not prog_ring and not mid_ring and not tail_ring:
             return None
 
-        mid = getattr(self, "_kf_contact_best", None)
-        if mid is None and mid_ring:
-            mid = mid_ring[len(mid_ring) // 2]
+        total_ticks = int(getattr(self, "_total_tick_counter", getattr(self, "_active_tick_counter", 0)))
+        if total_ticks <= 0 and prog_ring:
+            total_ticks = max(int(item[0]) for item in prog_ring)
+        if total_ticks <= 0 and tail_ring:
+            total_ticks = max(int(item[0]) for item in tail_ring)
+        if total_ticks <= 0:
+            total_ticks = max(0, contact_best_tick, peak_disp_tick)
 
-        # Pick frame closest to actual t_end - 0.5 s (25 total ticks including idle!)
-        t_pre: np.ndarray | None = None
-        tail_ring = getattr(self, "_kf_tail_ring", None)
-        if tail_ring:
-            total_ticks = int(getattr(self, "_total_tick_counter", getattr(self, "_active_tick_counter", 0)))
-            target_tick = max(0, total_ticks - 25)
-            best_pair = min(
-                tail_ring,
-                key=lambda item: abs(item[0] - target_tick),
-            )
-            t_pre = best_pair[1]
+        # Unified timestamped candidate pool: {tick: (tick, disp, frame)}
+        by_tick: dict[int, tuple[int, float, np.ndarray]] = {}
 
-        fallback = tend if tend is not None else (t0 if t0 is not None else mid)
+        def _add_cand(tick: int, disp: float, frame: np.ndarray | None) -> None:
+            if frame is None or tick < 0:
+                return
+            prev = by_tick.get(tick)
+            if prev is None or disp > prev[1]:
+                by_tick[int(tick)] = (int(tick), float(disp), frame)
+
+        for tick_t, frame_t in tail_ring:
+            _add_cand(int(tick_t), 0.0, frame_t)
+        for tick_p, disp_p, frame_p in prog_ring:
+            _add_cand(int(tick_p), float(disp_p), frame_p)
+        if contact_best is not None and contact_best_tick >= 0:
+            _add_cand(contact_best_tick, max(0.0, contact_best_disp), contact_best)
+        if peak_disp_frame is not None and peak_disp_tick >= 0:
+            _add_cand(peak_disp_tick, max(0.0, peak_disp_val), peak_disp_frame)
+
+        # Prefer strict interior timestamps (0 < tick < total_ticks) so Panels 2..5 never duplicate t=0 or t_end
+        strict_interior = [by_tick[t] for t in sorted(by_tick.keys()) if 0 < t < total_ticks]
+        pool = strict_interior if strict_interior else [by_tick[t] for t in sorted(by_tick.keys()) if t > 0]
+
+        chosen_ticks: list[int] = []
+        chosen_set: set[int] = set()
+        peak_chosen_tick: int | None = None
+
+        def _claim(entry: tuple[int, float, np.ndarray]) -> None:
+            t_val = entry[0]
+            if t_val not in chosen_set:
+                chosen_set.add(t_val)
+                chosen_ticks.append(t_val)
+
+        if pool:
+            # 1. Pick actual pre-end tail sample closest to total_ticks - 25 (0.5 s before end)
+            tail_target = max(1, total_ticks - 25)
+            tail_entry = min(pool, key=lambda e: (abs(e[0] - tail_target), -e[0]))
+            _claim(tail_entry)
+
+            # 2. Pick peak-progress/contact sample (if meaningful displacement > 0.02 and distinct from tail)
+            remaining = [e for e in pool if e[0] not in chosen_set]
+            if remaining:
+                lo_t = 0.08 * float(max(total_ticks, 1))
+                hi_t = 0.95 * float(max(total_ticks, 1))
+                window_cands = [e for e in remaining if lo_t <= float(e[0]) <= hi_t and e[1] > 0.02]
+                any_disp_cands = [e for e in remaining if e[1] > 0.02]
+                peak_pool = window_cands if window_cands else any_disp_cands
+                if peak_pool:
+                    best_peak = max(
+                        peak_pool,
+                        key=lambda e: (e[1], -abs(e[0] - 0.50 * float(max(total_ticks, 1)))),
+                    )
+                    _claim(best_peak)
+                    peak_chosen_tick = best_peak[0]
+
+            # 3. Fill remaining interior slots (up to 4 total) with closest distinct timestamps to 25%, 50%, 75%
+            for frac in (0.25, 0.50, 0.75):
+                if len(chosen_ticks) >= 4:
+                    break
+                remaining = [e for e in pool if e[0] not in chosen_set]
+                if not remaining:
+                    break
+                target_t = frac * float(max(total_ticks, 1))
+                best_e = min(remaining, key=lambda e: abs(e[0] - target_t))
+                _claim(best_e)
+
+            # 4. If still < 4 and unused distinct candidates remain, maximize min spacing to existing picks
+            while len(chosen_ticks) < 4:
+                remaining = [e for e in pool if e[0] not in chosen_set]
+                if not remaining:
+                    break
+                ref_ticks = [0, *chosen_ticks, total_ticks]
+                best_e = max(
+                    remaining,
+                    key=lambda e: min(abs(e[0] - rt) for rt in ref_ticks),
+                )
+                _claim(best_e)
+
+        # Strictly sort selected interior panels in chronological ascending tick order!
+        chosen_ticks.sort()
+        interior_entries: list[tuple[int | None, np.ndarray]] = [
+            (t_val, by_tick[t_val][2]) for t_val in chosen_ticks[:4]
+        ]
+
+        fallback_tick: int | None
+        if tend is not None:
+            fallback = tend
+            fallback_tick = total_ticks
+        elif t0 is not None:
+            fallback = t0
+            fallback_tick = 0
+        elif interior_entries:
+            fallback = interior_entries[-1][1]
+            fallback_tick = interior_entries[-1][0]
+        else:
+            fallback = mid_ring[-1]
+            fallback_tick = None
         assert fallback is not None
-        panels = [
-            ("t=0 (head | 3rd-person)", t0 if t0 is not None else fallback),
-            ("mid / peak-contact", mid if mid is not None else fallback),
-            ("t_end - 0.5s", t_pre if t_pre is not None else (mid if mid is not None else fallback)),
-            ("t_end", tend if tend is not None else fallback),
+
+        # Pad to 4 interior frames ONLY using real captured frames with their exact capture ticks
+        # (never fabricate estimated timestamps for untimestamped _kf_mid_ring frames!).
+        if not interior_entries and mid_ring:
+            for frac in (0.25, 0.50, 0.75, 0.90):
+                idx = min(len(mid_ring) - 1, max(0, int(round(frac * (len(mid_ring) - 1)))))
+                interior_entries.append((None, mid_ring[idx]))
+        while len(interior_entries) < 4:
+            if interior_entries:
+                interior_entries.append(interior_entries[-1])
+            else:
+                interior_entries.append((fallback_tick, fallback))
+
+        def _fmt_interior_label(idx_in_four: int, tick_val: int | None) -> str:
+            if tick_val is None:
+                return "mid (untracked)"
+            t_sec = tick_val * 0.02
+            dt_end = max(0.0, (total_ticks - tick_val) * 0.02)
+            if peak_chosen_tick is not None and tick_val == peak_chosen_tick:
+                return f"t={t_sec:.2f}s (peak)"
+            if idx_in_four == 3 and 0.15 <= dt_end <= 0.85:
+                return f"t={t_sec:.2f}s (t_end-{dt_end:.2f}s)"
+            return f"t={t_sec:.2f}s"
+
+        end_sec = total_ticks * 0.02
+        panels: list[tuple[str, np.ndarray]] = [
+            ("t=0.00s (head | 3rd-person)", t0 if t0 is not None else fallback),
+        ]
+        for idx_i, (tick_val, frame_val) in enumerate(interior_entries):
+            panels.append((_fmt_interior_label(idx_i, tick_val), frame_val))
+        panels.append((f"t={end_sec:.2f}s (t_end)", tend if tend is not None else fallback))
+        self._last_audit_panel_ticks = [
+            0,
+            *[(-1 if t is None else int(t)) for t, _ in interior_entries],
+            total_ticks,
         ]
 
         h, w, _ = panels[0][1].shape
-        canvas = Image.new("RGB", (w * 2, h * 2), (0, 0, 0))
+        canvas = Image.new("RGB", (w * 2, h * 3), (0, 0, 0))
         draw = ImageDraw.Draw(canvas)
-        coords = [(0, 0), (w, 0), (0, h), (w, h)]
+        coords = [(0, 0), (w, 0), (0, h), (w, h), (0, h * 2), (w, h * 2)]
         for (label, frame), (ox, oy) in zip(panels, coords):
             pil = Image.fromarray(np.asarray(frame, dtype=np.uint8), mode="RGB")
             if pil.size != (w, h):
                 pil = pil.resize((w, h), Image.Resampling.BILINEAR)
             canvas.paste(pil, (ox, oy))
-            draw.rectangle([ox + 4, oy + 4, ox + 175, oy + 20], fill=(0, 0, 0))
+            box_w = max(140, min(w - 8, len(label) * 7 + 14))
+            draw.rectangle([ox + 4, oy + 4, ox + box_w, oy + 20], fill=(0, 0, 0))
             draw.text((ox + 8, oy + 6), label, fill=(255, 255, 0))
 
         out_path = self.record_dir / "audit_keyframes.jpg"
         canvas.save(str(out_path), format="JPEG", quality=85)
         return out_path
+
+    def close_current_thread_renderers(self) -> None:
+        """Close EGL renderers owned by the calling thread (safe for broker worker teardown)."""
+        env = getattr(self, "_env", None)
+        fn = getattr(env, "close_current_thread_renderers", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
 
     def _close_impl(self) -> dict[str, Any]:
         score = {}

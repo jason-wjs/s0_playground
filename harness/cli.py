@@ -1031,21 +1031,31 @@ def _cmd_backtest_dev(args: argparse.Namespace) -> int:
         _bump(cm_native_vs_phys, nat_v1, phys_ok)
         _bump(cm_native_vs_sem, nat_v1, sem_v1)
 
+        tid = str(v.get("task_id") or "")
+        v3 = v.get("V3") or {}
         rows.append(
             {
                 "episode_dir": str(ep_dir),
                 "task_id": v.get("task_id"),
                 "task_family": v1s.get("task_family"),
+                "is_atomic": is_atomic_task(tid),
+                "is_anchor": is_anchor_task(tid),
                 "native_V1": nat_v1,
                 "native_eval": bool(v.get("passed_eval", False)),
+                "passed_eval": bool(v.get("passed_eval", False)),
+                "passed_rua_sft": bool(v.get("passed_rua_sft", False)),
                 "semantic_physics_ok": bool(v1s.get("physics_functional_ok", False)),
                 "semantic_stable_ok": bool(v1s.get("final_stable_ok", False)),
                 "vlm_status": v1s.get("vlm_status"),
                 "vlm_verdict": v1s.get("vlm_verdict"),
                 "semantic_V1": sem_v1,
                 "semantic_eval": bool(v.get("passed_semantic_eval", False)),
+                "passed_semantic_eval": bool(v.get("passed_semantic_eval", False)),
+                "passed_semantic_sft": bool(v.get("passed_semantic_sft", False)),
                 "quality_tier": (v.get("V_quality") or {}).get("tier"),
                 "hindsight_admitted": bool((v.get("hindsight_subtask") or {}).get("admitted", False)),
+                "fell": bool(v3.get("fell", False)),
+                "failure_mode": _classify_failure_mode(v),
             }
         )
 
@@ -1054,6 +1064,13 @@ def _cmd_backtest_dev(args: argparse.Namespace) -> int:
         "run_vlm_judge": bool(args.run_vlm_judge),
         "confusion_native_V1_vs_semantic_physics": cm_native_vs_phys,
         "confusion_native_V1_vs_semantic_V1": cm_native_vs_sem,
+        "breakdown": {
+            "overall": _aggregate_subset(rows),
+            "anchor": _aggregate_subset([r for r in rows if r["is_anchor"]]),
+            "held_out": _aggregate_subset([r for r in rows if not r["is_anchor"]]),
+            "atomic": _aggregate_subset([r for r in rows if r["is_atomic"]]),
+            "composite": _aggregate_subset([r for r in rows if not r["is_atomic"]]),
+        },
         "episodes": rows,
     }
     out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
