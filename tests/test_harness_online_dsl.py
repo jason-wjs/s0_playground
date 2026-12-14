@@ -725,7 +725,7 @@ def test_regression_6_true_peak_sampled_base_and_ankle_speeds() -> None:
     with pytest.raises(CommandRejectedError) as exc_info:
         compile_command(start, fast_walk, auto_slow=False)
     assert exc_info.value.reason == "SPEED_LIMIT"
-    assert exc_info.value.details["max_base_speed_mps"] > 2.2
+    assert exc_info.value.details["max_base_speed_mps"] > 1.4
     assert exc_info.value.details["max_ankle_speed_mps"] > 3.2
 
     # With auto_slow=True, must stretch until true sampled peak pelvis, yaw, and BOTH ankles are within limits

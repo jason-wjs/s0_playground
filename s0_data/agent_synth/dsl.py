@@ -1,4 +1,4 @@
-"""Object-Centric Loco-Manipulation DSL for agent_synth 2.0.
+"""Object-Centric Loco-Manipulation DSL for agent_synth 3.0.
 
 Pure Python + NumPy/SciPy (zero ``roto``, ``mink``, ``mujoco``, ``yaml``, or ``torch`` imports at
 module load), so BOTH the main Python 3.12 environment and ``third_party/roto``'s Python 3.14
@@ -19,7 +19,20 @@ from typing import Any, Literal, Sequence
 
 import numpy as np
 from scipy.interpolate import BPoly
-from scipy.spatial.transform import Rotation
+
+from .core.geometry import (
+    min_jerk,
+    quat_conj_wxyz,
+    quat_continuity_wxyz,
+    quat_from_euler_xyz,
+    quat_from_yaw,
+    quat_mul_wxyz,
+    quat_normalize_wxyz,
+    quat_rotate_vec,
+    rot_z_2d,
+)
+from .core.locomotion import synthesize_locomotion
+from .core.upper_body import reach_bounds_z, shoulder_offset_in_torso, wrist_reach_limit
 
 # ---------------------------------------------------------------------------
 # Public constants
@@ -34,20 +47,11 @@ SPARSE5_ORDER: tuple[str, ...] = (
     "right_ankle",
 )
 
-FAMILIES: tuple[str, ...] = (
-    "loco_stop",
-    "crouch_reach",
-    "bimanual_carry",
-    "articulated_interact",
-    "static_balance",
-    "composite_task",
-)
-
 FAMILY_STAGES: dict[str, tuple[str, ...]] = {
-    "loco_stop": ("walk_to_stop", "turn_in_place", "step_adjust"),
-    "crouch_reach": ("crouch_pick_place", "torso_lean_reach"),
-    "bimanual_carry": ("bimanual_carry_walk", "lift_and_hold"),
-    "articulated_interact": ("linear_slide_pull_push", "hinge_arc_open"),
+    "loco_stop": ("walk_to_stop", "turn_in_place", "step_adjust", "micro_shuffle", "lateral_sidestep"),
+    "crouch_reach": ("crouch_pick_place", "torso_lean_reach", "floor_crouch_lift", "overhead_high_reach"),
+    "bimanual_carry": ("bimanual_carry_walk", "lift_and_hold", "bimanual_carry_turn"),
+    "articulated_interact": ("linear_slide_pull_push", "hinge_arc_open", "hinge_arc_vert", "retreat_pull_interact"),
     "static_balance": (
         "static_hold_bimanual",
         "narrow_stance_reach",
@@ -61,7 +65,10 @@ FAMILY_STAGES: dict[str, tuple[str, ...]] = {
         "walk_door_walk",
         "adjust_pick_carry_hold",
     ),
+    "dexterous_bimanual": ("bimanual_asymmetric_stabilize", "wrist_reorient_place"),
+    "push_loco": ("bimanual_push_walk", "one_hand_door_pass"),
 }
+FAMILIES = tuple(FAMILY_STAGES)
 
 # ---------------------------------------------------------------------------
 # Core Object-Centric & Multi-Robot-Ready Schema
@@ -435,90 +442,6 @@ def profile_from_s0_spec(spec: Any) -> MorphologyProfile:
 # ---------------------------------------------------------------------------
 
 
-def quat_normalize_wxyz(q: np.ndarray) -> np.ndarray:
-    arr = np.asarray(q, dtype=np.float64)
-    norm = np.linalg.norm(arr, axis=-1, keepdims=True)
-    return arr / np.maximum(norm, 1e-12)
-
-
-def quat_continuity_wxyz(q: np.ndarray) -> np.ndarray:
-    """Ensure consecutive frames along axis 0 stay in the same quaternion hemisphere."""
-    arr = np.asarray(q, dtype=np.float64).copy()
-    if arr.ndim == 2:
-        for t in range(1, arr.shape[0]):
-            if float(np.dot(arr[t - 1], arr[t])) < 0.0:
-                arr[t] = -arr[t]
-    elif arr.ndim == 3:
-        for t in range(1, arr.shape[0]):
-            dots = np.sum(arr[t - 1] * arr[t], axis=-1, keepdims=True)
-            arr[t] = np.where(dots < 0.0, -arr[t], arr[t])
-    return arr
-
-
-def quat_mul_wxyz(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
-    w1, x1, y1, z1 = q1[..., 0], q1[..., 1], q1[..., 2], q1[..., 3]
-    w2, x2, y2, z2 = q2[..., 0], q2[..., 1], q2[..., 2], q2[..., 3]
-    return np.stack(
-        [
-            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
-            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
-            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
-            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
-        ],
-        axis=-1,
-    )
-
-
-def quat_conj_wxyz(q: np.ndarray) -> np.ndarray:
-    arr = quat_normalize_wxyz(q)
-    out = arr.copy()
-    out[..., 1:4] = -out[..., 1:4]
-    return out
-
-
-def quat_from_euler_xyz(euler: np.ndarray) -> np.ndarray:
-    e = np.asarray(euler, dtype=np.float64)
-    shape = e.shape[:-1]
-    xyzw = Rotation.from_euler("xyz", e.reshape(-1, 3), degrees=False).as_quat()
-    wxyz = np.concatenate([xyzw[:, 3:4], xyzw[:, 0:3]], axis=-1)
-    return quat_normalize_wxyz(wxyz.reshape(*shape, 4))
-
-
-def quat_from_yaw(yaw: np.ndarray | float) -> np.ndarray:
-    y = np.asarray(yaw, dtype=np.float64)
-    half = 0.5 * y
-    zeros = np.zeros_like(half)
-    return np.stack([np.cos(half), zeros, zeros, np.sin(half)], axis=-1)
-
-
-def rot_z_2d(yaw: np.ndarray | float, xy: np.ndarray) -> np.ndarray:
-    """Rotate 2D or 3D local vector(s) around +Z by yaw."""
-    c = np.cos(yaw)
-    s = np.sin(yaw)
-    x = xy[..., 0]
-    y = xy[..., 1]
-    rx = c * x - s * y
-    ry = s * x + c * y
-    if xy.shape[-1] == 2:
-        return np.stack([rx, ry], axis=-1)
-    return np.stack([rx, ry, np.broadcast_to(xy[..., 2], rx.shape)], axis=-1)
-
-
-def quat_rotate_vec(q_wxyz: np.ndarray, v: np.ndarray) -> np.ndarray:
-    """Rotate 3D vector(s) v by unit quaternion(s) q_wxyz."""
-    q = quat_normalize_wxyz(q_wxyz)
-    w = q[..., 0:1]
-    u = q[..., 1:4]
-    t = 2.0 * np.cross(u, v)
-    return v + w * t + np.cross(u, t)
-
-
-def min_jerk(tau: np.ndarray) -> np.ndarray:
-    """C^2 quintic minimum-jerk polynomial s(tau) with zero 1st & 2nd derivatives at 0 and 1."""
-    t = np.clip(tau, 0.0, 1.0)
-    return t**3 * (10.0 - 15.0 * t + 6.0 * t**2)
-
-
 def c2_bell(tau: np.ndarray) -> np.ndarray:
     """C^2 swing-height bell curve b(tau) = 64 tau^3 (1-tau)^3, peak 1 at 0.5, b=b'=b''=0 at 0,1."""
     t = np.clip(tau, 0.0, 1.0)
@@ -701,9 +624,11 @@ def _make_carry_box_spec(
 
 def _apply_carry_if_active(
     state: RobotState,
+    prof: MorphologyProfile,
+    torso_pos: np.ndarray,
+    torso_quat: np.ndarray,
     pelvis_pos: np.ndarray,
     yaw: np.ndarray,
-    torso_euler: np.ndarray,
     lw_pos: np.ndarray,
     lw_quat: np.ndarray,
     rw_pos: np.ndarray,
@@ -716,18 +641,21 @@ def _apply_carry_if_active(
         return
     t_len = len(pelvis_pos)
     obj_pos = _world_from_heading(pelvis_pos, yaw, np.broadcast_to(state.carry_rel_pelvis, (t_len, 3)))
-    # Slight pitch coupling with torso pitch
-    obj_euler = np.zeros((t_len, 3), dtype=np.float64)
-    obj_euler[:, 1] = 0.5 * torso_euler[:, 1]
-    obj_quat = quat_continuity_wxyz(quat_mul_wxyz(quat_from_yaw(yaw), quat_from_euler_xyz(obj_euler)))
+    obj_pos[:, 2] = state.pelvis_z + state.carry_rel_pelvis[2]
+    obj_quat = quat_from_yaw(yaw)
 
     assert state.carry_local_pos_l is not None and state.carry_local_pos_r is not None
     assert state.carry_local_quat_l is not None and state.carry_local_quat_r is not None
 
-    lw_pos[:] = obj_pos + quat_rotate_vec(obj_quat, np.broadcast_to(state.carry_local_pos_l, (t_len, 3)))
-    rw_pos[:] = obj_pos + quat_rotate_vec(obj_quat, np.broadcast_to(state.carry_local_pos_r, (t_len, 3)))
-    lw_quat[:] = quat_continuity_wxyz(quat_mul_wxyz(obj_quat, np.broadcast_to(state.carry_local_quat_l, (t_len, 4))))
-    rw_quat[:] = quat_continuity_wxyz(quat_mul_wxyz(obj_quat, np.broadcast_to(state.carry_local_quat_r, (t_len, 4))))
+    # Intersect both hands' vertical reach intervals before moving the rigid box.
+    offsets = [rot_z_2d(yaw, lp) for lp in (state.carry_local_pos_l, state.carry_local_pos_r)]
+    for side, offset in zip(("left", "right"), offsets):
+        shoulder = torso_pos + quat_rotate_vec(torso_quat, shoulder_offset_in_torso(prof, side))
+        lo, hi = reach_bounds_z(obj_pos[:, :2] + offset[:, :2], shoulder, wrist_reach_limit(prof))
+        obj_pos[:, 2] = np.clip(obj_pos[:, 2], lo - offset[:, 2], hi - offset[:, 2])
+    lw_pos[:], rw_pos[:] = obj_pos + offsets[0], obj_pos + offsets[1]
+    lw_quat[:] = quat_mul_wxyz(obj_quat, state.carry_local_quat_l)
+    rw_quat[:] = quat_mul_wxyz(obj_quat, state.carry_local_quat_r)
 
     objects[state.carrying_obj] = ("box", state.carry_box_size, state.carry_box_mass, obj_pos, obj_quat)
     active = np.ones(t_len, dtype=bool)
@@ -748,337 +676,25 @@ def _synthesize_footsteps(
     steps: list[tuple[Literal["left", "right"], np.ndarray, float]],
     *,
     stage_name: str,
-    step_dur: float | None = None,
-    shift_dur: float | None = None,
     hold_after_s: float = 1.6,
-    lift_frac: float = 0.075,
-    arm_swing_amp: float = 0.14,
+    step_period_s: float | None = None,
+    swing_scale: float = 1.,
 ) -> StageChunk:
-    """Execute a sequence of alternating footsteps with geometric CoM balance and crisp stop hold.
-
-    Each entry in ``steps`` is ``(swing_side, target_foot_xy, target_foot_yaw)``.
-    """
-    froude = math.sqrt(prof.height_m / 1.50)
-    t_shift = (0.32 * froude) if shift_dur is None else float(shift_dur)
-    t_swing = (0.62 * froude) if step_dur is None else float(step_dur)
-    t_settle = 0.38 * froude
-    t_hold = max(0.3, float(hold_after_s))
-    lift_h = float(np.clip(lift_frac * prof.height_m, 0.07, 0.18))
-    ankle_off = math.radians(prof.ankle_pitch_rest_offset_deg)
-
-    # Pre-plan phase timeline
-    # Initial short settle (0.25s) -> for each step: weight shift + swing -> recenter + hold
-    t_init = 0.25
-    cur_l_xy = state.lfoot_xy.copy()
-    cur_r_xy = state.rfoot_xy.copy()
-    cur_l_yaw = float(state.lfoot_yaw)
-    cur_r_yaw = float(state.rfoot_yaw)
-    cur_pel_xy = state.pelvis_xy.copy()
-    cur_yaw = float(state.yaw)
-
-    phases: list[dict[str, Any]] = []
-    t_cur = 0.0
-
-    # Initial hold
-    phases.append(
-        {
-            "kind": "hold",
-            "t0": t_cur,
-            "t1": t_cur + t_init,
-            "pel_xy0": cur_pel_xy.copy(),
-            "pel_xy1": cur_pel_xy.copy(),
-            "yaw0": cur_yaw,
-            "yaw1": cur_yaw,
-            "l_xy0": cur_l_xy.copy(),
-            "l_xy1": cur_l_xy.copy(),
-            "l_yaw0": cur_l_yaw,
-            "l_yaw1": cur_l_yaw,
-            "r_xy0": cur_r_xy.copy(),
-            "r_xy1": cur_r_xy.copy(),
-            "r_yaw0": cur_r_yaw,
-            "r_yaw1": cur_r_yaw,
-            "l_st": True,
-            "r_st": True,
-            "swing": None,
-        }
-    )
-    t_cur += t_init
-
-    for side, tgt_xy, tgt_yaw in steps:
-        stance_xy = cur_r_xy if side == "left" else cur_l_xy
-        # Double-support pre-swing shift: move pelvis XY over the stance foot support region
-        mid_before = 0.5 * (cur_l_xy + cur_r_xy)
-        pel_shift_xy = mid_before + 0.72 * (stance_xy - mid_before)
-
-        # Weight-shift double support phase
-        phases.append(
-            {
-                "kind": "shift",
-                "t0": t_cur,
-                "t1": t_cur + t_shift,
-                "pel_xy0": cur_pel_xy.copy(),
-                "pel_xy1": pel_shift_xy.copy(),
-                "yaw0": cur_yaw,
-                "yaw1": cur_yaw,
-                "l_xy0": cur_l_xy.copy(),
-                "l_xy1": cur_l_xy.copy(),
-                "l_yaw0": cur_l_yaw,
-                "l_yaw1": cur_l_yaw,
-                "r_xy0": cur_r_xy.copy(),
-                "r_xy1": cur_r_xy.copy(),
-                "r_yaw0": cur_r_yaw,
-                "r_yaw1": cur_r_yaw,
-                "l_st": True,
-                "r_st": True,
-                "swing": None,
-            }
-        )
-        t_cur += t_shift
-        cur_pel_xy = pel_shift_xy.copy()
-
-        # Swing phase (single support): keep pelvis XY anchored over the stance foot support region;
-        # only transfer back to the two-foot midpoint after touchdown (next shift or settle phase).
-        next_l_xy = tgt_xy.copy() if side == "left" else cur_l_xy.copy()
-        next_r_xy = tgt_xy.copy() if side == "right" else cur_r_xy.copy()
-        next_l_yaw = float(tgt_yaw) if side == "left" else cur_l_yaw
-        next_r_yaw = float(tgt_yaw) if side == "right" else cur_r_yaw
-        mid_after = 0.5 * (next_l_xy + next_r_xy)
-        pel_end_swing = 0.80 * stance_xy + 0.20 * mid_after
-        next_yaw = _angle_mid(next_l_yaw, next_r_yaw)
-
-        phases.append(
-            {
-                "kind": "swing",
-                "t0": t_cur,
-                "t1": t_cur + t_swing,
-                "pel_xy0": cur_pel_xy.copy(),
-                "pel_xy1": pel_end_swing.copy(),
-                "yaw0": cur_yaw,
-                "yaw1": next_yaw,
-                "l_xy0": cur_l_xy.copy(),
-                "l_xy1": next_l_xy.copy(),
-                "l_yaw0": cur_l_yaw,
-                "l_yaw1": next_l_yaw,
-                "r_xy0": cur_r_xy.copy(),
-                "r_xy1": next_r_xy.copy(),
-                "r_yaw0": cur_r_yaw,
-                "r_yaw1": next_r_yaw,
-                "l_st": side == "right",
-                "r_st": side == "left",
-                "swing": side,
-            }
-        )
-        t_cur += t_swing
-        cur_l_xy, cur_r_xy = next_l_xy, next_r_xy
-        cur_l_yaw, cur_r_yaw = next_l_yaw, next_r_yaw
-        cur_pel_xy, cur_yaw = pel_end_swing, next_yaw
-
-    # Recenter pelvis over final foot midpoint
-    final_mid = 0.5 * (cur_l_xy + cur_r_xy)
-    final_yaw = _angle_mid(cur_l_yaw, cur_r_yaw)
-    # Account for nominal pelvis-to-feet X offset (e.g. H2 ankles are at x=-0.0457)
-    foot_mid_local_x = 0.5 * float(nom.pos[4, 0] + nom.pos[5, 0])
-    pel_local_offset = np.array([-foot_mid_local_x, 0.0], dtype=np.float64)
-    final_pel_xy = final_mid + rot_z_2d(final_yaw, pel_local_offset)
-
-    phases.append(
-        {
-            "kind": "settle",
-            "t0": t_cur,
-            "t1": t_cur + t_settle,
-            "pel_xy0": cur_pel_xy.copy(),
-            "pel_xy1": final_pel_xy.copy(),
-            "yaw0": cur_yaw,
-            "yaw1": final_yaw,
-            "l_xy0": cur_l_xy.copy(),
-            "l_xy1": cur_l_xy.copy(),
-            "l_yaw0": cur_l_yaw,
-            "l_yaw1": cur_l_yaw,
-            "r_xy0": cur_r_xy.copy(),
-            "r_xy1": cur_r_xy.copy(),
-            "r_yaw0": cur_r_yaw,
-            "r_yaw1": cur_r_yaw,
-            "l_st": True,
-            "r_st": True,
-            "swing": None,
-        }
-    )
-    t_cur += t_settle
-
-    # Crisp zero-slip stop hold
-    phases.append(
-        {
-            "kind": "hold",
-            "t0": t_cur,
-            "t1": t_cur + t_hold,
-            "pel_xy0": final_pel_xy.copy(),
-            "pel_xy1": final_pel_xy.copy(),
-            "yaw0": final_yaw,
-            "yaw1": final_yaw,
-            "l_xy0": cur_l_xy.copy(),
-            "l_xy1": cur_l_xy.copy(),
-            "l_yaw0": cur_l_yaw,
-            "l_yaw1": cur_l_yaw,
-            "r_xy0": cur_r_xy.copy(),
-            "r_xy1": cur_r_xy.copy(),
-            "r_yaw0": cur_r_yaw,
-            "r_yaw1": cur_r_yaw,
-            "l_st": True,
-            "r_st": True,
-            "swing": None,
-        }
-    )
-    total_dur = t_cur + t_hold
-
-    num_frames = max(2, int(round(total_dur * fps)) + 1)
-    times = np.linspace(0.0, total_dur, num_frames)
-
-    pelvis_pos = np.zeros((num_frames, 3), dtype=np.float64)
-    pelvis_pos[:, 2] = nom.z0
-    yaw = np.zeros(num_frames, dtype=np.float64)
-    lfoot_pos = np.zeros((num_frames, 3), dtype=np.float64)
-    rfoot_pos = np.zeros((num_frames, 3), dtype=np.float64)
-    lfoot_pos[:, 2] = nom.pos[4, 2]
-    rfoot_pos[:, 2] = nom.pos[5, 2]
-    lfoot_yaw = np.zeros(num_frames, dtype=np.float64)
-    rfoot_yaw = np.zeros(num_frames, dtype=np.float64)
-    lfoot_pitch = np.zeros(num_frames, dtype=np.float64)
-    rfoot_pitch = np.zeros(num_frames, dtype=np.float64)
-    left_stance = np.ones(num_frames, dtype=bool)
-    right_stance = np.ones(num_frames, dtype=bool)
-    arm_swing_phase = np.zeros(num_frames, dtype=np.float64)  # +1 left-forward, -1 right-forward
-
-    for ph in phases:
-        t0, t1 = ph["t0"], ph["t1"]
-        mask = (times >= t0 - 1e-9) & (times <= t1 + 1e-9)
-        if not np.any(mask):
-            continue
-        tau = (times[mask] - t0) / max(t1 - t0, 1e-9)
-        s = min_jerk(tau)
-
-        pelvis_pos[mask, :2] = ph["pel_xy0"][None, :] + s[:, None] * (ph["pel_xy1"] - ph["pel_xy0"])[None, :]
-        yaw[mask] = ph["yaw0"] + s * _angle_diff(ph["yaw1"], ph["yaw0"])
-        lfoot_pos[mask, :2] = ph["l_xy0"][None, :] + s[:, None] * (ph["l_xy1"] - ph["l_xy0"])[None, :]
-        rfoot_pos[mask, :2] = ph["r_xy0"][None, :] + s[:, None] * (ph["r_xy1"] - ph["r_xy0"])[None, :]
-        lfoot_yaw[mask] = ph["l_yaw0"] + s * _angle_diff(ph["l_yaw1"], ph["l_yaw0"])
-        rfoot_yaw[mask] = ph["r_yaw0"] + s * _angle_diff(ph["r_yaw1"], ph["r_yaw0"])
-        left_stance[mask] = ph["l_st"]
-        right_stance[mask] = ph["r_st"]
-
-    # Smooth walking-height knee margin + exact Pythagorean leg-reach compliance so tall
-    # nearly-straight-leg robots (A3, H2) never hit straight-knee kinematic singularity mid-stride!
-    t_walk_start = phases[1]["t0"] if len(phases) > 2 else 0.0
-    t_walk_end = phases[-1]["t0"] if len(phases) >= 2 else total_dur
-    walk_env = np.zeros(num_frames, dtype=np.float64)
-    if t_walk_end > t_walk_start + 1e-4:
-        t_ramp = min(0.45, 0.25 * (t_walk_end - t_walk_start))
-        m_up = (times >= t_walk_start) & (times < t_walk_start + t_ramp)
-        walk_env[m_up] = min_jerk((times[m_up] - t_walk_start) / max(t_ramp, 1e-6))
-        m_mid = (times >= t_walk_start + t_ramp) & (times <= t_walk_end - t_ramp)
-        walk_env[m_mid] = 1.0
-        m_dn = (times > t_walk_end - t_ramp) & (times <= t_walk_end)
-        walk_env[m_dn] = 1.0 - min_jerk((times[m_dn] - (t_walk_end - t_ramp)) / max(t_ramp, 1e-6))
-
-    # Effective vertical leg length from pelvis to ankle
-    leg_len = max(0.35, float(nom.z0 - 0.5 * (nom.pos[4, 2] + nom.pos[5, 2])))
-    nom_d_l = float(np.linalg.norm(nom.pos[0, :2] - nom.pos[4, :2]))
-    nom_d_r = float(np.linalg.norm(nom.pos[0, :2] - nom.pos[5, :2]))
-    d_l = np.linalg.norm(pelvis_pos[:, :2] - lfoot_pos[:, :2], axis=-1)
-    d_r = np.linalg.norm(pelvis_pos[:, :2] - rfoot_pos[:, :2], axis=-1)
-    # Continuous Pythagorean drop over both feet (zero discontinuity at liftoff/touchdown)
-    base_h_l = math.sqrt(max(leg_len**2 - nom_d_l**2, 0.04))
-    base_h_r = math.sqrt(max(leg_len**2 - nom_d_r**2, 0.04))
-    drop_l = np.maximum(0.0, base_h_l - np.sqrt(np.maximum(leg_len**2 - d_l**2, 0.04)))
-    drop_r = np.maximum(0.0, base_h_r - np.sqrt(np.maximum(leg_len**2 - d_r**2, 0.04)))
-    # Smooth max via log-sum-exp / softplus blend + 3.5% walking knee-bend margin
-    raw_drop = np.sqrt(0.5 * (drop_l**2 + drop_r**2) + np.maximum(drop_l, drop_r) ** 2) * (1.0 / math.sqrt(1.5))
-    pelvis_pos[:, 2] = nom.z0 - 0.035 * nom.z0 * walk_env - 1.15 * raw_drop
-
-    for ph in phases:
-        if ph["swing"] is not None:
-            t0, t1 = ph["t0"], ph["t1"]
-            mask = (times >= t0 - 1e-9) & (times <= t1 + 1e-9)
-            if not np.any(mask):
-                continue
-            tau = (times[mask] - t0) / max(t1 - t0, 1e-9)
-            bell = c2_bell(tau)
-            if ph["swing"] == "left":
-                lfoot_pos[mask, 2] = nom.pos[4, 2] + lift_h * bell
-                lfoot_pitch[mask] = (0.08 + 0.35 * ankle_off) * bell
-                arm_swing_phase[mask] = -bell
-            else:
-                rfoot_pos[mask, 2] = nom.pos[5, 2] + lift_h * bell
-                rfoot_pitch[mask] = (0.08 + 0.35 * ankle_off) * bell
-                arm_swing_phase[mask] = +bell
-
-    # Assemble 6 sparse5 poses
-    zero3 = np.zeros((num_frames, 3), dtype=np.float64)
-    torso_euler = np.zeros((num_frames, 3), dtype=np.float64)
-    # Mild natural torso yaw counter-rotation during walking
-    torso_euler[:, 2] = -0.05 * arm_swing_phase
-    pelvis_quat = _compose_body_quat(yaw, zero3, nom.quat[0])
-    torso_pos = _world_from_heading(pelvis_pos, yaw, np.broadcast_to(_default_torso_rel_pelvis(nom), (num_frames, 3)))
-    torso_quat = _compose_body_quat(yaw, torso_euler, nom.quat[1])
-
-    lw_rel0, rw_rel0 = _default_wrist_rel_pelvis(nom)
-    lw_local = np.broadcast_to(lw_rel0, (num_frames, 3)).copy()
-    rw_local = np.broadcast_to(rw_rel0, (num_frames, 3)).copy()
-    swing_dx = arm_swing_amp * prof.arm_reach_m * arm_swing_phase
-    lw_local[:, 0] += swing_dx
-    rw_local[:, 0] -= swing_dx
-    lw_local[:, 2] += 0.04 * prof.arm_reach_m * np.abs(arm_swing_phase)
-    rw_local[:, 2] += 0.04 * prof.arm_reach_m * np.abs(arm_swing_phase)
-    lw_pos = _world_from_heading(pelvis_pos, yaw, lw_local)
-    rw_pos = _world_from_heading(pelvis_pos, yaw, rw_local)
-
-    lw_e = np.zeros((num_frames, 3), dtype=np.float64)
-    rw_e = np.zeros((num_frames, 3), dtype=np.float64)
-    lw_e[:, 1] = -0.15 * arm_swing_phase
-    rw_e[:, 1] = +0.15 * arm_swing_phase
-    lw_quat = _compose_body_quat(yaw, lw_e, nom.quat[2])
-    rw_quat = _compose_body_quat(yaw, rw_e, nom.quat[3])
-
-    lf_e = np.zeros((num_frames, 3), dtype=np.float64)
-    rf_e = np.zeros((num_frames, 3), dtype=np.float64)
-    lf_e[:, 1] = lfoot_pitch
-    rf_e[:, 1] = rfoot_pitch
-    lfoot_quat = _compose_body_quat(lfoot_yaw, lf_e, nom.quat[4])
-    rfoot_quat = _compose_body_quat(rfoot_yaw, rf_e, nom.quat[5])
-
-    objects: dict[str, tuple[str, tuple[float, float, float], float, np.ndarray, np.ndarray]] = {}
-    grasps: list[tuple[Literal["left", "right"], str, np.ndarray, np.ndarray, np.ndarray]] = []
-    _apply_carry_if_active(state, pelvis_pos, yaw, torso_euler, lw_pos, lw_quat, rw_pos, rw_quat, objects, grasps)
-
-    s5_pos = np.stack([pelvis_pos, torso_pos, lw_pos, rw_pos, lfoot_pos, rfoot_pos], axis=1)
-    s5_quat = quat_continuity_wxyz(np.stack([pelvis_quat, torso_quat, lw_quat, rw_quat, lfoot_quat, rfoot_quat], axis=1))
-
-    end_state = state.copy()
-    end_state.pelvis_xy = final_pel_xy.copy()
-    end_state.pelvis_z = nom.z0
-    end_state.yaw = final_yaw
-    end_state.lfoot_xy = cur_l_xy.copy()
-    end_state.lfoot_yaw = cur_l_yaw
-    end_state.rfoot_xy = cur_r_xy.copy()
-    end_state.rfoot_yaw = cur_r_yaw
-
-    return StageChunk(
-        name=stage_name,
-        sparse5_pos=s5_pos,
-        sparse5_quat=s5_quat,
-        left_stance=left_stance,
-        right_stance=right_stance,
-        end_state=end_state,
-        objects=objects,
-        grasps=grasps,
-    )
+    gait = synthesize_locomotion(state, prof, nom, fps, steps, hold_after_s=hold_after_s,
+                                 step_period_s=step_period_s, swing_scale=swing_scale)
+    pos, quat = gait.sparse5_pos, gait.sparse5_quat
+    end = state.copy()
+    end.pelvis_xy, end.pelvis_z, end.yaw = pos[-1, 0, :2].copy(), pos[-1, 0, 2], gait.yaw[-1]
+    end.lfoot_xy, end.rfoot_xy = pos[-1, 4, :2].copy(), pos[-1, 5, :2].copy()
+    end.lfoot_yaw, end.rfoot_yaw = gait.foot_yaw
+    chunk = StageChunk(stage_name, pos, quat, gait.left_stance, gait.right_stance, end)
+    _apply_carry_if_active(state, prof, pos[:, 1], quat[:, 1], pos[:, 0], gait.yaw, pos[:, 2], quat[:, 2],
+                           pos[:, 3], quat[:, 3], chunk.objects, chunk.grasps)
+    return chunk
 
 
 def _angle_diff(a: float, b: float) -> float:
     return float((a - b + math.pi) % (2.0 * math.pi) - math.pi)
-
-
-def _angle_mid(a: float, b: float) -> float:
-    return float(b + 0.5 * _angle_diff(a, b))
 
 
 # ---------------------------------------------------------------------------
@@ -1164,7 +780,7 @@ def _stage_turn_in_place(
 
     hold = float(rng.uniform(1.5, 2.2)) if hold_s is None else float(hold_s)
     return _synthesize_footsteps(
-        state, prof, nom, fps, steps, stage_name="turn_in_place", hold_after_s=hold, arm_swing_amp=0.06
+        state, prof, nom, fps, steps, stage_name="turn_in_place", hold_after_s=hold
     )
 
 
@@ -1177,6 +793,7 @@ def _stage_step_adjust(
     *,
     hold_s: float | None = None,
     n_pairs: int = 2,
+    stage: str = "step_adjust",
 ) -> StageChunk:
     """Lateral and/or backward micro-stepping near a virtual workbench."""
     yaw = state.yaw
@@ -1185,6 +802,14 @@ def _stage_step_adjust(
     dx = float(rng.uniform(-0.26, 0.10) * scale_n * (prof.height_m / 1.55))
     dy = float(lat_sign * rng.uniform(0.16, 0.32) * scale_n * (prof.height_m / 1.55))
     widen = 0.015 if nom.half_stance_y < 0.095 else 0.0
+
+    if stage == "micro_shuffle":
+        angle = rng.uniform(-math.pi, math.pi)
+        length = rng.uniform(.02, .12)
+        dx, dy = length * math.cos(angle), length * math.sin(angle)
+        n_pairs, widen = 1, 0.
+    elif stage == "lateral_sidestep":
+        dx, dy = 0., lat_sign * rng.uniform(.24, .33) * prof.height_m
 
     base_mid = 0.5 * (state.lfoot_xy + state.rfoot_xy)
     foot_x0 = 0.5 * float(nom.pos[4, 0] + nom.pos[5, 0])
@@ -1203,8 +828,11 @@ def _stage_step_adjust(
 
     hold = float(rng.uniform(1.4, 2.0)) if hold_s is None else float(hold_s)
     chunk = _synthesize_footsteps(
-        state, prof, nom, fps, steps, stage_name="step_adjust", hold_after_s=hold, arm_swing_amp=0.05
+        state, prof, nom, fps, steps, stage_name=stage, hold_after_s=hold, swing_scale=.35
     )
+
+    if stage != "step_adjust":
+        return chunk
 
     # Place a stationary virtual workbench in front of the robot (pure scene context)
     t_len = chunk.sparse5_pos.shape[0]
@@ -1237,10 +865,11 @@ def _stage_crouch_pick_place(
     rng: np.random.Generator,
     *,
     keep_carrying: bool = False,
+    floor: bool = False,
 ) -> StageChunk:
     """Smooth crouch (0.68..0.92 * z0) + bimanual pick (and optional place/carry handoff)."""
     z0 = nom.z0
-    crouch_frac = float(rng.uniform(0.70, 0.88))
+    crouch_frac = float(rng.uniform(.59, .63) if floor else rng.uniform(.70, .88))
     z_low = crouch_frac * z0
     drop = z0 - z_low
     yaw = state.yaw
@@ -1250,6 +879,12 @@ def _stage_crouch_pick_place(
     pick_rel = carry_rel.copy()
     pick_rel[0] += 0.04 * prof.arm_reach_m
     pick_rel[2] = float(carry_rel[2] - 0.82 * drop)
+    if floor:
+        # Grasp a floor-standing container by handles near its upper rim.
+        box_size = (*box_size[:2], max(.38 * z0, z0 - prof.arm_reach_m))
+        pick_rel[2] = .5 * box_size[2] - z0
+        lp_l[2] = lp_r[2] = .45 * box_size[2]
+        carry_rel[2] -= lp_l[2]
     # Place target shifted laterally (if not keeping carried box for next stage)
     place_rel = pick_rel.copy()
     place_rel[1] = float(rng.choice([-1.0, 1.0]) * rng.uniform(0.14, 0.24) * prof.arm_reach_m)
@@ -1273,6 +908,9 @@ def _stage_crouch_pick_place(
     obj_rel = np.zeros((t_len, 3), dtype=np.float64)
 
     max_pitch = float(np.clip(0.24 * (drop / max(0.25 * z0, 1e-4)), 0.10, 0.28))
+
+    if floor:
+        max_pitch = 0.45
 
     def _seg(t0: float, t1: float) -> tuple[np.ndarray, np.ndarray]:
         m = (times >= t0 - 1e-9) & (times <= t1 + 1e-9)
@@ -1414,7 +1052,7 @@ def _stage_crouch_pick_place(
         end_state.carry_rel_pelvis = carry_rel
 
     return StageChunk(
-        name="crouch_pick_place",
+        name="floor_crouch_lift" if floor else "crouch_pick_place",
         sparse5_pos=s5_pos,
         sparse5_quat=s5_quat,
         left_stance=np.ones(t_len, dtype=bool),
@@ -1434,6 +1072,8 @@ def _stage_torso_lean_reach(
     nom: NominalPose,
     fps: float,
     rng: np.random.Generator,
+    *,
+    overhead: bool = False,
 ) -> StageChunk:
     """Forward torso pitch lean + ZMP backward pelvis shift + extended 6D reach."""
     marks = [0.0, 0.6, 2.0, 3.4, 4.8, 5.6]
@@ -1444,6 +1084,8 @@ def _stage_torso_lean_reach(
     yaw_arr = np.full(t_len, yaw, dtype=np.float64)
 
     lean_pitch = float(rng.uniform(0.16, 0.30))
+    if overhead:
+        lean_pitch = -.08
     lean_yaw = float(rng.uniform(-0.18, 0.18))
     side = str(rng.choice(["left", "right", "both"]))
 
@@ -1487,6 +1129,10 @@ def _stage_torso_lean_reach(
         ],
         dtype=np.float64,
     )
+    if overhead:
+        for delta, rest in ((lw_delta, lw_rel0), (rw_delta, rw_rel0)):
+            delta[0] = .42 * reach - rest[0]
+            delta[2] = .2 * prof.height_m + rng.uniform(.65, .8) * reach - rest[2]
     if side == "left":
         rw_delta = np.array([-0.08 * reach, -0.05 * reach, -0.04 * reach], dtype=np.float64)
     elif side == "right":
@@ -1516,7 +1162,7 @@ def _stage_torso_lean_reach(
     s5_pos = np.stack([pelvis_pos, torso_pos, lw_pos, rw_pos, lfoot_pos, rfoot_pos], axis=1)
     s5_quat = quat_continuity_wxyz(np.stack([pelvis_quat, torso_quat, lw_quat, rw_quat, lfoot_quat, rfoot_quat], axis=1))
     return StageChunk(
-        name="torso_lean_reach",
+        name="overhead_high_reach" if overhead else "torso_lean_reach",
         sparse5_pos=s5_pos,
         sparse5_quat=s5_quat,
         left_stance=np.ones(t_len, dtype=bool),
@@ -1541,6 +1187,7 @@ def _stage_bimanual_carry_walk(
     dist_range: tuple[float, float] = (0.7, 1.6),
     hold_s: float | None = None,
     min_strides: int = 3,
+    turning: bool = False,
 ) -> StageChunk:
     """Carry a virtual box ObjectTrack with locked L/R GraspConstraints through walk + turn + stop."""
     carry_state = state.copy()
@@ -1560,6 +1207,9 @@ def _stage_bimanual_carry_walk(
     turn_rad = math.radians(float(rng.uniform(-45.0, 45.0)))
     step_len = float(rng.uniform(0.17, 0.22) * prof.height_m)
     n_strides = max(int(min_strides), int(round(dist_m / step_len)))
+    if turning:
+        turn_rad = math.radians(rng.choice([-1., 1.]) * rng.uniform(45., 150.))
+        n_strides = max(n_strides, math.ceil(abs(turn_rad) / math.radians(22.)))
     widen = 0.018 if nom.half_stance_y < 0.095 else 0.005
 
     base_mid = 0.5 * (carry_state.lfoot_xy + carry_state.rfoot_xy)
@@ -1587,9 +1237,9 @@ def _stage_bimanual_carry_walk(
         nom,
         fps,
         steps,
-        stage_name="bimanual_carry_walk",
+        stage_name="bimanual_carry_turn" if turning else "bimanual_carry_walk",
         hold_after_s=hold,
-        arm_swing_amp=0.0,
+        swing_scale=0.0,
     )
 
 
@@ -1730,6 +1380,8 @@ def _stage_linear_slide_pull_push(
     nom: NominalPose,
     fps: float,
     rng: np.random.Generator,
+    *,
+    stage: str = "linear_slide_pull_push",
 ) -> StageChunk:
     """Pull & push a virtual drawer/cart along a linear rail with coordinated torso lean & stepping."""
     yaw = state.yaw
@@ -1738,6 +1390,7 @@ def _stage_linear_slide_pull_push(
     step_back_dist = float(0.60 * pull_dist)
     widen = 0.015 if nom.half_stance_y < 0.095 else 0.0
 
+    pushing = stage == "bimanual_push_walk"
     # Build coordinated step-back then step-forward base trajectory
     fwd = np.array([math.cos(yaw), math.sin(yaw)], dtype=np.float64)
     base_mid = 0.5 * (state.lfoot_xy + state.rfoot_xy)
@@ -1751,8 +1404,14 @@ def _stage_linear_slide_pull_push(
         ("left", _nominal_foot_xy_from_pelvis(start_center, yaw, nom, "left", widen=widen), yaw),
         ("right", _nominal_foot_xy_from_pelvis(start_center, yaw, nom, "right", widen=widen), yaw),
     ]
+    if stage == "retreat_pull_interact":
+        steps = steps[:2]
+    elif pushing:
+        # Alternate forward through a closing step with both palms on a rail.
+        steps = [(side, _nominal_foot_xy_from_pelvis(start_center + fwd * pull_dist * u, yaw, nom, side), yaw)
+                 for side, u in (("left", .5), ("right", 1.), ("left", 1.))]
     base_chunk = _synthesize_footsteps(
-        state, prof, nom, fps, steps, stage_name="linear_slide_pull_push", hold_after_s=1.0, arm_swing_amp=0.0
+        state, prof, nom, fps, steps, stage_name=stage, hold_after_s=1.0, swing_scale=0.0
     )
 
     s5_pos = base_chunk.sparse5_pos.copy()
@@ -1761,8 +1420,10 @@ def _stage_linear_slide_pull_push(
     times = np.linspace(0.0, (t_len - 1) / fps, t_len)
     dur = float(times[-1])
 
-    # Compute drawer progress synchronized with pelvis backward displacement along -fwd
+    # Normalize displacement along the rail, reversing its sign for a push.
     pel_disp = (s5_pos[:, 0, :2] - state.pelvis_xy[None, :]) @ fwd  # <= 0 when stepping back
+    if pushing:
+        pel_disp, pull_dist = -pel_disp, -pull_dist
     min_disp = min(float(pel_disp.min()), -1e-4)
     slide_u = np.clip(pel_disp / min_disp, 0.0, 1.0)  # 0 closed -> 1 open -> 0 closed
 
@@ -1777,7 +1438,7 @@ def _stage_linear_slide_pull_push(
     grasp_active = grasp_alpha >= 1.0 - 1e-9
 
     # Drawer world trajectory along -fwd from closed handle position
-    lw_rel0, rw_rel0 = _default_wrist_rel_pelvis(nom)
+    lw_rel0, _ = _default_wrist_rel_pelvis(nom)
     handle_z = float(nom.z0 + lw_rel0[2] + 0.05 * reach)
     handle_half_y = float(np.clip(abs(nom.pos[2, 1]) * 0.78, 0.11, 0.22))
     handle_closed_xy = state.pelvis_xy + (lw_rel0[0] + 0.45 * reach) * fwd
@@ -1810,9 +1471,10 @@ def _stage_linear_slide_pull_push(
 
     base_chunk.sparse5_pos = s5_pos
     base_chunk.sparse5_quat = quat_continuity_wxyz(s5_quat)
-    base_chunk.objects["drawer"] = ("drawer", (0.35, 2.0 * handle_half_y + 0.12, 0.18), 2.0, obj_pos, obj_quat)
-    base_chunk.grasps.append(("left", "drawer", lp_l, lq_l, grasp_active.copy()))
-    base_chunk.grasps.append(("right", "drawer", lp_r, lq_r, grasp_active.copy()))
+    name = "cart" if pushing else "drawer"
+    base_chunk.objects[name] = ("box" if pushing else "drawer", (0.35, 2.0 * handle_half_y + 0.12, 0.18), 2.0, obj_pos, obj_quat)
+    base_chunk.grasps.append(("left", name, lp_l, lq_l, grasp_active.copy()))
+    base_chunk.grasps.append(("right", name, lp_r, lq_r, grasp_active.copy()))
     return base_chunk
 
 
@@ -1822,6 +1484,8 @@ def _stage_hinge_arc_open(
     nom: NominalPose,
     fps: float,
     rng: np.random.Generator,
+    *,
+    passing: bool = False,
 ) -> StageChunk:
     """Open a hinged door along a circular arc 6D hand trajectory with step-back/side clearance."""
     yaw = state.yaw
@@ -1835,6 +1499,8 @@ def _stage_hinge_arc_open(
     open_mag = float(math.radians(rng.uniform(42.0, 58.0)))
     open_angle = -hinge_sign * open_mag
     door_radius = float(rng.uniform(0.32, 0.42) * (prof.height_m / 1.55))
+    if passing:
+        open_angle *= -1.
     widen = 0.015 if nom.half_stance_y < 0.095 else 0.0
 
     # Step back & slightly outward to follow the door handle arc comfortably
@@ -1844,6 +1510,9 @@ def _stage_hinge_arc_open(
     arc_dx = -door_radius * math.sin(open_mag)
     arc_dy = hinge_sign * door_radius * (1.0 - math.cos(open_mag))
     clear_local = np.array([0.75 * arc_dx, 0.55 * arc_dy], dtype=np.float64)
+    if passing:
+        # Step beyond the original panel plane while following the handle.
+        clear_local[0] = -arc_dx + .48 * reach
     end_center = start_center + rot_z_2d(yaw, clear_local)
     end_yaw = yaw + 0.25 * open_angle
 
@@ -1853,8 +1522,12 @@ def _stage_hinge_arc_open(
         (lead, _nominal_foot_xy_from_pelvis(end_center, end_yaw, nom, lead, widen=widen), end_yaw),
         (trail, _nominal_foot_xy_from_pelvis(end_center, end_yaw, nom, trail, widen=widen), end_yaw),
     ]
+    if passing:
+        mid = .5 * (start_center + end_center)
+        steps.insert(0, (trail, _nominal_foot_xy_from_pelvis(mid, yaw, nom, trail, widen=widen), yaw))
     base_chunk = _synthesize_footsteps(
-        state, prof, nom, fps, steps, stage_name="hinge_arc_open", hold_after_s=1.2, arm_swing_amp=0.0
+        state, prof, nom, fps, steps, stage_name="one_hand_door_pass" if passing else "hinge_arc_open",
+        hold_after_s=1.2, swing_scale=0.0
     )
 
     s5_pos = base_chunk.sparse5_pos.copy()
@@ -1924,6 +1597,60 @@ def _stage_hinge_arc_open(
     base_chunk.objects["door"] = ("door", (0.04, door_radius, 0.90), 4.0, obj_pos, obj_quat)
     base_chunk.grasps.append((door_side, "door", lp, lq, grasp_active))
     return base_chunk
+
+
+def _stage_wrist_operation(
+    state: RobotState, prof: MorphologyProfile, nom: NominalPose, fps: float, rng: np.random.Generator, *, stage: str,
+) -> StageChunk:
+    """A rigid tool or hinged lid, with optional independent fixture support."""
+    dur = rng.uniform(4., 5.)
+    count = round(dur * fps) + 1
+    u = np.linspace(0., 1., count)
+    active = (u >= .25) & (u <= .8)
+    blend = min_jerk(np.minimum(u / .25, (1. - u) / .2))[:, None]
+    progress = min_jerk((u - .32) / .36)
+    pos = np.broadcast_to(nom.pos, (count, 6, 3)).copy()
+    quat = np.broadcast_to(nom.quat, (count, 6, 4)).copy()
+    stance = np.ones(count, dtype=bool)
+    chunk = StageChunk(stage, pos, quat, stance, stance.copy(), state.copy())
+    reach = prof.arm_reach_m
+    tool_side = int(rng.integers(2))
+    for index, side in enumerate(("left", "right")):
+        moving = index == tool_side
+        if not moving and stage == "hinge_arc_vert":
+            continue
+        wrist = 2 + index
+        sign = 1. if index == 0 else -1.
+        center = np.tile([rng.uniform(.49, .60) * reach, sign * .34 * reach, nom.z0 + .12 * reach], (count, 1))
+        rpy = np.zeros_like(center)
+        lp = np.zeros(3)
+        size = (.12, .10, .12)
+        if stage == "hinge_arc_vert":
+            radius = rng.uniform(.38, .53) * reach
+            size = (radius, .30, .025)
+            rpy[:, 1] = rng.uniform(.95, 1.4) * progress
+            lp[0] = -.5 * radius
+            center[:, 0] += .5 * radius
+            center += quat_rotate_vec(quat_from_euler_xyz(rpy), lp)
+            name = "lid"
+        elif stage == "wrist_reorient_place":
+            rpy[:, int(rng.integers(2))] = sign * .5 * np.pi * progress
+            center[:, 0] += .11 * reach * progress
+            center[:, 2] += .23 * reach * 4. * progress * (1. - progress)
+            name = side + "_item"
+        elif moving:
+            rpy[:, 0] = sign * rng.uniform(.75, 1.45) * progress
+            name = "rotary_control"
+        else:
+            name = "fixture"
+        obj_q = quat_from_euler_xyz(rpy)
+        local_q = quat_normalize_wxyz(nom.quat[wrist])
+        target = center + quat_rotate_vec(obj_q, lp)
+        pos[:, wrist] += blend * (target - pos[:, wrist])
+        quat[:, wrist] = quat_normalize_wxyz((1. - blend) * local_q + blend * quat_mul_wxyz(obj_q, local_q))
+        chunk.objects[name] = ("box", size, .25, center, obj_q)
+        chunk.grasps.append((side, name, lp, local_q, active))
+    return chunk
 
 
 # ---------------------------------------------------------------------------
@@ -2020,7 +1747,7 @@ def _stage_static_hold_bimanual(
     objects: dict[str, tuple[str, tuple[float, float, float], float, np.ndarray, np.ndarray]] = {}
     grasps: list[tuple[Literal["left", "right"], str, np.ndarray, np.ndarray, np.ndarray]] = []
     _apply_carry_if_active(
-        state, pelvis_pos, yaw_arr, np.zeros((t_len, 3)), lw_pos, lw_quat, rw_pos, rw_quat, objects, grasps
+        state, prof, torso_pos, torso_quat, pelvis_pos, yaw_arr, lw_pos, lw_quat, rw_pos, rw_quat, objects, grasps
     )
 
     s5_pos = np.stack([pelvis_pos, torso_pos, lw_pos, rw_pos, lfoot_pos, rfoot_pos], axis=1)
@@ -2574,51 +2301,37 @@ def generate_scene(
     state = _initial_state(nom)
     sub = stage if stage is not None else str(rng.choice(FAMILY_STAGES[family]))
 
-    if family == "loco_stop":
-        if sub == "walk_to_stop":
-            chunks = [_stage_walk_to_stop(state, prof, nom, fps, rng)]
-        elif sub == "turn_in_place":
-            chunks = [_stage_turn_in_place(state, prof, nom, fps, rng)]
-        elif sub == "step_adjust":
-            chunks = [_stage_step_adjust(state, prof, nom, fps, rng)]
-        else:
-            raise ValueError(f"Unknown loco_stop stage {sub!r}")
-    elif family == "crouch_reach":
-        if sub == "crouch_pick_place":
-            chunks = [_stage_crouch_pick_place(state, prof, nom, fps, rng, keep_carrying=False)]
-        elif sub == "torso_lean_reach":
-            chunks = [_stage_torso_lean_reach(state, prof, nom, fps, rng)]
-        else:
-            raise ValueError(f"Unknown crouch_reach stage {sub!r}")
-    elif family == "bimanual_carry":
-        if sub == "bimanual_carry_walk":
-            chunks = [_stage_bimanual_carry_walk(state, prof, nom, fps, rng)]
-        elif sub == "lift_and_hold":
-            chunks = [_stage_lift_and_hold(state, prof, nom, fps, rng)]
-        else:
-            raise ValueError(f"Unknown bimanual_carry stage {sub!r}")
-    elif family == "articulated_interact":
-        if sub == "linear_slide_pull_push":
-            chunks = [_stage_linear_slide_pull_push(state, prof, nom, fps, rng)]
-        elif sub == "hinge_arc_open":
-            chunks = [_stage_hinge_arc_open(state, prof, nom, fps, rng)]
-        else:
-            raise ValueError(f"Unknown articulated_interact stage {sub!r}")
-    elif family == "static_balance":
-        if sub == "static_hold_bimanual":
-            chunks = [_stage_static_hold_bimanual(state, prof, nom, fps, rng)]
-        elif sub == "narrow_stance_reach":
-            chunks = [_stage_narrow_stance_reach(state, prof, nom, fps, rng)]
-        elif sub == "single_leg_balance":
-            chunks = [_stage_single_leg_balance(state, prof, nom, fps, rng)]
-        elif sub == "handover_wait_receive":
-            chunks = [_stage_handover_wait_receive(state, prof, nom, fps, rng)]
-        else:
-            raise ValueError(f"Unknown static_balance stage {sub!r}")
-    elif family == "composite_task":
-        chunks = _compose_composite_task(state, prof, nom, fps, rng, recipe=sub)
+    if sub not in FAMILY_STAGES[family]:
+        raise ValueError(f"Unknown {family} stage {sub!r}")
+    args = state, prof, nom, fps, rng
+    if family == "composite_task":
+        chunks = _compose_composite_task(*args, recipe=sub)
+    elif sub in ("step_adjust", "micro_shuffle", "lateral_sidestep"):
+        chunks = [_stage_step_adjust(*args, stage=sub)]
+    elif sub in ("crouch_pick_place", "floor_crouch_lift"):
+        floor = sub == "floor_crouch_lift"
+        chunks = [_stage_crouch_pick_place(*args, keep_carrying=floor, floor=floor)]
+    elif sub in ("torso_lean_reach", "overhead_high_reach"):
+        chunks = [_stage_torso_lean_reach(*args, overhead=sub == "overhead_high_reach")]
+    elif sub in ("bimanual_carry_walk", "bimanual_carry_turn"):
+        chunks = [_stage_bimanual_carry_walk(*args, turning=sub == "bimanual_carry_turn")]
+    elif sub in ("linear_slide_pull_push", "retreat_pull_interact", "bimanual_push_walk"):
+        chunks = [_stage_linear_slide_pull_push(*args, stage=sub)]
+    elif sub in ("hinge_arc_open", "one_hand_door_pass"):
+        chunks = [_stage_hinge_arc_open(*args, passing=sub == "one_hand_door_pass")]
+    elif family == "dexterous_bimanual" or sub == "hinge_arc_vert":
+        chunks = [_stage_wrist_operation(*args, stage=sub)]
     else:
-        raise ValueError(f"Unhandled family {family!r}")
+        primitive = {
+            "walk_to_stop": _stage_walk_to_stop,
+            "turn_in_place": _stage_turn_in_place,
+            "lift_and_hold": _stage_lift_and_hold,
+            "static_hold_bimanual": _stage_static_hold_bimanual,
+            "narrow_stance_reach": _stage_narrow_stance_reach,
+            "single_leg_balance": _stage_single_leg_balance,
+            "handover_wait_receive": _stage_handover_wait_receive,
+        }[sub]
+        chunks = [primitive(*args)]
 
     sid = scene_id or f"synth_{canon}_{family}_{sub}_s{int(seed)}"
     meta = {
@@ -2672,7 +2385,7 @@ def generate_multi_robot_coop_scene(
             steps.append((lead, _nominal_foot_xy_from_pelvis(c_k, yaw0, nom, lead), yaw0))
             steps.append((trail, _nominal_foot_xy_from_pelvis(c_k, yaw0, nom, trail), yaw0))
         return _synthesize_footsteps(
-            st, prof, nom, fps, steps, stage_name="coop_carry_walk", step_dur=t_step, shift_dur=0.28, hold_after_s=t_hold, arm_swing_amp=0.0
+            st, prof, nom, fps, steps, stage_name="coop_carry_walk", step_period_s=t_step + .15, hold_after_s=t_hold, swing_scale=0.0
         )
 
     c0 = _lat_walk(p0, n0, -0.75, 0.0)

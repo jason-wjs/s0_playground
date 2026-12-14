@@ -1,4 +1,4 @@
-"""agent_synth 2.0: Object-Centric Loco-Manipulation DSL -> roto Whole-Trajectory SQP.
+"""agent_synth 3.0: Object-Centric Loco-Manipulation DSL -> roto Whole-Trajectory SQP.
 
 All exports are lazy-loaded via ``__getattr__`` so importing ``s0_data.agent_synth.roto_solver``
 can pin BLAS/OpenMP thread counts to 1 BEFORE ``numpy`` or ``scipy`` is ever imported.

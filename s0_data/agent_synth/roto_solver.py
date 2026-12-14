@@ -1,4 +1,4 @@
-"""Whole-trajectory 6D-slot ``roto`` C++ SQP solver for ``agent_synth 2.0``.
+"""Whole-trajectory 6D-slot ``roto`` C++ SQP solver for ``agent_synth 3.0``.
 
 Designed to run inside ``third_party/roto/.venv/bin/python`` (Python 3.14) using ONLY stdlib +
 ``numpy`` + ``scipy`` + ``mujoco`` + ``roto`` + pure-NumPy ``s0_data.agent_synth.dsl`` (zero
@@ -85,7 +85,7 @@ ROTO_ROBOT_MAP: dict[str, str] = {
     "unitree_h2": str(REPO_ROOT / "s0_assets" / "unitree_h2" / "roto"),
 }
 
-GENERATOR_VERSION = 2
+GENERATOR_VERSION = 3
 MAX_SELF_COLLISION_MM = 1.0
 MAX_FLOOR_PENETRATION_MM = 2.0
 SLOT_RADIUS_M = 0.06
@@ -134,7 +134,7 @@ def default_sqp_config() -> SqpConfig:
         contact_delta=0.003,
         coll_margin=0.01,
         w_coll=1e4,
-        max_iter=30,
+        max_iter=50,
     )
 
 
@@ -1041,7 +1041,7 @@ def _parse_stage_spec(raw: str) -> tuple[str, str, str]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="roto_solver",
-        description="agent_synth 2.0: Object-Centric DSL -> roto Whole-Trajectory 6D-Slot SQP.",
+        description="agent_synth 3.0: Object-Centric DSL -> roto Whole-Trajectory 6D-Slot SQP.",
     )
     p.add_argument("--robot", type=str, required=True, help="Target robot (unitree_g1, agibot_a3, unitree_h2).")
     p.add_argument("--output-dir", type=Path, required=True, help="Output directory for roto_npz clips & manifests.")
@@ -1090,7 +1090,7 @@ def main(argv: list[str] | None = None) -> None:
         heldout_fraction=args.heldout_fraction,
     )
     print(
-        f"[agent_synth 2.0] robot={summary['robot']} ok={summary['ok']}/{summary['requested']} "
+        f"[agent_synth 3.0] robot={summary['robot']} ok={summary['ok']}/{summary['requested']} "
         f"rejected={summary['rejected']} train={summary['train_clips']} heldout={summary['heldout_clips']} "
         f"wall={summary['wall_seconds']:.2f}s -> {summary['output_dir']}"
     )

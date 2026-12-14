@@ -38,7 +38,7 @@ ROBOTS = ("unitree_g1", "agibot_a3", "unitree_h2")
 
 
 # ---------------------------------------------------------------------------
-# 1. Pure-NumPy DSL isolation, morphology scaling, all 6 families & multi-robot
+# 1. Pure-NumPy DSL isolation, morphology scaling, all 8 families & multi-robot
 # ---------------------------------------------------------------------------
 
 
@@ -61,7 +61,7 @@ def test_dsl_zero_roto_mink_imports() -> None:
         "assert 'roto' not in sys.modules; "
         "assert 'mink' not in sys.modules; "
         "assert 'mujoco' not in sys.modules; "
-        "assert len(dsl.FAMILIES) == 6"
+        "assert len(dsl.FAMILIES) == 8"
     )
     res = subprocess.run([sys.executable, "-c", code], cwd=str(REPO_ROOT), capture_output=True, text=True)
     assert res.returncode == 0, f"stderr:\n{res.stderr}"
@@ -130,6 +130,7 @@ def test_dsl_all_families_and_stages(robot: str, family: str) -> None:
             assert 9.5 <= dur <= 18.0, f"{robot}/{stage}: dur={dur:.2f}s"
 
         # Verify objects & grasp constraints if present
+        _assert_rigid_grasps(scene)
         obj_map = {o.name: o for o in scene.objects}
         for obj in scene.objects:
             assert isinstance(obj, ObjectTrack)

@@ -1,4 +1,4 @@
-"""CLI entry point (``s0-synth``) for Object-Centric Loco-Manipulation synthesis.
+"""agent_synth 3.0 CLI entry point (``s0-synth``) for Object-Centric Loco-Manipulation synthesis.
 
 Dispatches directly to ``s0_data/agent_synth/roto_solver.py`` inside the isolated
 ``third_party/roto`` Python environment with single-threaded BLAS/OpenMP pinning.

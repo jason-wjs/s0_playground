@@ -1,0 +1,156 @@
+{
+  "version": 1,
+  "robot": "unitree_h2",
+  "source": "tele3_retargeted_motion",
+  "morphology_ref": {
+    "z0": 1.03317,
+    "ankle_z0": 0.058,
+    "leg_len": 0.97517,
+    "arm_reach": 0.47,
+    "height_m": 1.83,
+    "half_stance_y": 0.07432,
+    "ankle_pitch0_deg": 0.76968
+  },
+  "gait": {
+    "ref_froude": 0.2829,
+    "step_len_norm_a0": 0.419,
+    "step_len_norm_a1": 1.8,
+    "step_len_norm_min": 0.12,
+    "step_len_norm_max": 1.2857,
+    "swing_dur_norm_b0": 2.3,
+    "swing_dur_norm_b1": -1.3647,
+    "ds_ratio_c0": 0.16,
+    "ds_ratio_c1": -0.329,
+    "ds_ratio_min": 0.12,
+    "ds_ratio_max": 0.34
+  },
+  "swing": {
+    "lift_norm_c0": 0.02729,
+    "lift_norm_c1": 0.0825,
+    "lift_norm_c2": 0.06045,
+    "lift_min_m": 0.0215,
+    "lift_max_m": 0.16,
+    "apex_tau": 0.3571,
+    "z_curve_33": [
+      0.0,
+      0.291,
+      0.3658,
+      0.4484,
+      0.5369,
+      0.6295,
+      0.7245,
+      0.8142,
+      0.8935,
+      0.9524,
+      0.9869,
+      1.0,
+      0.9959,
+      0.9753,
+      0.9312,
+      0.8642,
+      0.7874,
+      0.6989,
+      0.6062,
+      0.5192,
+      0.4429,
+      0.3792,
+      0.3331,
+      0.3063,
+      0.2935,
+      0.2937,
+      0.2937,
+      0.2904,
+      0.2789,
+      0.2605,
+      0.2303,
+      0.1974,
+      0.0
+    ],
+    "pitch_curve_33_rad": [
+      0.1816,
+      0.2382,
+      0.3024,
+      0.3764,
+      0.457,
+      0.5385,
+      0.6177,
+      0.6858,
+      0.7384,
+      0.7695,
+      0.7841,
+      0.7766,
+      0.7453,
+      0.7029,
+      0.6501,
+      0.5904,
+      0.5223,
+      0.4513,
+      0.3813,
+      0.3094,
+      0.2374,
+      0.1716,
+      0.108,
+      0.0523,
+      -0.003,
+      -0.0501,
+      -0.0923,
+      -0.1268,
+      -0.149,
+      -0.1571,
+      -0.1449,
+      -0.1214,
+      -0.0859
+    ]
+  },
+  "pelvis": {
+    "z_wave_norm": {
+      "mean": -0.02392,
+      "c2": -0.01411,
+      "s2": -0.00575
+    },
+    "y_sway_norm": {
+      "mean": -0.0,
+      "c1": 0.13937,
+      "s1": -0.7001
+    },
+    "max_walk_drop_norm": 0.0558
+  },
+  "torso": {
+    "yaw_counter_rad": {
+      "mean": -0.0,
+      "c1": -0.14058,
+      "s1": 0.01862
+    },
+    "pitch_walk_mean_rad": 0.1252,
+    "turn_yaw_lead_gain": 0.0
+  },
+  "arm_swing": {
+    "left_x_norm": {
+      "mean": 0.32409,
+      "c1": 0.26087,
+      "s1": -0.04002
+    },
+    "left_z_norm": {
+      "mean": 0.05733,
+      "c1": 0.04443,
+      "s1": 0.00281,
+      "c2": 0.0091,
+      "s2": -0.01279
+    },
+    "pitch_amp_rad": 0.45
+  },
+  "speed_limits": {
+    "walk_base_mps_p85": 1.088,
+    "walk_ankle_mps_p90": 3.142,
+    "walk_yaw_radps_p85": 1.68
+  },
+  "calibration_stats": {
+    "clips_scanned": 3997,
+    "clips_used": 2267,
+    "steps_extracted": 16022,
+    "shuffle_steps_extracted": 2036,
+    "cycles_extracted": 1454,
+    "turn_samples": 152782,
+    "elapsed_s": 5.42
+  }
+}

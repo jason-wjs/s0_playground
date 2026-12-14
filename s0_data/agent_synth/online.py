@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Sequence
 
 import numpy as np
@@ -37,7 +37,6 @@ from s0_data.agent_synth.dsl import (
     _default_torso_rel_pelvis,
     _default_wrist_rel_pelvis,
     _nominal_foot_xy_from_pelvis,
-    _synthesize_footsteps,
     canonical_robot_name,
     get_default_nominal_pose,
     get_robot_profile,
@@ -50,6 +49,16 @@ from s0_data.agent_synth.dsl import (
     quat_normalize_wxyz,
     quat_rotate_vec,
     rot_z_2d,
+)
+
+from .core.locomotion import Locomotion, synthesize_locomotion
+from .core.upper_body import (
+    reach_bounds_z,
+    resolve_arm_intent,
+    wrist_reach_limit,
+)
+from .core.upper_body import (
+    shoulder_offset_in_torso as _shoulder_offset_in_torso,
 )
 
 Side = Literal["left", "right"]
@@ -74,15 +83,10 @@ _TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "ankles",
         "wait_s",
         "auto_slow",
+        "arm_mode",
+        "recover",
     }
 )
-
-# Measured torso->shoulder_pitch offsets in torso local frame (left side; right mirrors Y).
-_LEFT_SHOULDER_IN_TORSO: dict[str, tuple[float, float, float]] = {
-    "unitree_g1": (0.0040, 0.1002, 0.2478),
-    "agibot_a3": (0.0303, 0.1482, 0.2838),
-    "unitree_h2": (0.0031, 0.1100, 0.3601),
-}
 
 _IDENT_QUAT = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
 _ZERO_VEC3 = np.zeros(3, dtype=np.float64)
@@ -135,17 +139,6 @@ def _ensure_finite_float(val: Any, name: str) -> float:
     if not math.isfinite(f):
         raise CommandRejectedError("NON_FINITE", f"{name} must be finite, got {val!r}", {"field": name})
     return f
-
-
-def _fast_quat_continuity_wxyz(q: np.ndarray) -> np.ndarray:
-    """Vectorized temporal sign continuity along axis 0 (exact match to dsl.quat_continuity_wxyz)."""
-    arr = np.asarray(q, dtype=np.float64).copy()
-    if arr.shape[0] <= 1:
-        return arr
-    dots = np.einsum("...i,...i->...", arr[:-1], arr[1:])
-    flips = np.cumprod(np.where(dots < 0.0, -1.0, 1.0), axis=0)
-    arr[1:] *= flips[..., None]
-    return arr
 
 
 def yaw_from_quat_wxyz(q_wxyz: np.ndarray) -> float:
@@ -767,6 +760,8 @@ class Sparse5Command:
     ankles: dict[Side, list[AnkleWaypoint]] | None = None
     wait_s: float = 0.0
     auto_slow: bool | None = None
+    arm_mode: Literal["auto", "free", "hold", "carry", "recover"] = "auto"
+    recover: bool = False
 
 
 def _validate_waypoint_timing(
@@ -1017,9 +1012,17 @@ def _parse_ankles(raw: Any) -> dict[Side, list[AnkleWaypoint]]:
     return out
 
 
+def _validate_arm_options(mode, recover):
+    if not isinstance(mode, str) or mode not in ("auto", "free", "hold", "carry", "recover"):
+        raise CommandRejectedError("INVALID_SCHEMA", "arm_mode must be auto, free, hold, carry or recover")
+    if not isinstance(recover, bool):
+        raise CommandRejectedError("INVALID_SCHEMA", "recover must be a boolean")
+
+
 def parse_command(raw: dict[str, Any] | Sparse5Command) -> Sparse5Command:
     """Parse and strictly validate a raw dictionary into a ``Sparse5Command``."""
     if isinstance(raw, Sparse5Command):
+        _validate_arm_options(raw.arm_mode, raw.recover)
         return raw
     if not isinstance(raw, dict):
         raise CommandRejectedError("INVALID_SCHEMA", f"Command must be a dict, got {type(raw).__name__}")
@@ -1125,12 +1128,17 @@ def parse_command(raw: dict[str, Any] | Sparse5Command) -> Sparse5Command:
             )
         auto_slow = bool(raw_as)
 
+    mode = raw.get("arm_mode", "auto")
+    recover = raw.get("recover", False)
+    _validate_arm_options(mode, recover)
+
     has_action = any(
         [
             base_move is not None,
             pelvis_z is not None,
             torso_rpy_deg is not None,
             bool(hands),
+            recover or mode == "recover",
             ankles is not None,
         ]
     )
@@ -1149,6 +1157,8 @@ def parse_command(raw: dict[str, Any] | Sparse5Command) -> Sparse5Command:
         ankles=ankles,
         wait_s=wait_s,
         auto_slow=auto_slow,
+        arm_mode=mode,
+        recover=recover,
     )
 
 
@@ -1175,16 +1185,6 @@ class CompiledTrajectory:
 # ---------------------------------------------------------------------------
 # Internal Trajectory Synthesis Helpers
 # ---------------------------------------------------------------------------
-
-
-def _shoulder_offset_in_torso(prof: MorphologyProfile, side: Side) -> np.ndarray:
-    if prof.name in _LEFT_SHOULDER_IN_TORSO:
-        off = np.array(_LEFT_SHOULDER_IN_TORSO[prof.name], dtype=np.float64)
-    else:
-        off = np.array([0.0, 0.08 * prof.height_m, 0.19 * prof.height_m], dtype=np.float64)
-    if side == "right":
-        off[1] = -off[1]
-    return off
 
 
 def _plan_footsteps_O(
@@ -1231,7 +1231,7 @@ def _plan_footsteps_O(
     max_step_yaw = math.radians(26.0)
 
     # Pure turn in place
-    if dist < 0.04:
+    if dist < 0.04 and abs(turn_rad) > 1e-3:
         n_pairs = max(1, int(math.ceil(abs(turn_rad) / max_step_yaw)))
         pivot_xy = start.sparse5_pos_O[0, :2].copy()
         first_side: Side = "left" if turn_rad >= 0.0 else "right"
@@ -1292,7 +1292,7 @@ def _resample_chunk(
     """Resample ``(N_src, 6, 3/4)`` trajectory to ``target_frames`` via linear pos + SLERP quat."""
     n_src = pos.shape[0]
     if n_src == target_frames:
-        return pos.copy(), quat.copy(), left_stance.copy(), right_stance.copy()
+        return pos, quat, left_stance, right_stance
     idx_f = np.linspace(0.0, float(n_src - 1), target_frames)
     i0 = np.floor(idx_f).astype(np.int64)
     i1 = np.minimum(i0 + 1, n_src - 1)
@@ -1300,7 +1300,7 @@ def _resample_chunk(
 
     pos_out = (1.0 - alpha)[:, None, None] * pos[i0] + alpha[:, None, None] * pos[i1]
     quat_out = quat_slerp_batch_wxyz(quat[i0], quat[i1], np.broadcast_to(alpha[:, None], (target_frames, 6)))
-    quat_out = _fast_quat_continuity_wxyz(quat_out)
+    quat_out = quat_continuity_wxyz(quat_out)
     near_i = np.rint(idx_f).astype(np.int64)
     return pos_out, quat_out, left_stance[near_i].copy(), right_stance[near_i].copy()
 
@@ -1443,7 +1443,7 @@ def _interpolate_pose_waypoints(
     # Guarantee exact t=0 values (immune to polynomial floating-point noise)
     pos_out[0] = p0
     quat_out[0] = quat_normalize_wxyz(q0)
-    quat_out = _fast_quat_continuity_wxyz(quat_out)
+    quat_out = quat_continuity_wxyz(quat_out)
     return pos_out, quat_out
 
 
@@ -1550,7 +1550,7 @@ def _synthesize_motion_pass(
     fps: float,
     motion_dur_s: float,
     steps: list[tuple[Side, np.ndarray, float]],
-    base_chunk_nat: Any | None,
+    base_chunk_nat: Locomotion | None,
     *,
     stretch_explicit_durations: bool = False,
 ) -> tuple[
@@ -1569,7 +1569,8 @@ def _synthesize_motion_pass(
     z_target = float(cmd.pelvis_z) if cmd.pelvis_z is not None else z_start
 
     # --- 1. Pelvis & Ankles (Locomotion vs Stationary / Direct Ankle Override) ---
-    if base_chunk_nat is not None and len(steps) > 0:
+    base_active = base_chunk_nat is not None and len(steps) > 0
+    if base_active:
         pos_raw, quat_raw, l_st, r_st = _resample_chunk(
             base_chunk_nat.sparse5_pos,
             base_chunk_nat.sparse5_quat,
@@ -1577,7 +1578,7 @@ def _synthesize_motion_pass(
             base_chunk_nat.right_stance,
             n_frames,
         )
-        # Pelvis XY exact from _synthesize_footsteps (pos_raw[0, 0, :2] == start.sparse5_pos_O[0, :2])
+        # Pelvis XY exact from synthesize_locomotion (pos_raw[0, 0, :2] == start.sparse5_pos_O[0, :2])
         pel_pos = np.empty((n_frames, 3), dtype=np.float64)
         pel_pos[:, :2] = pos_raw[:, 0, :2]
         pel_pos[0, :2] = start.sparse5_pos_O[0, :2]
@@ -1665,13 +1666,28 @@ def _synthesize_motion_pass(
                 else:
                     rf_pos, rf_quat = ap, aq
 
+    recover = cmd.recover or cmd.arm_mode == "recover"
+    intents = {
+        side: resolve_arm_intent(
+            cmd.arm_mode,
+            recover,
+            cmd.hands.get(side),
+            start.sparse5_pos_O[i] - start.sparse5_pos_O[0],
+            nom.pos[i] - nom.pos[0],
+            prof.arm_reach_m,
+            pel_pos[-1, 0] - pel_pos[0, 0] if base_active else None,
+            pel_pos[-1, 1] - pel_pos[0, 1] if base_active else 0.0,
+        )
+        for side, i in (("left", 2), ("right", 3))
+    }
+
     # --- 2. Torso (Synchronized with Pelvis Position & Heading) ---
     torso_rel_0 = start.sparse5_pos_O[1] - start.sparse5_pos_O[0]
     torso_q_rel_0 = start.sparse5_quat_O[1]
-    if cmd.torso_rpy_deg is not None:
+    if cmd.torso_rpy_deg is not None or recover:
         torso_rel_tgt = _default_torso_rel_pelvis(nom)
         torso_rel = (1.0 - s_u)[:, None] * torso_rel_0[None, :] + s_u[:, None] * torso_rel_tgt[None, :]
-        q_torso_tgt = quat_normalize_wxyz(quat_mul_wxyz(quat_from_euler_xyz(np.radians(cmd.torso_rpy_deg)), nom.quat[1]))
+        q_torso_tgt = quat_normalize_wxyz(quat_mul_wxyz(quat_from_euler_xyz(np.radians(cmd.torso_rpy_deg or (0., 0., 0.))), nom.quat[1]))
         torso_q_rel = quat_slerp_wxyz(torso_q_rel_0, q_torso_tgt, s_u)
     else:
         torso_rel = np.broadcast_to(torso_rel_0, (n_frames, 3))
@@ -1679,6 +1695,10 @@ def _synthesize_motion_pass(
 
     torso_pos = pel_pos + rot_z_2d(yaw_arr, torso_rel)
     torso_quat = quat_mul_wxyz(quat_from_yaw(yaw_arr), torso_q_rel)
+    # A neutral RPY target sets the end pose, leaving room for gait yaw between holds.
+    if base_active and "free" in intents.values() and not recover and not any(cmd.torso_rpy_deg or ()):
+        gait_q = quat_mul_wxyz(quat_raw[:, 1], quat_conj_wxyz(nom.quat[1]))
+        torso_quat = quat_mul_wxyz(gait_q, torso_q_rel)
     torso_pos[0] = start.sparse5_pos_O[1]
     torso_quat[0] = start.sparse5_quat_O[1]
 
@@ -1691,7 +1711,6 @@ def _synthesize_motion_pass(
     palm_quat_O_map: dict[Side, np.ndarray] = {}
     cmd_wrist_wps: dict[Side, list[tuple[int, float, np.ndarray]]] = {}
 
-    base_active = base_chunk_nat is not None and len(steps) > 0
     lw_nom_rel, rw_nom_rel = _default_wrist_rel_pelvis(nom)
 
     for side in ("left", "right"):
@@ -1702,20 +1721,35 @@ def _synthesize_motion_pass(
         palm_p0_O, palm_q0_O = wrist_to_palm_pose(w_p0, w_q0, p_loc, q_loc)
 
         hcmd = cmd.hands.get(side)
-        if hcmd is None or (not hcmd.home and not hcmd.waypoints):
-            # Unmentioned hand (or grip-only): keep current relative pose in pelvis frame during base_move,
-            # or fixed in O frame when stationary.
+        intent = intents[side]
+        if intent in ("free", "contact", "carry"):
             if base_active:
                 w_rel0 = w_p0 - start.sparse5_pos_O[0]
-                wp_arr = pel_pos + rot_z_2d(yaw_arr, np.broadcast_to(w_rel0, (n_frames, 3)))
-                wq_arr = quat_mul_wxyz(quat_from_yaw(yaw_arr), np.broadcast_to(w_q0, (n_frames, 4)))
+                if intent == "free":
+                    # Preserve the measured initial offset, fading it over the first step.
+                    fade = 1. - min_jerk(times / min(.65, motion_dur_s))
+                    err = w_rel0 - (nom.pos[w_idx] - nom.pos[0])
+                    wp_arr = pel_pos + (pos_raw[:, w_idx] - pos_raw[:, 0]) + rot_z_2d(yaw_arr, fade[:, None] * err)
+                    q_err = quat_mul_wxyz(quat_conj_wxyz(nom.quat[w_idx]), w_q0)
+                    wq_arr = quat_mul_wxyz(quat_raw[:, w_idx], quat_slerp_wxyz(_IDENT_QUAT, q_err, fade))
+                else:
+                    wp_arr = pel_pos + rot_z_2d(yaw_arr, w_rel0)
+                    wq_arr = quat_mul_wxyz(quat_from_yaw(yaw_arr), w_q0)
+                    shoulder = torso_pos + quat_rotate_vec(torso_quat, _shoulder_offset_in_torso(prof, side))
+                    reach = wrist_reach_limit(prof) - 1e-6
+                    # Preserve XY unless torso motion puts it outside the reach sphere.
+                    planar = wp_arr[:, :2] - shoulder[:, :2]
+                    length = np.linalg.norm(planar, axis=1, keepdims=True)
+                    wp_arr[:, :2] = shoulder[:, :2] + planar * (reach / np.maximum(reach, length))
+                    bounds = reach_bounds_z(wp_arr[:, :2], shoulder, reach)
+                    wp_arr[:, 2] = np.clip(w_p0[2], *bounds)
             else:
                 wp_arr = np.broadcast_to(w_p0, (n_frames, 3)).copy()
                 wq_arr = np.broadcast_to(w_q0, (n_frames, 4)).copy()
             wp_arr[0] = w_p0
             wq_arr[0] = w_q0
             pp_arr, pq_arr = wrist_to_palm_pose(wp_arr, wq_arr, p_loc, q_loc)
-        elif hcmd.home:
+        elif intent == "recover":
             w_rel0 = w_p0 - start.sparse5_pos_O[0]
             w_rel_nom = lw_nom_rel if side == "left" else rw_nom_rel
             w_rel = (1.0 - s_u)[:, None] * w_rel0[None, :] + s_u[:, None] * w_rel_nom[None, :]
@@ -1726,6 +1760,7 @@ def _synthesize_motion_pass(
             wq_arr[0] = w_q0
             pp_arr, pq_arr = wrist_to_palm_pose(wp_arr, wq_arr, p_loc, q_loc)
         else:
+            assert hcmd is not None
             # Explicit palm waypoints in frame "O" or "pelvis"
             p0_frame = palm_p0_O if hcmd.frame == "O" else (palm_p0_O - start.sparse5_pos_O[0])
             q0_frame = palm_q0_O
@@ -1793,7 +1828,7 @@ def _synthesize_motion_pass(
     s5_quat_O = np.stack([pel_quat, torso_quat, lw_quat, rw_quat, lf_quat, rf_quat], axis=1)
     # Align t=0 quaternion signs directly to start snapshot and enforce fast vectorized sign continuity
     s5_quat_O[0] = _align_quat_sign_row(s5_quat_O[0], start.sparse5_quat_O)
-    s5_quat_O = _fast_quat_continuity_wxyz(s5_quat_O)
+    s5_quat_O = quat_continuity_wxyz(s5_quat_O)
     return s5_pos_O, s5_quat_O, palm_pos_O_map, palm_quat_O_map, cmd_wrist_wps
 
 
@@ -1806,7 +1841,7 @@ def _check_wrist_reachability(
     prof: MorphologyProfile,
 ) -> None:
     """Validate spherical arm reachability for commanded wrists across the entire motion trajectory."""
-    max_reach = prof.arm_reach_m * 1.18 + 0.05
+    max_reach = wrist_reach_limit(prof)
 
     def _raise_unreachable(
         side: Side,
@@ -1924,23 +1959,23 @@ def _measure_peak_speeds(
     peak_wrist_lin = 0.0
     peak_wrist_ang = 0.0
     wrist_side_speeds: dict[Side, tuple[float, float]] = {}
-    for side, hcmd in cmd.hands.items():
-        if not hcmd.waypoints and not hcmd.home:
-            continue
-        idx = 2 if side == "left" else 3
-        if hcmd.frame == "pelvis" or hcmd.home:
+    for side, idx in (("left", 2), ("right", 3)):
+        hcmd = cmd.hands.get(side)
+        explicit_world = hcmd is not None and bool(hcmd.waypoints) and hcmd.frame == "O"
+        if explicit_world:
+            lin = np.linalg.norm(np.diff(s5_pos_O[:, idx], axis=0), axis=-1) * fps
+            ang = quat_angle_rad(s5_quat_O[:-1, idx], s5_quat_O[1:, idx]) * fps
+        else:
             rel_pos = rot_z_2d(-pel_yaw, s5_pos_O[:, idx] - s5_pos_O[:, 0])
             rel_quat = quat_mul_wxyz(quat_from_yaw(-pel_yaw), s5_quat_O[:, idx])
             lin = np.linalg.norm(np.diff(rel_pos, axis=0), axis=-1) * fps
             ang = quat_angle_rad(rel_quat[:-1], rel_quat[1:]) * fps
-        else:
-            lin = np.linalg.norm(np.diff(s5_pos_O[:, idx], axis=0), axis=-1) * fps
-            ang = quat_angle_rad(s5_quat_O[:-1, idx], s5_quat_O[1:, idx]) * fps
         w_lin = float(lin.max())
         w_ang = float(ang.max())
-        wrist_side_speeds[side] = (w_lin, w_ang)
-        peak_wrist_lin = max(peak_wrist_lin, w_lin)
-        peak_wrist_ang = max(peak_wrist_ang, w_ang)
+        if (hcmd is not None and (hcmd.waypoints or hcmd.home)) or w_lin > 1e-4 or w_ang > 1e-4:
+            wrist_side_speeds[side] = (w_lin, w_ang)
+            peak_wrist_lin = max(peak_wrist_lin, w_lin)
+            peak_wrist_ang = max(peak_wrist_ang, w_ang)
 
     # True sampled finite-difference pelvis linear & yaw speeds
     base_lin = np.linalg.norm(np.diff(s5_pos_O[:, 0], axis=0), axis=-1) * fps
@@ -2006,6 +2041,11 @@ def compile_command(
     prof = start.profile
     nom = start.nominal_pose
 
+    # Reuse home interpolation, speed checks and duration estimation for implicit recovery.
+    if cmd.recover or cmd.arm_mode == "recover":
+        homes = {side: HandCommand(home=True) for side in ("left", "right")}
+        cmd = replace(cmd, hands={**homes, **cmd.hands})
+
     # Validate morphology-dependent bounds BEFORE synthesizing
     if cmd.pelvis_z is not None:
         z_min = 0.42 * prof.height_m
@@ -2064,7 +2104,7 @@ def compile_command(
         s5_pos_W, s5_quat_W = start.obs_frame.O_to_world_pose(s5_pos_O, s5_quat_O)
         assert start.sparse5_quat_W is not None
         s5_quat_W[0] = _align_quat_sign_row(s5_quat_W[0], start.sparse5_quat_W)
-        s5_quat_W = _fast_quat_continuity_wxyz(s5_quat_W)
+        s5_quat_W = quat_continuity_wxyz(s5_quat_W)
         pl_w, ql_w = start.palm_pose_W("left")
         pr_w, qr_w = start.palm_pose_W("right")
         compile_ms = (time.perf_counter() - t_start) * 1000.0
@@ -2123,22 +2163,8 @@ def compile_command(
                 rfoot_xy=start.sparse5_pos_O[5, :2].copy(),
                 rfoot_yaw=yaw_from_quat_wxyz(start.sparse5_quat_O[5]),
             )
-            arm_swing = 0.0 if cmd.hands else 0.08
-            synth_fps = min(fps, 20.0)
-            froude = math.sqrt(prof.height_m / 1.50)
-            base_chunk_nat = _synthesize_footsteps(
-                r_state,
-                prof,
-                nom,
-                synth_fps,
-                steps,
-                stage_name="online_base_move",
-                shift_dur=0.48 * froude,
-                step_dur=0.50 * froude,
-                hold_after_s=0.25,
-                arm_swing_amp=arm_swing,
-            )
-            base_nat_dur_s = (base_chunk_nat.sparse5_pos.shape[0] - 1) / synth_fps
+            base_chunk_nat = synthesize_locomotion(r_state, prof, nom, fps, steps, duration_s=cmd.duration_s)
+            base_nat_dur_s = (len(base_chunk_nat.sparse5_pos) - 1) / fps
 
     max_motion_dur = max_duration_s - cmd.wait_s
     if cmd.duration_s is not None:
@@ -2185,6 +2211,9 @@ def compile_command(
                 {"required_duration_s": round(motion_dur_s, 3), "max_motion_dur_s": round(max_motion_dur, 3)},
             )
 
+    # Slow shuffles need time for balance transfer even when both feet
+    # travel too little to hit the linear velocity cap.
+    minimum_s = base_chunk_nat.min_duration_s if base_chunk_nat is not None else 0.
     # Synthesize & verify true sampled peak speeds (up to 3 auto_slow stretch iterations; NEVER accept unsafe)
     stretched = False
     stretched_duration_s: float | None = None
@@ -2205,6 +2234,7 @@ def compile_command(
         )
         speeds, wrist_side_speeds, ankle_side_speeds = _measure_peak_speeds(s5_pos_O, s5_quat_O, cmd, fps)
         ratio = max(
+            minimum_s / motion_dur_s,
             speeds["max_wrist_speed_mps"] / max(max_wrist_speed_mps, 1e-6),
             speeds["max_wrist_ang_speed_radps"] / max(max_wrist_ang_speed_radps, 1e-6),
             speeds["max_base_speed_mps"] / max(max_base_speed_mps, 1e-6),
@@ -2219,17 +2249,17 @@ def compile_command(
             raw_needed = motion_dur_s * ratio
         else:
             comp_needed = [
-                motion_dur_s,
+                motion_dur_s, minimum_s,
                 motion_dur_s * (speeds["max_base_speed_mps"] / max(max_base_speed_mps, 1e-6)),
                 motion_dur_s * (speeds["max_base_yaw_speed_radps"] / max(max_base_yaw_speed_radps, 1e-6)),
             ]
             for side, (w_lin, w_ang) in wrist_side_speeds.items():
-                hcmd = cmd.hands[side]
+                hcmd = cmd.hands.get(side)
                 w_ratio = max(
                     w_lin / max(max_wrist_speed_mps, 1e-6),
                     w_ang / max(max_wrist_ang_speed_radps, 1e-6),
                 )
-                if hcmd.waypoints and any(wp.duration_s is not None for wp in hcmd.waypoints):
+                if hcmd is not None and hcmd.waypoints and any(wp.duration_s is not None for wp in hcmd.waypoints):
                     exp_tot = sum(float(wp.duration_s or 0.5) for wp in hcmd.waypoints)
                     eff_dur = min(exp_tot, motion_dur_s)
                 else:
@@ -2256,7 +2286,7 @@ def compile_command(
         if not use_auto_slow or _iter == max_stretch_iters or needed_dur > max_motion_dur + 1e-6:
             raise CommandRejectedError(
                 "SPEED_LIMIT",
-                f"Command exceeds safe velocity limits ("
+                f"Command exceeds safe velocity or gait timing limits ("
                 f"wrist={speeds['max_wrist_speed_mps']:.2f}/{max_wrist_speed_mps:.2f} m/s, "
                 f"wrist_ang={speeds['max_wrist_ang_speed_radps']:.2f}/{max_wrist_ang_speed_radps:.2f} rad/s, "
                 f"base={speeds['max_base_speed_mps']:.2f}/{max_base_speed_mps:.2f} m/s, "
@@ -2266,6 +2296,7 @@ def compile_command(
                 {
                     **{k: round(v, 4) for k, v in speeds.items()},
                     "needed_duration_s": round(needed_dur, 4),
+                    "min_gait_duration_s": round(minimum_s, 4),
                     "max_motion_dur_s": round(max_motion_dur, 4),
                     "auto_slow": use_auto_slow,
                 },
@@ -2314,13 +2345,13 @@ def compile_command(
     s5_pos_W, s5_quat_W = start.obs_frame.O_to_world_pose(s5_pos_O, s5_quat_O)
     assert start.sparse5_pos_W is not None and start.sparse5_quat_W is not None
     s5_quat_W[0] = _align_quat_sign_row(s5_quat_W[0], start.sparse5_quat_W)
-    s5_quat_W = _fast_quat_continuity_wxyz(s5_quat_W)
+    s5_quat_W = quat_continuity_wxyz(s5_quat_W)
 
     palm_pos_W: dict[str, np.ndarray] = {}
     palm_quat_W: dict[str, np.ndarray] = {}
     for side in ("left", "right"):
         pp_w, pq_w = start.obs_frame.O_to_world_pose(palm_pos_O[side], palm_quat_O[side])
-        pq_w = _fast_quat_continuity_wxyz(pq_w)
+        pq_w = quat_continuity_wxyz(pq_w)
         palm_pos_W[side] = pp_w.astype(np.float32)
         palm_quat_W[side] = pq_w.astype(np.float32)
 

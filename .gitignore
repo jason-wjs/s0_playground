@@ -29,6 +29,7 @@ caches/
 *.tmp
 core
 core.*
+!/s0_data/agent_synth/core/
 .DS_Store
 .cursor/
 .claude/
