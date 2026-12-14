@@ -55,10 +55,10 @@ Produces `benchmark.json`, `benchmark_table.md`, `wall_clock_vs_error.png`, and 
 | Robot & Policy | Physics Chain | Mean Err (mm / %H) | Comp (%) | KP Pos / Ori | Still Slip (mm/s) | ActRate / HF>8Hz | 100STYLE | BONES-SEED | LAFAN1 | MotionDecode | Unseen Loco-Manip (Comp / KP / Ori) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | **Unitree G1** `S1-60k` | MuJoCo-Open | **19.6** / `1.52%` | **98.3%** | 21.9 / 3.54° | 27.09 | **1.78** / `0.41%` | 21.2 / 100% | 15.2 / 99.1% | 26.2 / 95.0% | 15.7 / 99.2% | `100%` / `18.7 mm` / `3.91°` |
-| **Unitree G1** `S2-15k` | MuJoCo-Open | **21.3** / `1.65%` | **98.2%** | **21.3** / 4.16° | **1.77** | **1.97** / `0.58%` | 22.9 / 100% | 15.8 / 99.1% | 30.9 / 93.8% | **15.6 / 100%** | **`100%` / `5.1 mm` / `0.97°`** |
+| **Unitree G1** `S2-v3-15k` | MuJoCo-Open | **20.0** / `1.55%` | **98.7%** | **19.9** / **3.79°** | **1.52** | **1.96** / `0.56%` | 22.7 / 100% | **15.8 / 100%** | **26.1 / 95.0%** | **15.5** / 99.6% | **`100%` (160) / `4.9 mm` / `1.75°`** |
 | **AgiBot A3** `S1-60k` | **MuJoCo-Closed** | **23.3** / `1.34%` | **95.2%** | 26.4 / 3.57° | **0.53** | **1.67** / `0.35%` | 23.4 / 100% | 19.5 / 98.1% | 39.0 / 83.8% | **11.4** / 98.8% | `100%` / — / `2.45°` |
-| **AgiBot A3** `S2-15k` | **MuJoCo-Closed** | **25.5** / `1.47%` | **94.3%** | **25.3** / 3.92° | **0.61** | **1.92** / `0.61%` | 27.1 / 100% | 21.0 / 96.2% | 41.1 / 82.5% | 12.8 / 98.4% | **`100%` / `5.8 mm` / `0.89°`** |
+| **AgiBot A3** `S2-v3-15k` | **MuJoCo-Closed** | **25.2** / `1.45%` | **94.1%** | **24.9** / 3.92° | **0.74** | **1.96** / `0.62%` | 26.6 / 100% | 22.1 / 96.2% | **39.0** / 81.2% | 13.2 / **98.8%** | **`100%` (158) / `5.8 mm` / `1.37°`** |
 | **Unitree H2** `S1-60k` | MuJoCo-Open | 27.7 / `1.51%` | 94.8% | 32.6 / 4.36° | 1.00 | **2.71** / `1.12%` | 25.1 / 100% | 24.9 / 100% | 48.4 / 80.0% | 12.5 / 99.2% | `100%` / `15.2 mm` / `2.06°` |
-| **Unitree H2** `S2-15k` | MuJoCo-Open | **27.1** / `1.48%` | **97.0%** | **29.1** / 4.28° | **0.80** | **3.56** / `1.91%` | 25.7 / 100% | 24.9 / 98.1% | 45.1 / 91.2% | 12.9 / 98.8% | **`100%` / `5.6 mm` / `1.23°`** |
+| **Unitree H2** `S2-v3-15k` | MuJoCo-Open | **26.5** / `1.45%` | **96.2%** | **28.0** / **4.10°** | **0.82** | **3.38** / `1.88%` | 26.6 / 100% | **24.7** / 97.1% | **41.7 / 88.8%** | 12.8 / 98.8% | **`100%` (148) / `6.8 mm` / `1.55°`** |
 
-*(All six deployed ONNX policies achieve `100%` completion across `0/10/20 ms` control latency sweeps and wrist-payload + lateral-push disturbance tests, with `< 0.50%` torque saturation and `<= 0.17%` self-collision.)*
+*(All six deployed ONNX policies achieve `100%` completion under wrist-payload + lateral-push disturbances, `100%` unseen loco-manipulation completion across all `466/466` Stage-2 v3 8-family held-out tasks, `<= 0.49%` torque saturation, and `<= 0.17%` self-collision.)*
