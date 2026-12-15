@@ -1,0 +1,238 @@
+hand_id: omnihand_std
+display_name: AgiBot OmniHand Standard
+source_repo: https://github.com/AgibotTech/agilink_omnihand_description
+source_commit: ddd053c4b09bd7eddc0ab28305d9107b49157808
+license: Apache-2.0
+left_xml: left.xml
+right_xml: right.xml
+supported_robots:
+  agibot_a3:
+    attach_mode: replace_body
+    target_body_left: left_hand_Link
+    target_body_right: right_hand_Link
+    mount_pos_left: [0, 0, 0]
+    mount_quat_left: [1, 0, 0, 0]
+    mount_pos_right: [0, 0, 0]
+    mount_quat_right: [1, 0, 0, 0]
+    flange_mass_kg: 0.0
+    flange_com_m: [0.0, 0.0, 0.0]
+    flange_diag_inertia: [0.0, 0.0, 0.0]
+    palm_offset_left: [0.115, -0.01, 0.005]
+    palm_offset_right: [0.115, 0.01, 0.005]
+    palm_quat_wxyz: [1, 0, 0, 0]
+    expected_hand_mass_kg: 0.53
+root_body_left: L_palm
+joints_left:
+- L_thumb_roll_joint
+- L_thumb_abad_joint
+- L_thumb_mcp_joint
+- L_thumb_pip_joint
+- L_thumb_dip_joint
+- L_index_abad_joint
+- L_index_pip_joint
+- L_index_dip_joint
+- L_middle_pip_joint
+- L_middle_dip_joint
+- L_ring_abad_joint
+- L_ring_pip_joint
+- L_ring_dip_joint
+- L_pinky_abad_joint
+- L_pinky_pip_joint
+- L_pinky_dip_joint
+root_body_right: R_palm
+joints_right:
+- R_thumb_roll_joint
+- R_thumb_abad_joint
+- R_thumb_mcp_joint
+- R_thumb_pip_joint
+- R_thumb_dip_joint
+- R_index_abad_joint
+- R_index_pip_joint
+- R_index_dip_joint
+- R_middle_pip_joint
+- R_middle_dip_joint
+- R_ring_abad_joint
+- R_ring_pip_joint
+- R_ring_dip_joint
+- R_pinky_abad_joint
+- R_pinky_pip_joint
+- R_pinky_dip_joint
+pd_kp: 2.0
+pd_kd: 0.055
+torque_limit: 0.31
+presets:
+  open:
+    left:
+      L_thumb_roll_joint: 0.0
+      L_thumb_abad_joint: 0.0
+      L_thumb_mcp_joint: 0.0
+      L_thumb_pip_joint: 0.0
+      L_thumb_dip_joint: 0.0
+      L_index_abad_joint: 0.0
+      L_index_pip_joint: 0.0
+      L_index_dip_joint: 0.0
+      L_middle_pip_joint: 0.0
+      L_middle_dip_joint: 0.0
+      L_ring_abad_joint: 0.0
+      L_ring_pip_joint: 0.0
+      L_ring_dip_joint: 0.0
+      L_pinky_abad_joint: 0.0
+      L_pinky_pip_joint: 0.0
+      L_pinky_dip_joint: 0.0
+    right:
+      R_thumb_roll_joint: 0.0
+      R_thumb_abad_joint: 0.0
+      R_thumb_mcp_joint: 0.0
+      R_thumb_pip_joint: 0.0
+      R_thumb_dip_joint: 0.0
+      R_index_abad_joint: 0.0
+      R_index_pip_joint: 0.0
+      R_index_dip_joint: 0.0
+      R_middle_pip_joint: 0.0
+      R_middle_dip_joint: 0.0
+      R_ring_abad_joint: 0.0
+      R_ring_pip_joint: 0.0
+      R_ring_dip_joint: 0.0
+      R_pinky_abad_joint: 0.0
+      R_pinky_pip_joint: 0.0
+      R_pinky_dip_joint: 0.0
+  close:
+    left:
+      L_thumb_roll_joint: -0.76
+      L_thumb_abad_joint: 1.0
+      L_thumb_mcp_joint: -0.735
+      L_thumb_pip_joint: -0.97755
+      L_thumb_dip_joint: -1.0071764
+      L_index_abad_joint: 0.0
+      L_index_pip_joint: 1.2
+      L_index_dip_joint: 1.5229248
+      L_middle_pip_joint: 1.2
+      L_middle_dip_joint: 1.5229248
+      L_ring_abad_joint: 0.0
+      L_ring_pip_joint: 1.2
+      L_ring_dip_joint: 1.5229248
+      L_pinky_abad_joint: 0.0
+      L_pinky_pip_joint: 1.2
+      L_pinky_dip_joint: 1.5229248
+    right:
+      R_thumb_roll_joint: 0.76
+      R_thumb_abad_joint: -1.0
+      R_thumb_mcp_joint: 0.735
+      R_thumb_pip_joint: 0.97755
+      R_thumb_dip_joint: 1.0071764
+      R_index_abad_joint: 0.0
+      R_index_pip_joint: 1.2
+      R_index_dip_joint: 1.5229248
+      R_middle_pip_joint: 1.2
+      R_middle_dip_joint: 1.5229248
+      R_ring_abad_joint: 0.0
+      R_ring_pip_joint: 1.2
+      R_ring_dip_joint: 1.5229248
+      R_pinky_abad_joint: 0.0
+      R_pinky_pip_joint: 1.2
+      R_pinky_dip_joint: 1.5229248
+  pinch:
+    left:
+      L_thumb_roll_joint: -0.76
+      L_thumb_abad_joint: 0.94
+      L_thumb_mcp_joint: -0.64
+      L_thumb_pip_joint: -0.8512
+      L_thumb_dip_joint: -0.9054515
+      L_index_abad_joint: 0.0
+      L_index_pip_joint: 0.92
+      L_index_dip_joint: 1.2725623
+      L_middle_pip_joint: 0.14
+      L_middle_dip_joint: 0.2809356
+      L_ring_abad_joint: 0.0
+      L_ring_pip_joint: 0.14
+      L_ring_dip_joint: 0.2809356
+      L_pinky_abad_joint: 0.0
+      L_pinky_pip_joint: 0.14
+      L_pinky_dip_joint: 0.2809356
+    right:
+      R_thumb_roll_joint: 0.76
+      R_thumb_abad_joint: -0.94
+      R_thumb_mcp_joint: 0.64
+      R_thumb_pip_joint: 0.8512
+      R_thumb_dip_joint: 0.9054515
+      R_index_abad_joint: 0.0
+      R_index_pip_joint: 0.92
+      R_index_dip_joint: 1.2725623
+      R_middle_pip_joint: 0.14
+      R_middle_dip_joint: 0.2809356
+      R_ring_abad_joint: 0.0
+      R_ring_pip_joint: 0.14
+      R_ring_dip_joint: 0.2809356
+      R_pinky_abad_joint: 0.0
+      R_pinky_pip_joint: 0.14
+      R_pinky_dip_joint: 0.2809356
+  power_grasp:
+    left:
+      L_thumb_roll_joint: -1.0
+      L_thumb_abad_joint: 1.32
+      L_thumb_mcp_joint: -0.74
+      L_thumb_pip_joint: -0.9842
+      L_thumb_dip_joint: -1.0123999
+      L_index_abad_joint: 0.0
+      L_index_pip_joint: 1.2
+      L_index_dip_joint: 1.5229248
+      L_middle_pip_joint: 1.2
+      L_middle_dip_joint: 1.5229248
+      L_ring_abad_joint: 0.0
+      L_ring_pip_joint: 1.2
+      L_ring_dip_joint: 1.5229248
+      L_pinky_abad_joint: 0.0
+      L_pinky_pip_joint: 1.2
+      L_pinky_dip_joint: 1.5229248
+    right:
+      R_thumb_roll_joint: 1.0
+      R_thumb_abad_joint: -1.32
+      R_thumb_mcp_joint: 0.74
+      R_thumb_pip_joint: 0.9842
+      R_thumb_dip_joint: 1.0123999
+      R_index_abad_joint: 0.0
+      R_index_pip_joint: 1.2
+      R_index_dip_joint: 1.5229248
+      R_middle_pip_joint: 1.2
+      R_middle_dip_joint: 1.5229248
+      R_ring_abad_joint: 0.0
+      R_ring_pip_joint: 1.2
+      R_ring_dip_joint: 1.5229248
+      R_pinky_abad_joint: 0.0
+      R_pinky_pip_joint: 1.2
+      R_pinky_dip_joint: 1.5229248
+  relaxed:
+    left:
+      L_thumb_roll_joint: -0.22
+      L_thumb_abad_joint: 0.2904
+      L_thumb_mcp_joint: -0.1628
+      L_thumb_pip_joint: -0.216524
+      L_thumb_dip_joint: -0.2791292
+      L_index_abad_joint: 0.0
+      L_index_pip_joint: 0.264
+      L_index_dip_joint: 0.4923046
+      L_middle_pip_joint: 0.264
+      L_middle_dip_joint: 0.4923046
+      L_ring_abad_joint: 0.0
+      L_ring_pip_joint: 0.264
+      L_ring_dip_joint: 0.4923046
+      L_pinky_abad_joint: 0.0
+      L_pinky_pip_joint: 0.264
+      L_pinky_dip_joint: 0.4923046
+    right:
+      R_thumb_roll_joint: 0.22
+      R_thumb_abad_joint: -0.2904
+      R_thumb_mcp_joint: 0.1628
+      R_thumb_pip_joint: 0.216524
+      R_thumb_dip_joint: 0.2791292
+      R_index_abad_joint: 0.0
+      R_index_pip_joint: 0.264
+      R_index_dip_joint: 0.4923046
+      R_middle_pip_joint: 0.264
+      R_middle_dip_joint: 0.4923046
+      R_ring_abad_joint: 0.0
+      R_ring_pip_joint: 0.264
+      R_ring_dip_joint: 0.4923046
+      R_pinky_abad_joint: 0.0
+      R_pinky_pip_joint: 0.264
+      R_pinky_dip_joint: 0.4923046

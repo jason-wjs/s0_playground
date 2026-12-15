@@ -1,0 +1,160 @@
+<mujoco model="omnihand_std_right">
+  <compiler angle="radian" />
+  <option timestep="0.002" />
+  <asset>
+    <mesh name="right_r_palm" file="meshes/r_palm.STL" />
+    <mesh name="right_r_palm_col" file="meshes/r_palm_col.STL" />
+    <mesh name="right_finger_abad" file="meshes/finger_abad.STL" />
+    <mesh name="right_r_thumb_roll" file="meshes/r_thumb_roll.STL" />
+    <mesh name="right_r_thumb_roll_col" file="meshes/r_thumb_roll_col.STL" />
+    <mesh name="right_thumb_abad" file="meshes/thumb_abad.STL" />
+    <mesh name="right_thumb_abad_col" file="meshes/thumb_abad_col.STL" />
+    <mesh name="right_thumb_mcp" file="meshes/thumb_mcp.STL" />
+    <mesh name="right_thumb_mcp_col" file="meshes/thumb_mcp_col.STL" />
+    <mesh name="right_thumb_pip" file="meshes/thumb_pip.STL" />
+    <mesh name="right_thumb_pip_col" file="meshes/thumb_pip_col.STL" />
+    <mesh name="right_thumb_dip" file="meshes/thumb_dip.STL" />
+    <mesh name="right_thumb_dip_col" file="meshes/thumb_dip_col.STL" />
+    <mesh name="right_finger_pip" file="meshes/finger_pip.STL" />
+    <mesh name="right_finger_pip_col" file="meshes/finger_pip_col.STL" />
+    <mesh name="right_finger_dip" file="meshes/finger_dip.STL" />
+    <mesh name="right_finger_dip_col" file="meshes/finger_dip_col.STL" />
+  </asset>
+  <worldbody>
+    <body name="R_palm" pos="0 0 0" quat="1 0 0 0">
+      <inertial pos="0.0935754 -0.0071151 0.0044599" mass="0.22236689815" fullinertia="0.00012773572531 0.00023856134259 0.00021044598765 -2.0754243827e-05 1.0111304012e-05 4.3451003086e-06" />
+      <frame pos="0.048 0 0" quat="0.5 0.5 0.5 0.5">
+        <geom mesh="right_r_palm" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+        <geom mesh="right_r_palm_col" type="mesh" group="3" contype="1" conaffinity="1" friction="1 0.005 0.0001" rgba="0 0 0 0" />
+        <geom pos="-0.0031978 0.0079501 0.096423" quat="1 0 0 0" mesh="right_finger_abad" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+        <body name="R_thumb_roll_link" pos="0 0.018529 0.046851">
+          <inertial pos="0.016894 -0.0027257 0.0022236" quat="0.487318 0.384725 0.663999 0.416669" mass="0.045086805556" diaginertia="1.998572338e-05 1.8520555556e-05 6.6214728009e-06" />
+          <joint name="R_thumb_roll_joint" pos="0 0 0" axis="1 0 0" range="-0.0296706 1.12137" limited="true" armature="0.0005" damping="0.05" />
+          <geom mesh="right_r_thumb_roll" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+          <geom mesh="right_r_thumb_roll_col" type="mesh" group="3" contype="1" conaffinity="1" friction="1 0.005 0.0001" rgba="0 0 0 0" />
+          <body name="R_thumb_abad_link" pos="0.020033 0.004292 0.00075">
+            <inertial pos="0.0091435 0.0057128 -0.0070941" quat="0.843041 -0.304236 -0.20153 0.395105" mass="0.0058275462963" diaginertia="2.0968022762e-06 1.7031361883e-06 6.7806977238e-07" />
+            <joint name="R_thumb_abad_joint" pos="0 0 0" axis="0 0 1" range="-1.64235 0.0453786" limited="true" armature="0.0005" damping="0.05" />
+            <geom mesh="right_thumb_abad" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+            <geom mesh="right_thumb_abad_col" type="mesh" group="3" contype="1" conaffinity="1" friction="1 0.005 0.0001" rgba="0 0 0 0" />
+            <body name="R_thumb_mcp_link" pos="0 0.0265 -0.0058001">
+              <inertial pos="0.0171837 0.0111898 0.0004267" quat="0.688565 0.522048 0.466895 0.188027" mass="0.05040316358" diaginertia="3.5316770833e-05 3.306355517e-05 5.7828888889e-06" />
+              <joint name="R_thumb_mcp_joint" pos="0 0 0" axis="1 0 0" range="0 0.841249" limited="true" armature="0.0005" damping="0.05" />
+              <geom mesh="right_thumb_mcp" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+              <geom mesh="right_thumb_mcp_col" type="mesh" group="3" contype="1" conaffinity="1" friction="1 0.005 0.0001" rgba="0 0 0 0" />
+              <body name="R_thumb_pip_link" pos="0 0.036229 0.0026606">
+                <inertial pos="0.0080816 0.0049731 -0.0106289" quat="0.867774 0.143101 0.352212 0.320059" mass="0.020447530864" diaginertia="5.6912328318e-06 5.6912328318e-06 5.6912328318e-06" />
+                <joint name="R_thumb_pip_joint" pos="0 0 0" axis="1 0 0" range="0 1.13446" limited="true" armature="0.0005" damping="0.05" />
+                <geom mesh="right_thumb_pip" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+                <geom mesh="right_thumb_pip_col" type="mesh" group="3" contype="1" conaffinity="1" friction="1 0.005 0.0001" rgba="0 0 0 0" />
+                <body name="R_thumb_dip_link" pos="0 0.026054 -0.008672">
+                  <inertial pos="0.0087102 0.0052414 -0.0046626" quat="0.793548 0.338081 0.470432 0.186219" mass="0.011246141975" diaginertia="1.9152486497e-06 1.9152486497e-06 1.9152486497e-06" />
+                  <joint name="R_thumb_dip_joint" pos="0 0 0" axis="1 0 0" range="0 1.13446" limited="true" armature="0.0005" damping="0.05" />
+                  <geom mesh="right_thumb_dip" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+                  <geom mesh="right_thumb_dip_col" type="mesh" group="3" contype="1" conaffinity="1" friction="1 0.005 0.0001" rgba="0 0 0 0" />
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+        <body name="R_index_abad_link" pos="-0.00069782 0.026958 0.094423">
+          <inertial pos="-0.0016333 0.0004633 0.0054014" quat="0.658406 0.0847518 0.0195677 0.74762" mass="0.034351851852" diaginertia="8.9085802469e-06 7.7244841821e-06 2.3729155093e-06" />
+          <joint name="R_index_abad_joint" pos="0 0 0" axis="1 0 0" range="-0.164061 0" limited="true" armature="0.0005" damping="0.05" />
+          <geom mesh="right_finger_abad" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+          <body name="R_index_pip_link" pos="0.001025 0 0.017575">
+            <inertial pos="-0.0062398 0.0010607 0.0122334" quat="0.454644 0.146422 0.036128 0.877812" mass="0.013086419753" diaginertia="5.9319002701e-06 5.4598690201e-06 7.540599537e-07" />
+            <joint name="R_index_pip_joint" pos="0 0 0" axis="0 1 0" range="0 1.48353" limited="true" armature="0.0005" damping="0.05" />
+            <geom mesh="right_finger_pip" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+            <geom mesh="right_finger_pip_col" type="mesh" group="3" contype="1" conaffinity="1" friction="1 0.005 0.0001" rgba="0 0 0 0" />
+            <body name="R_index_dip_link" pos="-0.0014266 0 0.036">
+              <inertial pos="0.0002897 0.0015071 0.0166735" quat="0.799835 0.0274685 -0.0367109 0.598467" mass="0.0048051697531" diaginertia="2.153431713e-06 2.1367669753e-06 1.6736201775e-07" />
+              <joint name="R_index_dip_joint" pos="0 0 0" axis="0 1 0" range="0 1.75406" limited="true" armature="0.0005" damping="0.05" />
+              <geom mesh="right_finger_dip" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+              <geom mesh="right_finger_dip_col" type="mesh" group="3" contype="1" conaffinity="1" friction="1 0.005 0.0001" rgba="0 0 0 0" />
+            </body>
+          </body>
+          <geom mesh="right_finger_abad" type="mesh" group="3" contype="1" conaffinity="1" friction="1 0.005 0.0001" rgba="0 0 0 0" />
+        </body>
+        <body name="R_middle_pip_link" pos="-0.0021728 0.0079501 0.113998">
+          <inertial pos="-0.0062398 0.0010607 0.0122334" quat="0.454644 0.146422 0.036128 0.877812" mass="0.013086419753" diaginertia="5.9319002701e-06 5.4598690201e-06 7.540599537e-07" />
+          <joint name="R_middle_pip_joint" pos="0 0 0" axis="0 1 0" range="0 1.48353" limited="true" armature="0.0005" damping="0.05" />
+          <geom mesh="right_finger_pip" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+          <geom mesh="right_finger_pip_col" type="mesh" group="3" contype="1" conaffinity="1" friction="1 0.005 0.0001" rgba="0 0 0 0" />
+          <body name="R_middle_dip_link" pos="-0.0014266 0 0.036">
+            <inertial pos="0.0002897 0.0015071 0.0166735" quat="0.799835 0.0274685 -0.0367109 0.598467" mass="0.0048051697531" diaginertia="2.153431713e-06 2.1367669753e-06 1.6736201775e-07" />
+            <joint name="R_middle_dip_joint" pos="0 0 0" axis="0 1 0" range="0 1.75406" limited="true" armature="0.0005" damping="0.05" />
+            <geom mesh="right_finger_dip" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+            <geom mesh="right_finger_dip_col" type="mesh" group="3" contype="1" conaffinity="1" friction="1 0.005 0.0001" rgba="0 0 0 0" />
+          </body>
+        </body>
+        <body name="R_ring_abad_link" pos="-0.0021978 -0.01105 0.094423">
+          <inertial pos="-0.0016333 0.0004633 0.0054014" quat="0.658406 0.0847518 0.0195677 0.74762" mass="0.034351851852" diaginertia="8.9085802469e-06 7.7244841821e-06 2.3729155093e-06" />
+          <joint name="R_ring_abad_joint" pos="0 0 0" axis="1 0 0" range="0 0.169297" limited="true" armature="0.0005" damping="0.05" />
+          <geom mesh="right_finger_abad" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+          <body name="R_ring_pip_link" pos="0.001025 0 0.017575">
+            <inertial pos="-0.0062398 0.0010607 0.0122334" quat="0.454644 0.146422 0.036128 0.877812" mass="0.013086419753" diaginertia="5.9319002701e-06 5.4598690201e-06 7.540599537e-07" />
+            <joint name="R_ring_pip_joint" pos="0 0 0" axis="0 1 0" range="0 1.48353" limited="true" armature="0.0005" damping="0.05" />
+            <geom mesh="right_finger_pip" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+            <geom mesh="right_finger_pip_col" type="mesh" group="3" contype="1" conaffinity="1" friction="1 0.005 0.0001" rgba="0 0 0 0" />
+            <body name="R_ring_dip_link" pos="-0.0014266 0 0.036">
+              <inertial pos="0.0002897 0.0015071 0.0166735" quat="0.799835 0.0274685 -0.0367109 0.598467" mass="0.0048051697531" diaginertia="2.153431713e-06 2.1367669753e-06 1.6736201775e-07" />
+              <joint name="R_ring_dip_joint" pos="0 0 0" axis="0 1 0" range="0 1.75406" limited="true" armature="0.0005" damping="0.05" />
+              <geom mesh="right_finger_dip" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+              <geom mesh="right_finger_dip_col" type="mesh" group="3" contype="1" conaffinity="1" friction="1 0.005 0.0001" rgba="0 0 0 0" />
+            </body>
+          </body>
+          <geom mesh="right_finger_abad" type="mesh" group="3" contype="1" conaffinity="1" friction="1 0.005 0.0001" rgba="0 0 0 0" />
+        </body>
+        <body name="R_pinky_abad_link" pos="-0.00069782 -0.03005 0.089423">
+          <inertial pos="-0.0016333 0.0004633 0.0054014" quat="0.658406 0.0847518 0.0195677 0.74762" mass="0.034351851852" diaginertia="8.9085802469e-06 7.7244841821e-06 2.3729155093e-06" />
+          <joint name="R_pinky_abad_joint" pos="0 0 0" axis="1 0 0" range="0 0.185005" limited="true" armature="0.0005" damping="0.05" />
+          <geom mesh="right_finger_abad" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+          <body name="R_pinky_pip_link" pos="0.001025 0 0.017575">
+            <inertial pos="-0.0062398 0.0010607 0.0122334" quat="0.454644 0.146422 0.036128 0.877812" mass="0.013086419753" diaginertia="5.9319002701e-06 5.4598690201e-06 7.540599537e-07" />
+            <joint name="R_pinky_pip_joint" pos="0 0 0" axis="0 1 0" range="0 1.48353" limited="true" armature="0.0005" damping="0.05" />
+            <geom mesh="right_finger_pip" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+            <geom mesh="right_finger_pip_col" type="mesh" group="3" contype="1" conaffinity="1" friction="1 0.005 0.0001" rgba="0 0 0 0" />
+            <body name="R_pinky_dip_link" pos="-0.0014266 0 0.036">
+              <inertial pos="0.0002897 0.0015071 0.0166735" quat="0.799835 0.0274685 -0.0367109 0.598467" mass="0.0048051697531" diaginertia="2.153431713e-06 2.1367669753e-06 1.6736201775e-07" />
+              <joint name="R_pinky_dip_joint" pos="0 0 0" axis="0 1 0" range="0 1.75406" limited="true" armature="0.0005" damping="0.05" />
+              <geom mesh="right_finger_dip" type="mesh" group="2" density="0" contype="0" conaffinity="0" rgba="0.77 0.79 0.82 1" />
+              <geom mesh="right_finger_dip_col" type="mesh" group="3" contype="1" conaffinity="1" friction="1 0.005 0.0001" rgba="0 0 0 0" />
+            </body>
+          </body>
+          <geom mesh="right_finger_abad" type="mesh" group="3" contype="1" conaffinity="1" friction="1 0.005 0.0001" rgba="0 0 0 0" />
+        </body>
+      </frame>
+      <site name="right_virtual_palm" pos="0.115 0.01 0.005" size="0.002" rgba="0 0 0 0" group="4" />
+    </body>
+  </worldbody>
+  <contact>
+    <exclude body1="R_palm" body2="R_thumb_roll_link" />
+    <exclude body1="R_palm" body2="R_thumb_abad_link" />
+    <exclude body1="R_thumb_roll_link" body2="R_thumb_abad_link" />
+    <exclude body1="R_thumb_abad_link" body2="R_thumb_mcp_link" />
+    <exclude body1="R_thumb_mcp_link" body2="R_thumb_pip_link" />
+    <exclude body1="R_thumb_pip_link" body2="R_thumb_dip_link" />
+    <exclude body1="R_palm" body2="R_index_pip_link" />
+    <exclude body1="R_index_pip_link" body2="R_index_dip_link" />
+    <exclude body1="R_palm" body2="R_middle_pip_link" />
+    <exclude body1="R_middle_pip_link" body2="R_middle_dip_link" />
+    <exclude body1="R_palm" body2="R_ring_pip_link" />
+    <exclude body1="R_ring_pip_link" body2="R_ring_dip_link" />
+    <exclude body1="R_palm" body2="R_pinky_pip_link" />
+    <exclude body1="R_pinky_pip_link" body2="R_pinky_dip_link" />
+    <exclude body1="R_palm" body2="R_index_abad_link" />
+    <exclude body1="R_palm" body2="R_ring_abad_link" />
+    <exclude body1="R_palm" body2="R_pinky_abad_link" />
+    <exclude body1="R_index_abad_link" body2="R_index_pip_link" />
+    <exclude body1="R_ring_abad_link" body2="R_ring_pip_link" />
+    <exclude body1="R_pinky_abad_link" body2="R_pinky_pip_link" />
+  </contact>
+  <equality>
+    <joint name="R_thumb_pip_equality" joint1="R_thumb_pip_joint" joint2="R_thumb_mcp_joint" polycoef="0.0 1.33 0.0 0.0 0.0" />
+    <joint name="R_thumb_dip_equality" joint1="R_thumb_dip_joint" joint2="R_thumb_mcp_joint" polycoef="0.0 1.846 -0.853 0.280 0" />
+    <joint name="R_index_dip_equality" joint1="R_index_dip_joint" joint2="R_index_pip_joint" polycoef="0.0  2.192  -1.425  0.747 -0.167" />
+    <joint name="R_middle_dip_equality" joint1="R_middle_dip_joint" joint2="R_middle_pip_joint" polycoef="0.0  2.192  -1.425  0.747 -0.167" />
+    <joint name="R_ring_dip_equality" joint1="R_ring_dip_joint" joint2="R_ring_pip_joint" polycoef="0.0  2.192  -1.425  0.747 -0.167" />
+    <joint name="R_pinky_dip_equality" joint1="R_pinky_dip_joint" joint2="R_pinky_pip_joint" polycoef="0.0  2.192  -1.425  0.747 -0.167" />
+  </equality>
+</mujoco>

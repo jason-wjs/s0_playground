@@ -1,0 +1,255 @@
+"""Mount articulated hands on an evaluation MjSpec without modifying training assets."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import mujoco as mj
+import numpy as np
+import yaml
+
+from s0_assets.hands import get_hand_spec, list_hands
+from s0_assets.registry import ASSETS_ROOT, S0RobotSpec
+
+_HANDS = ASSETS_ROOT / "hands"
+_SIDES = ("left", "right")
+
+
+@dataclass(frozen=True)
+class RealHandManifest:
+    hand_id: str
+    display_name: str
+    source_repo: str
+    source_commit: str
+    license: str
+    left_xml: str
+    right_xml: str
+    root_body_left: str
+    root_body_right: str
+    supported_robots: dict[str, dict[str, Any]]
+    joints_left: list[str]
+    joints_right: list[str]
+    pd_kp: float
+    pd_kd: float
+    torque_limit: float
+    presets: dict[str, dict[str, dict[str, float]]]
+
+
+def load_hand_manifest(hand_id: str) -> RealHandManifest:
+    if not hand_id.isidentifier():
+        raise ValueError(f"Invalid hand ID {hand_id!r}")
+    path = _HANDS / hand_id / "hand_manifest.yaml"
+    if not path.is_file():
+        raise KeyError(f"Unknown hand {hand_id!r}")
+    manifest = RealHandManifest(**yaml.safe_load(path.read_text(encoding="utf-8")))
+    if manifest.hand_id != hand_id:
+        raise ValueError(f"Hand ID mismatch in {path}")
+    return manifest
+
+
+def list_available_real_hands(robot: str | None = None) -> list[str]:
+    ids = sorted(p.parent.name for p in _HANDS.glob("*/hand_manifest.yaml"))
+    return [h for h in ids if robot is None or robot in load_hand_manifest(h).supported_robots]
+
+
+def _replace_placeholder(mspec, body, mount, robot):
+    mode = mount["attach_mode"]
+    if mode == "replace_body" and list(body.joints):
+        raise ValueError(f"Cannot replace actuated body {body.name}")
+    if mode not in ("replace_body", "replace_distal"):
+        raise ValueError(f"Unsupported attachment mode {mode}")
+    for geom in list(body.geoms):
+        # G1 has a separate wrist mesh. H2's wrist mesh includes the entire dummy hand.
+        if mode == "replace_body" or "hand" in (geom.name + geom.meshname).lower() or (
+            robot == "unitree_h2" and geom.meshname == body.name
+        ):
+            mspec.delete(geom)
+    if robot == "unitree_h2":
+        body.add_geom(
+            type=mj.mjtGeom.mjGEOM_CYLINDER, size=[0.029, 0.02075, 0],
+            pos=[0.02075, 0, 0], quat=[1, 0, 1, 0], rgba=[0.4, 0.4, 0.4, 1],
+            contype=1, conaffinity=1, friction=[1, 0.005, 0.0001],
+        )
+    # A3 supplies fullinertia, which otherwise overrides the new principal moments.
+    body.fullinertia = [np.nan, 0, 0, 0, 0, 0]
+    body.mass = mount["flange_mass_kg"]
+    body.ipos = mount["flange_com_m"]
+    body.iquat = [1, 0, 0, 0]
+    body.inertia = mount["flange_diag_inertia"]
+    body.explicitinertial = True
+
+
+def attach_real_hand_to_spec(
+    mspec: mj.MjSpec, robot_spec: S0RobotSpec, hand_id: str
+) -> dict[str, Any]:
+    """Replace both distal placeholders in place. Expected mass is per side."""
+    hand = load_hand_manifest(hand_id)
+    if robot_spec.name not in hand.supported_robots:
+        raise ValueError(f"{hand_id} is unavailable for {robot_spec.name}")
+    mount = hand.supported_robots[robot_spec.name]
+    meta = dict(mount, hand_id=hand_id, robot=robot_spec.name)
+    meta["expected_total_distal_mass_kg"] = mount["flange_mass_kg"] + mount["expected_hand_mass_kg"]
+    for side in _SIDES:
+        if mspec.body(mount[f"target_body_{side}"]) is None:
+            raise ValueError(f"Missing {side} mount on {robot_spec.name}")
+        if mspec.site(f"{side}_virtual_palm") is not None:
+            raise ValueError(f"{side} hand already attached")
+
+    mspec.copy_during_attach = True
+    for side in _SIDES:
+        body = mspec.body(mount[f"target_body_{side}"])
+        _replace_placeholder(mspec, body, mount, robot_spec.name)
+        frame = body.add_frame(pos=mount[f"mount_pos_{side}"], quat=mount[f"mount_quat_{side}"])
+        child = mj.MjSpec.from_file(str(_HANDS / hand_id / getattr(hand, f"{side}_xml")))
+        child.option.timestep = mspec.option.timestep
+        mspec.attach(child, prefix="", frame=frame)
+        joints = getattr(hand, f"joints_{side}")
+        meta[f"root_body_{side}"] = getattr(hand, f"root_body_{side}")
+        meta[f"{side}_joint_names"] = joints
+        meta[f"{side}_actuator_names"] = [f"motor_{name}" for name in joints]
+        for name in joints:
+            motor = mspec.add_actuator(
+                name=f"motor_{name}", target=name, trntype=mj.mjtTrn.mjTRN_JOINT,
+                ctrllimited=True, ctrlrange=[-hand.torque_limit, hand.torque_limit],
+            )
+            motor.gainprm[0] = 1
+    return meta
+
+
+def _subtree(model, root):
+    """MuJoCo numbers parents before their children."""
+    ids = {root}
+    for i in range(root + 1, model.nbody):
+        if model.body_parentid[i] in ids:
+            ids.add(i)
+    return ids
+
+
+def verify_attached_hand_invariants(
+    model: mj.MjModel, robot_spec: S0RobotSpec, hand_id: str, attach_meta: dict
+) -> dict[str, Any]:
+    """Audit actual compiled masses, per-link contact masks and wrist-relative TCPs."""
+    hand = load_hand_manifest(hand_id)
+    mount = hand.supported_robots[robot_spec.name]
+    if attach_meta["hand_id"] != hand_id or attach_meta["robot"] != robot_spec.name:
+        raise ValueError("Attachment metadata does not match this robot and hand")
+    profile = get_hand_spec(robot_spec.name, hand_id) if hand_id in list_hands(robot_spec.name) else None
+    expected = (
+        profile.mass_kg + profile.flange_mass_kg
+        if profile else mount["expected_hand_mass_kg"] + mount["flange_mass_kg"]
+    )
+    data = mj.MjData(model)
+    mj.mj_forward(model, data)
+    sides = {}
+    active = (model.geom_contype != 0) & (model.geom_conaffinity != 0)
+    for side, wrist_name in zip(_SIDES, robot_spec.wrist_bodies, strict=True):
+        wrist = model.body(wrist_name).id
+        target = model.body(mount[f"target_body_{side}"]).id
+        palm = model.body(getattr(hand, f"root_body_{side}")).id
+        if model.body_parentid[palm] != target:
+            raise AssertionError(f"Incorrect {side} hand parent")
+        mass = float(model.body_mass[list(_subtree(model, target))].sum())
+        mass_err = 100 * abs(mass - expected) / expected
+        if not mass_err <= 5:
+            raise AssertionError(f"{side} distal mass {mass:.6f} kg, expected {expected:.6f} kg")
+        count = 0
+        for bid in _subtree(model, palm):
+            n = int(np.count_nonzero(active & (model.geom_bodyid == bid)))
+            if not n:
+                raise AssertionError(f"No active collision geometry on {model.body(bid).name}")
+            count += n
+        site = data.site(f"{side}_virtual_palm")
+        inverse = data.xmat[wrist].reshape(3, 3).T
+        pos = inverse @ (site.xpos - data.xpos[wrist])
+        ori = inverse @ site.xmat.reshape(3, 3)
+        offset = profile.palm_offset_for_side(side) if profile else mount[f"palm_offset_{side}"]
+        quat = profile.palm_quat_for_side(side) if profile else mount["palm_quat_wxyz"]
+        reference = np.empty(9)
+        mj.mju_quat2Mat(reference, np.asarray(quat, dtype=float))
+        pos_err = float(1000 * np.linalg.norm(pos - offset))
+        cosine = (np.sum(reference * ori.ravel()) - 1) / 2
+        ori_err = float(np.degrees(np.arccos(np.clip(cosine, -1, 1))))
+        if not (pos_err <= 2 and ori_err <= 1):
+            raise AssertionError(f"{side} palm error {pos_err:.3f} mm, {ori_err:.3f} degrees")
+        sides[side] = dict(
+            mass_kg=mass, mass_err_pct=mass_err, active_collision_geoms=count,
+            palm_pos_err_mm=pos_err, palm_ori_err_deg=ori_err,
+        )
+    return {
+        "sides": sides,
+        "expected_total_distal_mass_kg": expected,
+        "active_collision_geoms": sum(s["active_collision_geoms"] for s in sides.values()),
+        **{k: max(s[k] for s in sides.values())
+           for k in ("mass_err_pct", "palm_pos_err_mm", "palm_ori_err_deg")},
+    }
+
+
+class HandController:
+    """Independent left and right joint-space PD, with torque limits in N m."""
+
+    def __init__(self, model: mj.MjModel, hand_id: str, attach_meta: dict):
+        if attach_meta["hand_id"] != hand_id:
+            raise ValueError("Attachment metadata does not match the requested hand")
+        self.model = model
+        self.hand = load_hand_manifest(hand_id)
+        self._fingers = {}
+        self._mounts = {}
+        self._targets = {}
+        self._slices = {}
+        joints, actuators = [], []
+        for side in _SIDES:
+            names = attach_meta[f"{side}_joint_names"]
+            start = len(joints)
+            joints.extend(model.joint(n).id for n in names)
+            actuators.extend(model.actuator(n).id for n in attach_meta[f"{side}_actuator_names"])
+            self._slices[side] = slice(start, len(joints))
+            self._targets[side] = {
+                mode: [angles[side][n] for n in names] for mode, angles in self.hand.presets.items()
+            }
+            root = model.body(attach_meta[f"root_body_{side}"]).id
+            self._fingers[side] = _subtree(model, root) - {root}
+            self._mounts[side] = _subtree(model, model.body_parentid[root])
+        self._q = model.jnt_qposadr[joints]
+        self._v = model.jnt_dofadr[joints]
+        self._act = np.asarray(actuators)
+        self._target = np.zeros(len(joints))
+        for side in _SIDES:
+            self.set_preset(side, "open")
+
+    def set_preset(self, side: str, mode: str) -> None:
+        """Hold retains the last commanded target, including a pinch."""
+        if side not in _SIDES:
+            raise ValueError(f"Invalid hand side {side!r}")
+        if mode == "hold":
+            return
+        if mode == "closed":
+            mode = "close"
+        if mode not in self._targets[side]:
+            raise ValueError(f"Unknown hand preset {mode!r}")
+        self._target[self._slices[side]] = self._targets[side][mode]
+
+    def compute_pd_torques(self, data: mj.MjData) -> dict[int, float]:
+        """Write only the hand controls and return torques indexed by actuator ID."""
+        tau = self.hand.pd_kp * (self._target - data.qpos[self._q]) - self.hand.pd_kd * data.qvel[self._v]
+        tau = np.clip(tau, -self.hand.torque_limit, self.hand.torque_limit)
+        data.ctrl[self._act] = tau
+        return dict(zip(self._act.tolist(), tau.tolist(), strict=True))
+
+    def apply(self, data: mj.MjData, grip: dict[str, str]) -> None:
+        for side, mode in grip.items():
+            self.set_preset(side, mode)
+        self.compute_pd_torques(data)
+
+    def get_finger_contact_force(self, data: mj.MjData, side: str, exclude_body_ids=None) -> float:
+        """Sum compressive normal forces in N, excluding same-hand contacts and the palm."""
+        fingers = self._fingers[side]
+        skip = self._mounts[side].union(() if exclude_body_ids is None else exclude_body_ids)
+        wrench = np.empty(6)
+        total = 0.0
+        for index, contact in enumerate(data.contact):
+            a, b = self.model.geom_bodyid[contact.geom]
+            if (a in fingers and b not in skip) or (b in fingers and a not in skip):
+                mj.mj_contactForce(self.model, data, index, wrench)
+                total += max(0.0, float(wrench[0]))
+        return total

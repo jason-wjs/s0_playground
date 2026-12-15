@@ -1,0 +1,130 @@
+hand_id: dex3_1
+display_name: Unitree Dex3-1
+source_repo: https://github.com/unitreerobotics/unitree_ros
+source_commit: 42af0795621533717003885bdcbe1c88266a1ce4
+license: BSD-3-Clause
+left_xml: left.xml
+right_xml: right.xml
+supported_robots:
+  unitree_g1:
+    attach_mode: replace_distal
+    target_body_left: left_wrist_yaw_link
+    target_body_right: right_wrist_yaw_link
+    mount_pos_left: [0, 0, 0]
+    mount_quat_left: [1, 0, 0, 0]
+    mount_pos_right: [0, 0, 0]
+    mount_quat_right: [1, 0, 0, 0]
+    flange_mass_kg: 0.085
+    flange_com_m: [0.02, 0.0, 0.0]
+    flange_diag_inertia: [4.5e-05, 4.5e-05, 4.5e-05]
+    palm_offset_left: [0.11, -0.01, 0]
+    palm_offset_right: [0.11, 0.01, 0]
+    palm_quat_wxyz: [1, 0, 0, 0]
+    expected_hand_mass_kg: 0.68
+root_body_left: left_hand_palm_link
+joints_left:
+- left_hand_thumb_0_joint
+- left_hand_thumb_1_joint
+- left_hand_thumb_2_joint
+- left_hand_middle_0_joint
+- left_hand_middle_1_joint
+- left_hand_index_0_joint
+- left_hand_index_1_joint
+root_body_right: right_hand_palm_link
+joints_right:
+- right_hand_thumb_0_joint
+- right_hand_thumb_1_joint
+- right_hand_thumb_2_joint
+- right_hand_middle_0_joint
+- right_hand_middle_1_joint
+- right_hand_index_0_joint
+- right_hand_index_1_joint
+pd_kp: 2.0
+pd_kd: 0.055
+torque_limit: 1.4
+presets:
+  open:
+    left:
+      left_hand_thumb_0_joint: 0.0
+      left_hand_thumb_1_joint: 0.0
+      left_hand_thumb_2_joint: 0.0
+      left_hand_middle_0_joint: 0.0
+      left_hand_middle_1_joint: 0.0
+      left_hand_index_0_joint: 0.0
+      left_hand_index_1_joint: 0.0
+    right:
+      right_hand_thumb_0_joint: 0.0
+      right_hand_thumb_1_joint: 0.0
+      right_hand_thumb_2_joint: 0.0
+      right_hand_middle_0_joint: 0.0
+      right_hand_middle_1_joint: 0.0
+      right_hand_index_0_joint: 0.0
+      right_hand_index_1_joint: 0.0
+  close:
+    left:
+      left_hand_thumb_0_joint: 0.0
+      left_hand_thumb_1_joint: 0.724
+      left_hand_thumb_2_joint: 1.05
+      left_hand_middle_0_joint: -1.5
+      left_hand_middle_1_joint: -1.5
+      left_hand_index_0_joint: -1.5
+      left_hand_index_1_joint: -1.5
+    right:
+      right_hand_thumb_0_joint: 0.0
+      right_hand_thumb_1_joint: -0.724
+      right_hand_thumb_2_joint: -1.05
+      right_hand_middle_0_joint: 1.5
+      right_hand_middle_1_joint: 1.5
+      right_hand_index_0_joint: 1.5
+      right_hand_index_1_joint: 1.5
+  pinch:
+    left:
+      left_hand_thumb_0_joint: 0.0
+      left_hand_thumb_1_joint: 0.55
+      left_hand_thumb_2_joint: 0.85
+      left_hand_middle_0_joint: -0.3
+      left_hand_middle_1_joint: -0.3
+      left_hand_index_0_joint: -1.1
+      left_hand_index_1_joint: -1.1
+    right:
+      right_hand_thumb_0_joint: 0.0
+      right_hand_thumb_1_joint: -0.55
+      right_hand_thumb_2_joint: -0.85
+      right_hand_middle_0_joint: 0.3
+      right_hand_middle_1_joint: 0.3
+      right_hand_index_0_joint: 1.1
+      right_hand_index_1_joint: 1.1
+  power_grasp:
+    left:
+      left_hand_thumb_0_joint: 0.0
+      left_hand_thumb_1_joint: 0.724
+      left_hand_thumb_2_joint: 1.05
+      left_hand_middle_0_joint: -1.5
+      left_hand_middle_1_joint: -1.5
+      left_hand_index_0_joint: -1.5
+      left_hand_index_1_joint: -1.5
+    right:
+      right_hand_thumb_0_joint: 0.0
+      right_hand_thumb_1_joint: -0.724
+      right_hand_thumb_2_joint: -1.05
+      right_hand_middle_0_joint: 1.5
+      right_hand_middle_1_joint: 1.5
+      right_hand_index_0_joint: 1.5
+      right_hand_index_1_joint: 1.5
+  relaxed:
+    left:
+      left_hand_thumb_0_joint: 0.0
+      left_hand_thumb_1_joint: 0.15928
+      left_hand_thumb_2_joint: 0.231
+      left_hand_middle_0_joint: -0.33
+      left_hand_middle_1_joint: -0.33
+      left_hand_index_0_joint: -0.33
+      left_hand_index_1_joint: -0.33
+    right:
+      right_hand_thumb_0_joint: 0.0
+      right_hand_thumb_1_joint: -0.15928
+      right_hand_thumb_2_joint: -0.231
+      right_hand_middle_0_joint: 0.33
+      right_hand_middle_1_joint: 0.33
+      right_hand_index_0_joint: 0.33
+      right_hand_index_1_joint: 0.33
