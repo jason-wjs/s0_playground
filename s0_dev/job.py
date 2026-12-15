@@ -5,6 +5,7 @@ import json
 import math
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -40,11 +41,15 @@ class DevJob:
 TRAIN_OPTIONS = {
     "iterations",
     "seed",
+    "lr",
+    "lr_decay_iters",
+    "ckpt_every",
     "rate_ref",
     "w_action_rate",
     "synth_ratio",
     "w_body_scale",
     "w_root_xy_scale",
+    "wrist_frame",
     "wrist_kernel",
     "wrist_std",
     "wrist_ori_kernel",
@@ -58,6 +63,9 @@ TRAIN_OPTIONS = {
     "act_lag",
 }
 STRING_TRAIN_OPTIONS = {"act_lag"}
+ENUM_TRAIN_OPTIONS = {"wrist_frame": {"pelvis", "world"}}
+INT_TRAIN_OPTIONS = {"iterations", "seed", "lr_decay_iters", "ckpt_every"}
+POSITIVE_TRAIN_OPTIONS = {"iterations", "lr", "lr_decay_iters", "ckpt_every"}
 NONPOSITIVE_TRAIN_OPTIONS = {"w_action_rate"}
 NONNEGATIVE_TRAIN_OPTIONS = {
     "rate_ref",
@@ -76,7 +84,6 @@ NONNEGATIVE_TRAIN_OPTIONS = {
     "kp_perturb_ori",
     "act_lag",
 }
-STRING_TRAIN_OPTIONS = {"act_lag"}
 UNIT_INTERVAL_TRAIN_OPTIONS = {"synth_ratio", "payload_p0", "future_pad_prob"}
 HIGHER = {
     "mean_completion_pct",
@@ -152,6 +159,11 @@ def load_job(path: Path) -> DevJob:
     if not isinstance(job.allowed_changes, dict) or job.allowed_changes.keys() - TRAIN_OPTIONS:
         raise ValueError("Unknown allowed_changes")
     for name, bounds in job.allowed_changes.items():
+        if name in ENUM_TRAIN_OPTIONS:
+            choices = ENUM_TRAIN_OPTIONS[name]
+            if not isinstance(bounds, list) or not bounds or not all(isinstance(v, str) and v in choices for v in bounds):
+                raise ValueError(f"Expected non-empty subset of {sorted(choices)} for {name}")
+            continue
         if name in STRING_TRAIN_OPTIONS:
             if not isinstance(bounds, list) or len(bounds) != 2 or not all(isinstance(v, int) and not isinstance(v, bool) for v in bounds):
                 raise ValueError(f"Expected [min_substeps, max_substeps] integers for {name}")
@@ -168,8 +180,8 @@ def load_job(path: Path) -> DevJob:
             raise ValueError(f"{name} bounds must be >= 0")
         if name in UNIT_INTERVAL_TRAIN_OPTIONS and hi > 1:
             raise ValueError(f"{name} bounds must be within [0, 1]")
-        if name == "iterations" and lo <= 0:
-            raise ValueError("iterations bounds must be > 0")
+        if name in POSITIVE_TRAIN_OPTIONS and lo <= 0:
+            raise ValueError(f"{name} bounds must be > 0")
     if not isinstance(job.gates, dict) or job.gates.keys() - {"targets", "tolerances", "floors", "ceilings"}:
         raise ValueError("Invalid gates")
     if not job.gates.get("targets") and job.task_type == "optimize":
@@ -318,6 +330,7 @@ def check_split_isolation(splits: dict[str, str]) -> dict[str, str]:
     for key in ("train_manifest", "dev_manifest", "heldout_manifest"):
         if key not in splits:
             raise ValueError(f"Missing {key}")
+    all_paths = []
     for key, filename in splits.items():
         path = Path(filename).resolve()
         role = key.split("_")[0]
@@ -341,8 +354,16 @@ def check_split_isolation(splits: dict[str, str]) -> dict[str, str]:
                 other = owners.setdefault(identity, role)
                 if other != role:
                     raise ValueError(f"{other}/{role} overlap by {identity[0]}: {identity[1]}")
-            if not Path(row["path"]).is_file():
-                raise FileNotFoundError(row["path"])
+            all_paths.append(row["path"])
+    if len(all_paths) > 256:
+        with ThreadPoolExecutor(max_workers=32) as pool:
+            for p, ok in zip(all_paths, pool.map(lambda s: Path(s).is_file(), all_paths, chunksize=64)):
+                if not ok:
+                    raise FileNotFoundError(p)
+    else:
+        for p in all_paths:
+            if not Path(p).is_file():
+                raise FileNotFoundError(p)
     return hashes
 
 

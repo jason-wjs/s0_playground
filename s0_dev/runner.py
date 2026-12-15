@@ -11,6 +11,8 @@ from pathlib import Path
 
 from .compare import baseline_metrics
 from .job import (
+    ENUM_TRAIN_OPTIONS,
+    INT_TRAIN_OPTIONS,
     DevJob,
     frozen_job,
     manifest_records,
@@ -94,7 +96,13 @@ def _train(job, directory, checkpoint, resume, changes, *, gpus=1, motion_cache=
     for name, value in changes.items():
         if name not in job.allowed_changes:
             raise ValueError(f"Unapproved change: {name}")
-        low, high = job.allowed_changes[name]
+        bounds = job.allowed_changes[name]
+        if name in ENUM_TRAIN_OPTIONS:
+            if not isinstance(value, str) or value not in bounds:
+                raise ValueError(f"{name} {value!r} not in approved choices {bounds}")
+            argv += [f"--{name}", value]
+            continue
+        low, high = bounds
         if name == "act_lag":
             if not isinstance(value, str) or "," not in value:
                 raise ValueError("act_lag must be 'lo,hi'")
@@ -107,7 +115,7 @@ def _train(job, directory, checkpoint, resume, changes, *, gpus=1, motion_cache=
             argv += ["--act_lag", f"{a},{b}"]
             continue
         number(value, name)
-        if not low <= value <= high or (name in ("iterations", "seed") and type(value) is not int):
+        if not low <= value <= high or (name in INT_TRAIN_OPTIONS and type(value) is not int):
             raise ValueError(f"Invalid or out-of-range {name}")
         argv += [f"--{name}", str(value)]
     return argv
