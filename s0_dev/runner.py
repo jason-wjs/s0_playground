@@ -63,11 +63,13 @@ def guard(job: DevJob, state: State, command: str, mode: str, argv: list[str]) -
             raise ValueError(f"Forbidden manifest for {mode}")
 
 
-def _train(job, directory, checkpoint, resume, changes):
+def _train(job, directory, checkpoint, resume, changes, *, gpus=1, motion_cache=None):
     manifest = Path(job.splits["train_manifest"])
     root, _ = manifest_records(manifest, train=True)
     argv = [
-        "s0-train",
+        sys.executable,
+        "-m",
+        "s0_train.cli",
         "--robot",
         job.robot,
         "--motion-dir",
@@ -77,6 +79,10 @@ def _train(job, directory, checkpoint, resume, changes):
         "--log-dir",
         str(directory),
     ]
+    if motion_cache:
+        argv += ["--motion-cache", str(Path(motion_cache).expanduser().resolve())]
+    if gpus >= 2:
+        argv += ["--pipeline"]
     if "iterations" in job.allowed_changes and "iterations" not in changes:
         raise ValueError("Declare --set iterations explicitly within the approved range")
     if resume and not checkpoint:
@@ -86,10 +92,21 @@ def _train(job, directory, checkpoint, resume, changes):
     else:
         argv += ["--stage", "1"]
     for name, value in changes.items():
-        number(value, name)
         if name not in job.allowed_changes:
             raise ValueError(f"Unapproved change: {name}")
         low, high = job.allowed_changes[name]
+        if name == "act_lag":
+            if not isinstance(value, str) or "," not in value:
+                raise ValueError("act_lag must be 'lo,hi'")
+            parts = value.split(",")
+            if len(parts) != 2:
+                raise ValueError("act_lag must be 'lo,hi'")
+            a, b = int(parts[0]), int(parts[1])
+            if not (low <= a <= b <= high):
+                raise ValueError(f"act_lag {value!r} outside [{low}, {high}]")
+            argv += ["--act_lag", f"{a},{b}"]
+            continue
+        number(value, name)
         if not low <= value <= high or (name in ("iterations", "seed") and type(value) is not int):
             raise ValueError(f"Invalid or out-of-range {name}")
         argv += [f"--{name}", str(value)]
@@ -108,11 +125,13 @@ def build_commands(
     changes=None,
     fast_proxy=False,
     with_dex=False,
+    gpus=1,
+    motion_cache=None,
 ):
     if command not in COMMANDS or ((fast_proxy or with_dex) and command != "eval_5d"):
         raise ValueError("Invalid command or evaluation flags")
-    if (changes or resume) and command != "train":
-        raise ValueError("--set and --resume are training options")
+    if (changes or resume or motion_cache) and command != "train":
+        raise ValueError("--set, --resume and --motion-cache are training options")
     if (policy and command in ("train", "export_onnx")) or (checkpoint and command.startswith("eval_")):
         raise ValueError("Use --policy for evaluation and --checkpoint for training or export")
     if checkpoint:
@@ -120,12 +139,22 @@ def build_commands(
         if not checkpoint.is_file() or checkpoint.suffix != ".pt":
             raise ValueError("Expected a .pt checkpoint")
     if command == "train":
-        return [_train(job, directory, checkpoint, resume, changes or {})]
+        return [_train(job, directory, checkpoint, resume, changes or {}, gpus=gpus, motion_cache=motion_cache)]
     if command == "export_onnx":
         if not checkpoint:
             raise ValueError("Export requires --checkpoint")
         return [
-            ["s0-export-onnx", "--robot", job.robot, "--ckpt", str(checkpoint), "--out", str(directory / "policy.onnx")]
+            [
+                sys.executable,
+                "-m",
+                "s0_bridge.export_onnx",
+                "--robot",
+                job.robot,
+                "--ckpt",
+                str(checkpoint),
+                "--out",
+                str(directory / "policy.onnx"),
+            ]
         ]
 
     parent = Path(job.parent_policy["yaml_path"])
@@ -186,6 +215,13 @@ def _execute(argv, log, timeout, *, on_spawn=None):
     env = os.environ.copy()
     if "MUJOCO_GL" not in env and not env.get("DISPLAY"):
         env["MUJOCO_GL"] = "disabled"
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    env.setdefault("PM_COMPACT_MOTION", "1")
+    env.setdefault("PM_LAZY_FK", "1")
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    if any("eval_benchmark.py" in a or "suite_dex_baseline.py" in a for a in argv):
+        env.setdefault("OMP_NUM_THREADS", "1")
+        env.setdefault("OPENBLAS_NUM_THREADS", "1")
     with subprocess.Popen(
         argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env
     ) as process:
@@ -221,7 +257,10 @@ def run_trial(
         raise ValueError("Require positive GPU count, hypothesis and primary change")
     if command != "train":
         gpus = 0
-    commands = build_commands(job, directory, command, mode=mode, **options)
+    if command == "train":
+        commands = build_commands(job, directory, command, mode=mode, gpus=gpus, **options)
+    else:
+        commands = build_commands(job, directory, command, mode=mode, **options)
     inputs = {}
     if options.get("checkpoint"):
         ckpt = Path(options["checkpoint"]).resolve()

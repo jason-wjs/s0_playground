@@ -320,9 +320,10 @@ def test_launch_guards(run):
         with pytest.raises(ValueError):
             runner.build_commands(job, directory, "train", changes={"iterations": 3000, **change})
     argv = runner.build_commands(
-        job, directory, "train", changes={"iterations": 3000, "w_action_rate": -0.25, "wrist_payload_offset": 0.1}
+        job, directory, "train", changes={"iterations": 3000, "w_action_rate": -0.25, "wrist_payload_offset": 0.1}, gpus=2
     )[0]
-    assert argv[0] == "s0-train" and job.splits["train_manifest"] in argv
+    assert argv[:3] == [sys.executable, "-m", "s0_train.cli"] and job.splits["train_manifest"] in argv
+    assert "--pipeline" in argv
     assert "--w_action_rate" in argv and "-0.25" in argv
     assert "--wrist_payload_offset" in argv and "0.1" in argv
 
@@ -566,7 +567,7 @@ def test_failed_training_and_live_lock(run, monkeypatch):
     assert (trial / "output.log").read_bytes() == b"failure"
     assert not (directory / "trials/second").exists()
     argv = runner.build_commands(job, directory, "export_onnx", checkpoint=ckpt)[0]
-    assert argv[0] == "s0-export-onnx" and str(directory / "policy.onnx") in argv
+    assert argv[:3] == [sys.executable, "-m", "s0_bridge.export_onnx"] and str(directory / "policy.onnx") in argv
 
 
 def test_managed_dex_pair_and_input_integrity(tmp_path, monkeypatch):

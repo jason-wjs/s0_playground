@@ -55,7 +55,9 @@ TRAIN_OPTIONS = {
     "future_pad_prob",
     "kp_perturb_pos",
     "kp_perturb_ori",
+    "act_lag",
 }
+STRING_TRAIN_OPTIONS = {"act_lag"}
 NONPOSITIVE_TRAIN_OPTIONS = {"w_action_rate"}
 NONNEGATIVE_TRAIN_OPTIONS = {
     "rate_ref",
@@ -72,7 +74,9 @@ NONNEGATIVE_TRAIN_OPTIONS = {
     "future_pad_prob",
     "kp_perturb_pos",
     "kp_perturb_ori",
+    "act_lag",
 }
+STRING_TRAIN_OPTIONS = {"act_lag"}
 UNIT_INTERVAL_TRAIN_OPTIONS = {"synth_ratio", "payload_p0", "future_pad_prob"}
 HIGHER = {
     "mean_completion_pct",
@@ -148,6 +152,13 @@ def load_job(path: Path) -> DevJob:
     if not isinstance(job.allowed_changes, dict) or job.allowed_changes.keys() - TRAIN_OPTIONS:
         raise ValueError("Unknown allowed_changes")
     for name, bounds in job.allowed_changes.items():
+        if name in STRING_TRAIN_OPTIONS:
+            if not isinstance(bounds, list) or len(bounds) != 2 or not all(isinstance(v, int) and not isinstance(v, bool) for v in bounds):
+                raise ValueError(f"Expected [min_substeps, max_substeps] integers for {name}")
+            lo, hi = bounds
+            if not (0 <= lo <= hi <= 10):
+                raise ValueError(f"{name} bounds must lie within [0, 10]")
+            continue
         if not isinstance(bounds, list) or len(bounds) != 2 or number(bounds[0], name) > number(bounds[1], name):
             raise ValueError(f"Expected [min, max] for {name}")
         lo, hi = bounds

@@ -92,8 +92,9 @@ def main():
     run.add_argument("--primary-change", required=True)
     run.add_argument("--policy", type=Path, help="candidate YAML, defaults to frozen parent in dev")
     run.add_argument("--checkpoint", type=Path, help="training init or export input")
+    run.add_argument("--motion-cache", type=Path, help="optional binary MotionLib cache dir for training")
     run.add_argument("--resume", action="store_true")
-    run.add_argument("--set", dest="settings", action="append", default=[], metavar="NAME=NUMBER")
+    run.add_argument("--set", dest="settings", action="append", default=[], metavar="NAME=VALUE")
     run.add_argument("--gpus", type=int, default=1)
     run.add_argument("--fast-proxy", action="store_true")
     run.add_argument("--with-dex", action="store_true", help="also run Dex in this eval_5d trial")
@@ -110,7 +111,13 @@ def main():
             print(json.dumps(asdict(handoff(directory, frozen_job(directory, verify_inputs=False))), indent=2))
         elif action == "run":
             settings = dict(item.split("=", 1) for item in args.pop("settings"))
-            return run_trial(**args, changes={k: json.loads(v) for k, v in settings.items()})
+            parsed = {}
+            for k, v in settings.items():
+                try:
+                    parsed[k] = json.loads(v)
+                except json.JSONDecodeError:
+                    parsed[k] = v
+            return run_trial(**args, changes=parsed)
         else:
             report = compare_trials(**args)
             print(report["verdict"])
