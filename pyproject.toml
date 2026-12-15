@@ -31,9 +31,10 @@ s0-synth = "s0_data.agent_synth.generator:main"
 s0-train = "s0_train.cli:main"
 s0-export-onnx = "s0_bridge.export_onnx:main"
 s0-eval-sim2sim = "s0_bridge.sim2sim.runner:main"
+s0-web = "web.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["s0_assets", "s0_data", "s0_train", "s0_bridge"]
+packages = ["s0_assets", "s0_data", "s0_train", "s0_bridge", "web"]
 
 [tool.uv]
 required-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
