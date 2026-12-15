@@ -376,6 +376,19 @@ class MCPServerHandler:
 
     def __init__(self, client: BrokerClientProtocol) -> None:
         self.client = client
+        self.tools = MCP_TOOLS
+        if Path(getattr(client, "socket_path", "")).name == "streaming.sock":
+            from copy import deepcopy
+
+            self.tools = deepcopy(MCP_TOOLS)
+            execute = next(t for t in self.tools if t["name"] == "robot_execute")
+            command = execute["inputSchema"]["properties"]["command"]
+            stage = deepcopy(command)
+            command["properties"].update({
+                "mode": {"enum": ["check", "dispatch", "replace", "chain", "stop", "status"]},
+                "stages": {"type": "array", "items": stage, "minItems": 1, "maxItems": 4},
+                "run_id": {"type": "integer", "minimum": 1},
+            })
 
     def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """Process one JSON-RPC 2.0 request/notification dict and return response dict (or None)."""
@@ -415,7 +428,7 @@ class MCPServerHandler:
             return self._result(req_id, {})
 
         if method == "tools/list":
-            return self._result(req_id, {"tools": MCP_TOOLS})
+            return self._result(req_id, {"tools": self.tools})
 
         if method == "tools/call":
             if not isinstance(params, dict):

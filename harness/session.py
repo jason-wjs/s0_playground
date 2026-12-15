@@ -410,7 +410,10 @@ class HarnessSession:
                     finally:
                         req.event.set()
                     # Reset pacing clock after synchronous RPC/execute finishes
-                    next_tick = time.monotonic()
+                    if not getattr(self, "_active_motion", None):
+                        next_tick = time.monotonic()
+                    elif time.monotonic() >= next_tick:
+                        break
 
                 if self._stop_event.is_set():
                     break
@@ -444,7 +447,8 @@ class HarnessSession:
                         req.error = exc
                     finally:
                         req.event.set()
-                    next_tick = time.monotonic()
+                    if not getattr(self, "_active_motion", None):
+                        next_tick = time.monotonic()
         except Exception as exc:
             err = RuntimeError(f"Physics owner thread crashed: {exc}")
             err.__cause__ = exc
@@ -991,9 +995,17 @@ class HarnessSession:
         """Unproject 0-1000 bounding boxes from a cached head observation into 3D bounds in ``O``."""
         return self._call_owner(lambda: self._perceive_region_impl(boxes, observation_id))
 
-    def _execute_impl(
-        self, command_dict: dict[str, Any], observation_id: str | None = None
-    ) -> dict[str, Any]:
+    def _apply_grip(self, side: str, mode: str) -> None:
+        preset = get_dex3_preset(mode, side)
+        if side == "left":
+            self._hand_left_7 = preset
+        else:
+            self._hand_right_7 = preset
+        self._grip_mode[side] = mode
+        self._last_grip_change_step = self._env.step_count
+
+    def _prepare_motion(self, command_dict, observation_id, *, preview=False):
+        """Validate against the measured state and the original camera frame."""
         assert self._env is not None and self._policy is not None
         if self._fell:
             fresh_obs = self._observe_impl()
@@ -1086,7 +1098,8 @@ class HarnessSession:
                 palm_quat_in_wrist_r=DEX3_GRASP_POCKET_IN_WRIST["right"]["quat"],
             )
 
-        self._end_idle_segment()
+        if not preview:
+            self._end_idle_segment()
 
         try:
             traj = self.compiler.compile(start_state, command_dict)
@@ -1100,6 +1113,15 @@ class HarnessSession:
                 **self._public_budget_fields(),
             }
 
+        return start_state, traj
+
+    def _execute_impl(
+        self, command_dict: dict[str, Any], observation_id: str | None = None
+    ) -> dict[str, Any]:
+        prepared = self._prepare_motion(command_dict, observation_id)
+        if isinstance(prepared, dict):
+            return prepared
+        start_state, traj = prepared
         n_frames = int(traj.sparse5_pos_W.shape[0])
         kp_traj = np.concatenate([traj.sparse5_pos_W, traj.sparse5_quat_W], axis=-1).astype(
             np.float32
@@ -1116,6 +1138,7 @@ class HarnessSession:
         dt = 0.02
         next_tick = time.monotonic()
 
+        guard = getattr(self, "_tracking_lost", None) if not command_dict.get("base_move") else None
         for t in range(n_frames):
             if self._budget_exhausted():
                 stop_reason = "step_budget_exhausted"
@@ -1124,13 +1147,7 @@ class HarnessSession:
             # Apply scheduled Dex3 finger target updates (persists across turns & idle!)
             if t in sched_by_frame:
                 for side, mode in sched_by_frame[t]:
-                    preset = get_dex3_preset(mode, side)
-                    if side == "left":
-                        self._hand_left_7 = preset
-                    else:
-                        self._hand_right_7 = preset
-                    self._grip_mode[side] = mode
-                    self._last_grip_change_step = self._env.step_count
+                    self._apply_grip(side, mode)
 
             # Assemble (W+1, 6, 7) future lookahead window clamped at n_frames - 1
             idxs = np.minimum(t + np.arange(w_steps + 1), n_frames - 1)
@@ -1157,6 +1174,10 @@ class HarnessSession:
                 break
             if step_info["budget_exhausted"]:
                 stop_reason = "step_budget_exhausted"
+                break
+
+            if guard and guard(ref_win[0]):
+                stop_reason = "tracking_error"
                 break
 
             if not self.paused:
@@ -1205,7 +1226,7 @@ class HarnessSession:
 
         fresh_obs = self._observe_impl()
         receipt = {
-            "status": "ok" if not self._fell else "stopped",
+            "status": "stopped" if self._fell or stop_reason == "tracking_error" else "ok",
             "stop_reason": stop_reason,
             "steps_executed": steps_executed,
             "duration_s": round(steps_executed * 0.02, 3),

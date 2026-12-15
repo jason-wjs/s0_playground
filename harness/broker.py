@@ -425,7 +425,7 @@ class RobotBroker:
 
         sock_dir = Path(tempfile.mkdtemp(prefix="s0_broker_"))
         os.chmod(sock_dir, 0o700)
-        sock_path = sock_dir / "broker.sock"
+        sock_path = sock_dir / ("streaming.sock" if getattr(self.session, "streaming", False) else "broker.sock")
         broker_ref = self
 
         class _Handler(http.server.BaseHTTPRequestHandler):
