@@ -156,8 +156,8 @@ def load_job(path: Path) -> DevJob:
             if not isinstance(bounds, list) or len(bounds) != 2 or not all(isinstance(v, int) and not isinstance(v, bool) for v in bounds):
                 raise ValueError(f"Expected [min_substeps, max_substeps] integers for {name}")
             lo, hi = bounds
-            if not (0 <= lo <= hi <= 10):
-                raise ValueError(f"{name} bounds must lie within [0, 10]")
+            if not (0 <= lo <= hi <= 4):
+                raise ValueError(f"{name} bounds must lie within [0, 4]")
             continue
         if not isinstance(bounds, list) or len(bounds) != 2 or number(bounds[0], name) > number(bounds[1], name):
             raise ValueError(f"Expected [min, max] for {name}")
