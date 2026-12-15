@@ -48,6 +48,9 @@ from s0_data.agent_synth.online import (
 
 _FALL_PELVIS_Z_M = 0.42
 _SETTLE_TICKS = 25  # 0.5 s at 50 Hz
+_RELAXED_INIT_RAMP_TICKS = 15  # 0.30 s smooth settle into relaxed posture
+_RELAXED_OPEN_RAMP_TICKS = 10  # 0.20 s smooth pre-grasp transition to open
+_RELAXED_CLOSE_RAMP_TICKS = 12  # 0.24 s smooth return to relaxed posture
 
 
 def _pack_kp_6x7(pos_w: np.ndarray, quat_w: np.ndarray) -> np.ndarray:
@@ -110,6 +113,7 @@ class HarnessSession:
         step_budget_multiplier: float = 1.0,
         head_width: int = 480,
         head_height: int = 360,
+        relaxed_idle_hands: bool = True,
     ) -> None:
         self.task_id = str(task_id)
         self.record_dir = Path(record_dir).resolve()
@@ -125,6 +129,7 @@ class HarnessSession:
         self.step_budget_multiplier = max(1.0, float(step_budget_multiplier))
         self.head_width = int(head_width)
         self.head_height = int(head_height)
+        self.relaxed_idle_hands = bool(relaxed_idle_hands)
 
         self.compiler = OnlineSparse5Compiler(fps=50.0, max_duration_s=self.max_duration_s)
 
@@ -138,6 +143,11 @@ class HarnessSession:
         self._hand_left_7: np.ndarray = get_dex3_preset("open", "left")
         self._hand_right_7: np.ndarray = get_dex3_preset("open", "right")
         self._grip_mode: dict[str, str] = {"left": "open", "right": "open"}
+        self._hand_posture: dict[str, str] = {"left": "open", "right": "open"}
+        self._hand_ramps: dict[str, dict[str, Any] | None] = {"left": None, "right": None}
+        if self.relaxed_idle_hands:
+            self._start_hand_ramp("left", "relaxed", ticks=_RELAXED_INIT_RAMP_TICKS)
+            self._start_hand_ramp("right", "relaxed", ticks=_RELAXED_INIT_RAMP_TICKS)
         self._seq: int = 0
 
         # Observation cache (keyed by observation_id)
@@ -667,6 +677,7 @@ class HarnessSession:
             hold=0.0,
             input_in_target_order=False,
         )
+        self._advance_hand_ramps()
         if isinstance(self._env, NativeLocoManiLabEnv):
             step_info = self._env.step_pd(
                 q_des_29,
@@ -995,13 +1006,155 @@ class HarnessSession:
         """Unproject 0-1000 bounding boxes from a cached head observation into 3D bounds in ``O``."""
         return self._call_owner(lambda: self._perceive_region_impl(boxes, observation_id))
 
+    def _get_hand_target_7(self, side: str) -> np.ndarray:
+        return self._hand_left_7 if side == "left" else self._hand_right_7
+
+    def _set_hand_target_7(self, side: str, q7: np.ndarray) -> None:
+        arr = np.asarray(q7, dtype=np.float32).reshape(7).copy()
+        if side == "left":
+            self._hand_left_7 = arr
+        else:
+            self._hand_right_7 = arr
+
+    def _start_hand_ramp(self, side: str, posture: str, *, ticks: int) -> None:
+        """Smoothly transition physical Dex3 finger targets to ``posture`` without changing public grip."""
+        target = get_dex3_preset(posture, side)
+        current = self._get_hand_target_7(side).copy()
+        postures = getattr(self, "_hand_posture", None)
+        ramps = getattr(self, "_hand_ramps", None)
+        if int(ticks) <= 1 or np.allclose(current, target, atol=1e-5):
+            self._set_hand_target_7(side, target)
+            if postures is not None:
+                postures[side] = posture
+            if ramps is not None:
+                ramps[side] = None
+            return
+        if ramps is not None:
+            ramps[side] = {
+                "start": current,
+                "target": target,
+                "posture": posture,
+                "step": 0,
+                "total": int(ticks),
+            }
+            if postures is not None:
+                postures[side] = "transitioning"
+        else:
+            self._set_hand_target_7(side, target)
+            if postures is not None:
+                postures[side] = posture
+
+    def _cancel_hand_ramps(self, sides: Sequence[str] = ("left", "right")) -> None:
+        """Halt active automatic ramps in place, preserving the current finger targets."""
+        ramps = getattr(self, "_hand_ramps", None)
+        if not ramps:
+            return
+        postures = getattr(self, "_hand_posture", None)
+        for side in sides:
+            if ramps.get(side) is not None:
+                ramps[side] = None
+                if postures is not None:
+                    postures[side] = "transitioning"
+
+    def _ensure_hand_posture(self, side: str, posture: str, *, ticks: int) -> None:
+        """Reach ``posture`` within ``ticks``, retiming unfinished ramps if needed."""
+        postures = getattr(self, "_hand_posture", None)
+        ramps = getattr(self, "_hand_ramps", None)
+        if postures is None:
+            return
+        active = ramps.get(side) if ramps is not None else None
+        if active is None and postures.get(side) == posture:
+            return
+        if active is not None and active.get("posture") == posture:
+            remaining = int(active["total"]) - int(active["step"])
+            if remaining <= max(1, int(ticks)):
+                return
+        self._start_hand_ramp(side, posture, ticks=ticks)
+
+    def _advance_hand_ramps(self) -> None:
+        ramps = getattr(self, "_hand_ramps", None)
+        if not ramps:
+            return
+        postures = getattr(self, "_hand_posture", None)
+        for side in ("left", "right"):
+            ramp = ramps.get(side)
+            if ramp is None:
+                continue
+            ramp["step"] += 1
+            u = min(1.0, float(ramp["step"]) / float(max(int(ramp["total"]), 1)))
+            w = u * u * (3.0 - 2.0 * u)
+            q7 = (1.0 - w) * ramp["start"] + w * ramp["target"]
+            self._set_hand_target_7(side, q7)
+            if ramp["step"] >= int(ramp["total"]):
+                if postures is not None:
+                    postures[side] = str(ramp["posture"])
+                ramps[side] = None
+
+    def _plan_relaxed_hand_transitions(
+        self, command_dict: dict[str, Any], start_state: OnlineStartState, traj: Any
+    ) -> None:
+        """Schedule smooth internal relaxed<->open transitions while strictly obeying explicit grips.
+
+        Public ``self._grip_mode`` records the logical commanded grasp state (remaining ``'open'``
+        until an explicit closed/power/pinch/lateral command fires; it does not imply fully extended
+        fingers when an idle arm is physically in ``'relaxed'``). Uses the compiler's resolved arm
+        intents so contact-preserving backward/sideways arms are never curled unexpectedly.
+        """
+        if not getattr(self, "relaxed_idle_hands", False):
+            return
+        postures = getattr(self, "_hand_posture", None)
+        if postures is None:
+            return
+        hands_raw = command_dict.get("hands")
+        hands_cmd = hands_raw if isinstance(hands_raw, dict) else {}
+        arm_intents = traj.notes.get("arm_intents") if isinstance(traj.notes, dict) else None
+        arm_intents = arm_intents if isinstance(arm_intents, dict) else {}
+        n_total = int(traj.sparse5_pos_W.shape[0])
+        wait_frames = int(round(float(traj.notes.get("wait_s", 0.0)) * float(traj.fps)))
+        n_motion = max(1, n_total - wait_frames)
+
+        for side in ("left", "right"):
+            # Strictly protect active grasps (closed / power / pinch / lateral).
+            if self._grip_mode[side] != "open":
+                continue
+
+            hspec_raw = hands_cmd.get(side)
+            hspec = hspec_raw if isinstance(hspec_raw, dict) else None
+            has_explicit_grip = bool(hspec is not None and hspec.get("grip") is not None)
+            grip_at = str(hspec.get("grip_at", "end")) if hspec is not None else "end"
+            has_waypoints = bool(hspec is not None and hspec.get("waypoints"))
+
+            # Explicit grip at frame 0 is applied immediately by finger_schedule.
+            if has_explicit_grip and grip_at == "start":
+                continue
+
+            # Manipulation reach or deferred grasp: smoothly open well ahead of contact / closure.
+            if has_waypoints or (has_explicit_grip and grip_at == "end"):
+                open_ticks = (
+                    min(_RELAXED_OPEN_RAMP_TICKS, max(1, n_motion // 2))
+                    if has_explicit_grip
+                    else min(_RELAXED_OPEN_RAMP_TICKS, n_motion)
+                )
+                self._ensure_hand_posture(side, "open", ticks=open_ticks)
+                continue
+
+            # Only relax genuinely free walking arms or explicit recovery/home returns.
+            intent = arm_intents.get(side)
+            if intent in ("free", "recover"):
+                self._ensure_hand_posture(
+                    side, "relaxed", ticks=min(_RELAXED_CLOSE_RAMP_TICKS, n_motion)
+                )
+
     def _apply_grip(self, side: str, mode: str) -> None:
         preset = get_dex3_preset(mode, side)
-        if side == "left":
-            self._hand_left_7 = preset
-        else:
-            self._hand_right_7 = preset
+        self._set_hand_target_7(side, preset)
         self._grip_mode[side] = mode
+        postures = getattr(self, "_hand_posture", None)
+        if postures is not None:
+            postures[side] = mode
+        ramps = getattr(self, "_hand_ramps", None)
+        if ramps is not None:
+            ramps[side] = None
         self._last_grip_change_step = self._env.step_count
 
     def _prepare_motion(self, command_dict, observation_id, *, preview=False):
@@ -1127,6 +1280,8 @@ class HarnessSession:
             np.float32
         )  # (T, 6, 7)
 
+        self._plan_relaxed_hand_transitions(command_dict, start_state, traj)
+
         # Build frame -> list of (side, grip_mode)
         sched_by_frame: dict[int, list[tuple[str, str]]] = {}
         for f_idx, side, mode in traj.finger_schedule:
@@ -1171,13 +1326,16 @@ class HarnessSession:
             if step_info["pelvis_z"] < _FALL_PELVIS_Z_M:
                 self._fell = True
                 stop_reason = "fell"
+                self._cancel_hand_ramps()
                 break
             if step_info["budget_exhausted"]:
                 stop_reason = "step_budget_exhausted"
+                self._cancel_hand_ramps()
                 break
 
             if guard and guard(ref_win[0]):
                 stop_reason = "tracking_error"
+                self._cancel_hand_ramps()
                 break
 
             if not self.paused:

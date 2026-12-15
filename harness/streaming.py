@@ -68,6 +68,7 @@ class StreamingMixin:
     def _cancel(self, reason):
         motion = self._active_motion
         self._reason = reason
+        self._cancel_hand_ramps()
         if motion.walking:
             motion.stopping = True
             motion.fingers = []
@@ -95,6 +96,7 @@ class StreamingMixin:
         if info["pelvis_z"] < _FALL_PELVIS_Z_M or self._budget_exhausted():
             self._fell = info["pelvis_z"] < _FALL_PELVIS_Z_M
             self._reason = "fell" if self._fell else "step_budget_exhausted"
+            self._cancel_hand_ramps()
             self._active_motion = None
             return
         if not motion.stopping and self._tracking_lost(window[0]):
@@ -165,7 +167,7 @@ class StreamingMixin:
         prepared = self._prepare_motion(cmd, oid, preview=True)
         if isinstance(prepared, dict):
             return prepared
-        _, traj = prepared
+        start_state, traj = prepared
         if mode == "check":
             return dict(
                 status="ok",
@@ -178,6 +180,9 @@ class StreamingMixin:
             (traj.sparse5_pos_W, traj.sparse5_quat_W), axis=-1
         ).astype(np.float32)
         self._end_idle_segment()
+        if mode == "replace":
+            self._cancel_hand_ramps()
+        self._plan_relaxed_hand_transitions(cmd, start_state, traj)
         self._active_motion = Motion(
             frames, list(traj.finger_schedule), bool(cmd.get("base_move"))
         )

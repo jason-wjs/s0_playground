@@ -1829,7 +1829,7 @@ def _synthesize_motion_pass(
     # Align t=0 quaternion signs directly to start snapshot and enforce fast vectorized sign continuity
     s5_quat_O[0] = _align_quat_sign_row(s5_quat_O[0], start.sparse5_quat_O)
     s5_quat_O = quat_continuity_wxyz(s5_quat_O)
-    return s5_pos_O, s5_quat_O, palm_pos_O_map, palm_quat_O_map, cmd_wrist_wps
+    return s5_pos_O, s5_quat_O, palm_pos_O_map, palm_quat_O_map, cmd_wrist_wps, intents
 
 
 def _check_wrist_reachability(
@@ -2139,6 +2139,7 @@ def compile_command(
                 "max_ankle_speed_mps": 0.0,
                 "num_footsteps": 0,
                 "robot": prof.name,
+                "arm_intents": {"left": "contact", "right": "contact"},
                 "t0_pos_err_m": 0.0,
                 "t0_ori_err_deg": 0.0,
             },
@@ -2221,7 +2222,7 @@ def compile_command(
     max_stretch_iters = 3
 
     for _iter in range(max_stretch_iters + 1):
-        s5_pos_O, s5_quat_O, palm_pos_O, palm_quat_O, cmd_wrist_wps = _synthesize_motion_pass(
+        s5_pos_O, s5_quat_O, palm_pos_O, palm_quat_O, cmd_wrist_wps, arm_intents = _synthesize_motion_pass(
             start,
             cmd,
             prof,
@@ -2390,6 +2391,7 @@ def compile_command(
         "max_ankle_speed_mps": round(speeds["max_ankle_speed_mps"], 4),
         "num_footsteps": len(steps),
         "robot": prof.name,
+        "arm_intents": dict(arm_intents),
         "t0_pos_err_m": t0_pos_err,
         "t0_ori_err_deg": t0_ori_err_deg,
     }

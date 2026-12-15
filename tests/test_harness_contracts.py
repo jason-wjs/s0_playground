@@ -481,12 +481,14 @@ def test_offline_axis_ticks_and_marker_rendering() -> None:
 
 
 def test_offline_dex3_presets_and_task_spec_loader() -> None:
-    for mode in ("open", "closed", "power", "pinch", "lateral"):
+    for mode in ("open", "relaxed", "closed", "power", "pinch", "lateral"):
         ql = get_dex3_preset(mode, "left")
         qr = get_dex3_preset(mode, "right")
         assert ql.shape == (7,) and qr.shape == (7,)
         assert np.allclose(ql, -qr)  # exact sign mirror between left & right Dex3 hands
     assert DEX3_PRESETS["closed"] == DEX3_PRESETS["power"]
+    assert float(get_dex3_preset("relaxed", "left")[1]) > 0.5
+    assert float(get_dex3_preset("relaxed", "left")[2]) > 0.8
 
     empty_spec = load_benchmark_task_spec("EmptyEnv")
     assert empty_spec["env"] == "EmptyEnv" and empty_spec["is_empty"] is True
@@ -4556,6 +4558,269 @@ def test_native_contract_7_multithread_egl_renderer_and_6panel_storyboard(tmp_pa
     p_end = arr[480 + 24 : 720, 640:1280, :]
     assert float(np.mean(np.abs(p_early - p_end))) > 1.5, "Early panel should differ from t_end!"
     assert float(np.mean(np.abs(p_mid - p_end))) > 1.5, "Mid panel should differ from t_end!"
+
+
+def test_offline_relaxed_hand_state_machine(tmp_path: Path) -> None:
+    """Relaxed hand state machine: safe idle/walk, pre-grasp auto-open, strict explicit-grip protection."""
+    sess, env = _make_mock_session(tmp_path / "relaxed_sm", max_steps=2000)
+    sess.ignore_step_budget = True
+    sess.relaxed_idle_hands = True
+    sess._hand_posture = {"left": "relaxed", "right": "relaxed"}
+    sess._hand_ramps = {"left": None, "right": None}
+    sess._hand_left_7 = get_dex3_preset("relaxed", "left")
+    sess._hand_right_7 = get_dex3_preset("relaxed", "right")
+    init_rw_rel = (env.pos_w[3] - env.pos_w[0]).copy()
+    try:
+        # 1. Public grip stays 'open' with exact public hand keys (no extra schema keys)
+        obs0 = sess.observe()
+        assert obs0["hands"]["left"]["grip"] == "open"
+        assert obs0["hands"]["right"]["grip"] == "open"
+        assert set(obs0["hands"]["left"].keys()) == {
+            "palm_pos_O",
+            "palm_normal_O",
+            "fingers_dir_O",
+            "thumb_dir_O",
+            "grip",
+        }
+
+        # 2. Free walk keeps both hands physically relaxed
+        rec_walk = sess.execute(
+            {"base_move": {"target_xy": [0.4, 0.0]}, "duration_s": 2.0},
+            observation_id=obs0["observation_id"],
+        )
+        assert rec_walk["status"] == "ok"
+        assert sess._hand_posture == {"left": "relaxed", "right": "relaxed"}
+        assert np.allclose(sess._hand_left_7, get_dex3_preset("relaxed", "left"))
+        assert np.allclose(sess._hand_right_7, get_dex3_preset("relaxed", "right"))
+
+        # 3. Manipulation reach on right hand smoothly opens right hand while left stays relaxed
+        obs1 = rec_walk["observation"]
+        n_before = len(sess._telemetry["hand_cmd_14"])
+        rec_reach = sess.execute(
+            {
+                "duration_s": 0.8,
+                "hands": {
+                    "right": {
+                        "frame": "O",
+                        "waypoints": [{"pos": [0.35, -0.18, 0.92], "orientation": "inward"}],
+                    }
+                },
+            },
+            observation_id=obs1["observation_id"],
+        )
+        assert rec_reach["status"] == "ok"
+        assert sess._hand_posture == {"left": "relaxed", "right": "open"}
+        assert np.allclose(sess._hand_left_7, get_dex3_preset("relaxed", "left"))
+        assert np.allclose(sess._hand_right_7, get_dex3_preset("open", "right"))
+        # Verify ramp was smooth (intermediate tick strictly between relaxed and open)
+        mid_cmd_r = sess._telemetry["hand_cmd_14"][n_before + 4][7:14]
+        assert 0.1 < float(np.linalg.norm(mid_cmd_r)) < float(
+            np.linalg.norm(get_dex3_preset("relaxed", "right"))
+        )
+
+        # 4. Walking while right arm is raised away from hip preserves open right hand
+        env.pos_w[3] = env.pos_w[0] + np.array([0.35, -0.18, 0.18])
+        obs2 = sess.observe()
+        rec_stepback = sess.execute(
+            {"base_move": {"target_xy": [-0.25, 0.0]}, "duration_s": 2.0},
+            observation_id=obs2["observation_id"],
+        )
+        assert rec_stepback["status"] == "ok"
+        assert sess._hand_posture["right"] == "open"
+        assert sess._hand_posture["left"] == "relaxed"
+
+        # 5. home=True without grip smoothly returns right hand to relaxed
+        obs3 = rec_stepback["observation"]
+        rec_home = sess.execute(
+            {"duration_s": 0.6, "hands": {"right": {"home": True}}},
+            observation_id=obs3["observation_id"],
+        )
+        assert rec_home["status"] == "ok"
+        assert sess._hand_posture["right"] == "relaxed"
+        assert np.allclose(sess._hand_right_7, get_dex3_preset("relaxed", "right"))
+
+        # 6. Explicit grip="open" overrides home=True and stays open
+        obs4 = rec_home["observation"]
+        rec_exp_open = sess.execute(
+            {"duration_s": 0.6, "hands": {"right": {"home": True, "grip": "open", "grip_at": "start"}}},
+            observation_id=obs4["observation_id"],
+        )
+        assert rec_exp_open["status"] == "ok"
+        assert sess._hand_posture["right"] == "open"
+        assert np.allclose(sess._hand_right_7, get_dex3_preset("open", "right"))
+
+        # 6b. Backward and lateral contact-preserving walks never curl an open hand
+        env.pos_w[3] = env.pos_w[0] + init_rw_rel
+        obs_lat = sess.observe()
+        rec_lat = sess.execute(
+            {"base_move": {"target_xy": [0.0, 0.25]}},
+            observation_id=obs_lat["observation_id"],
+        )
+        assert rec_lat["status"] == "ok", rec_lat
+        assert sess._hand_posture["right"] == "open"
+        assert np.allclose(sess._hand_right_7, get_dex3_preset("open", "right"))
+
+        obs_back = rec_lat["observation"]
+        rec_back = sess.execute(
+            {"base_move": {"target_xy": [-0.25, 0.0]}},
+            observation_id=obs_back["observation_id"],
+        )
+        assert rec_back["status"] == "ok", rec_back
+        assert sess._hand_posture["right"] == "open"
+        assert np.allclose(sess._hand_right_7, get_dex3_preset("open", "right"))
+
+        # 7. Forward free walk when arm is near nominal hip pose relaxes open -> relaxed
+        env.pos_w[3] = env.pos_w[0] + init_rw_rel
+        obs5 = sess.observe()
+        rec_walk2 = sess.execute(
+            {"base_move": {"target_xy": [0.3, 0.0]}},
+            observation_id=obs5["observation_id"],
+        )
+        assert rec_walk2["status"] == "ok", rec_walk2
+        assert sess._hand_posture["right"] == "relaxed"
+
+        # 7b. Unfinished ramp records 'transitioning', cancels cleanly in place, and retimes shorter deadlines
+        sess._start_hand_ramp("right", "open", ticks=10)
+        assert sess._hand_posture["right"] == "transitioning"
+        for _ in range(3):
+            sess._advance_hand_ramps()
+        frozen_q7 = sess._hand_right_7.copy()
+        assert 0.05 < float(np.linalg.norm(frozen_q7)) < float(np.linalg.norm(get_dex3_preset("relaxed", "right")))
+        sess._cancel_hand_ramps()
+        assert sess._hand_ramps["right"] is None
+        assert sess._hand_posture["right"] == "transitioning"
+        sess._advance_hand_ramps()
+        assert np.allclose(sess._hand_right_7, frozen_q7)
+        # Retime to finish opening in 4 ticks from frozen_q7
+        sess._ensure_hand_posture("right", "open", ticks=4)
+        assert sess._hand_ramps["right"] is not None and sess._hand_ramps["right"]["total"] == 4
+        for _ in range(4):
+            sess._advance_hand_ramps()
+        assert sess._hand_posture["right"] == "open"
+        assert np.allclose(sess._hand_right_7, get_dex3_preset("open", "right"))
+        # Reset right back to relaxed before deferred grasp test
+        sess._start_hand_ramp("right", "relaxed", ticks=1)
+        assert sess._hand_posture["right"] == "relaxed"
+
+        # 8. Deferred grasp (waypoints + grip="power", grip_at="end") opens before closing to power
+        env.pos_w[3] = env.pos_w[0] + np.array([0.12, -0.20, 0.05])
+        obs6 = sess.observe()
+        n_before_grasp = len(sess._telemetry["hand_cmd_14"])
+        rec_grasp = sess.execute(
+            {
+                "duration_s": 1.2,
+                "hands": {
+                    "right": {
+                        "frame": "O",
+                        "waypoints": [{"pos": [0.35, -0.18, 0.90], "orientation": "inward"}],
+                        "grip": "power",
+                        "grip_at": "end",
+                    }
+                },
+            },
+            observation_id=obs6["observation_id"],
+        )
+        assert rec_grasp["status"] == "ok", rec_grasp
+        mid_grasp_r = sess._telemetry["hand_cmd_14"][n_before_grasp + 15][7:14]
+        assert np.allclose(mid_grasp_r, get_dex3_preset("open", "right"))
+        assert sess._grip_mode["right"] == "power"
+        assert sess._hand_posture["right"] == "power"
+        assert np.allclose(sess._hand_right_7, get_dex3_preset("power", "right"))
+
+        # 9. Active power grasp is strictly protected across walking, home=True, and recover=True
+        obs7 = rec_grasp["observation"]
+        rec_carry = sess.execute(
+            {"base_move": {"target_xy": [0.3, 0.0]}, "duration_s": 2.0, "recover": True},
+            observation_id=obs7["observation_id"],
+        )
+        assert rec_carry["status"] == "ok"
+        assert sess._grip_mode["right"] == "power"
+        assert sess._hand_posture["right"] == "power"
+        assert np.allclose(sess._hand_right_7, get_dex3_preset("power", "right"))
+        assert sess._hand_posture["left"] == "relaxed"
+
+        # 10. Opt-out flag relaxed_idle_hands=False preserves legacy open behavior
+        sess.relaxed_idle_hands = False
+        sess._apply_grip("left", "open")
+        obs8 = sess.observe()
+        rec_legacy = sess.execute(
+            {"base_move": {"target_xy": [0.3, 0.0]}, "duration_s": 2.0},
+            observation_id=obs8["observation_id"],
+        )
+        assert rec_legacy["status"] == "ok"
+        assert sess._hand_posture["left"] == "open"
+        assert np.allclose(sess._hand_left_7, get_dex3_preset("open", "left"))
+    finally:
+        sess.close()
+
+
+@pytest.mark.skipif(not _HAS_LOCOMANILAB, reason="Native LocoManiLab / MuJoCo / ONNX runtime unavailable")
+def test_native_relaxed_hand_walk_and_grasp_transition(tmp_path: Path) -> None:
+    """Native MuJoCo: relaxed hands eliminate walk collisions and open cleanly before grasping."""
+    from harness.session import HarnessSession
+
+    rec_dir = tmp_path / "native_relaxed"
+    sess = HarnessSession("EmptyEnv", rec_dir, paused=True, ignore_step_budget=True)
+    try:
+        obs0 = sess.observe()
+        assert obs0["hands"]["left"]["grip"] == "open"
+        assert obs0["hands"]["right"]["grip"] == "open"
+        assert sess._hand_posture == {"left": "relaxed", "right": "relaxed"}
+        assert np.allclose(sess._hand_left_7, get_dex3_preset("relaxed", "left"))
+        assert np.allclose(sess._hand_right_7, get_dex3_preset("relaxed", "right"))
+
+        # 1. Walk + 90 deg turn: hands remain relaxed with zero self-collision
+        rec_walk = sess.execute(
+            {"base_move": {"target_xy": [0.6, 0.0], "turn_deg": 90.0}, "wait_s": 0.3},
+            observation_id=obs0["observation_id"],
+        )
+        assert rec_walk["status"] == "ok" and rec_walk["fell"] is False
+        assert not any(sess._telemetry["self_collision"]), "Walk with relaxed hands had self-collision"
+        assert rec_walk["cmd_vs_measured"]["pelvis_pos_err_m"] <= 0.08
+
+        # 2. Deferred grasp reach on right hand: opens during approach, closes at end, left stays relaxed
+        n_before = len(sess._telemetry["hand_meas_14"])
+        rec_grasp = sess.execute(
+            {
+                "duration_s": 1.2,
+                "hands": {
+                    "right": {
+                        "frame": "O",
+                        "waypoints": [{"pos": [0.34, -0.16, 0.88], "orientation": "inward"}],
+                        "grip": "closed",
+                        "grip_at": "end",
+                    }
+                },
+                "wait_s": 0.3,
+            },
+            observation_id=rec_walk["observation"]["observation_id"],
+        )
+        assert rec_grasp["status"] == "ok" and rec_grasp["fell"] is False
+        assert rec_grasp["cmd_vs_measured"]["right_palm_err_m"] <= 0.08
+        assert rec_grasp["cmd_vs_measured"]["grip"] == {"left": "open", "right": "closed"}
+        # Right hand physically opened before end-of-motion closure (~t=0.6s = tick +30)
+        mid_meas_r = sess._telemetry["hand_meas_14"][n_before + 30][7:14]
+        assert float(np.max(np.abs(mid_meas_r))) < 0.15, f"Right hand did not open pre-grasp: {mid_meas_r}"
+        # Left hand remained relaxed throughout
+        assert np.allclose(sess._hand_left_7, get_dex3_preset("relaxed", "left"))
+
+        # 3. Explicit release then return home: open -> relaxed smoothly
+        rec_rel = sess.execute(
+            {"duration_s": 0.5, "hands": {"right": {"grip": "open", "grip_at": "start"}}},
+            observation_id=rec_grasp["observation"]["observation_id"],
+        )
+        assert rec_rel["status"] == "ok"
+        assert sess._hand_posture["right"] == "open"
+        rec_home = sess.execute(
+            {"duration_s": 0.8, "hands": {"right": {"home": True}}},
+            observation_id=rec_rel["observation"]["observation_id"],
+        )
+        assert rec_home["status"] == "ok"
+        assert sess._hand_posture["right"] == "relaxed"
+        assert np.allclose(sess._hand_right_7, get_dex3_preset("relaxed", "right"))
+    finally:
+        sess.close()
+
 
 
 

@@ -264,6 +264,11 @@ DEX3_PRESETS: dict[str, dict[str, tuple[float, ...]]] = {
         "left": (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
         "right": (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
     },
+    # Internal natural idle/walking posture: tucked thumb clears the hip while fingers relax.
+    "relaxed": {
+        "left": (0.0, 0.724, 1.05, -0.25, -0.25, -0.25, -0.25),
+        "right": (0.0, -0.724, -1.05, 0.25, 0.25, 0.25, 0.25),
+    },
     "closed": {
         "left": (0.0, 0.724, 1.05, -1.5, -1.5, -1.5, -1.5),
         "right": (0.0, -0.724, -1.05, 1.5, 1.5, 1.5, 1.5),
