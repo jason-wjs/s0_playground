@@ -1,0 +1,327 @@
+"""Build registered commands only, reserve a trial, then run it serially."""
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from .compare import baseline_metrics
+from .job import (
+    DevJob,
+    frozen_job,
+    manifest_records,
+    number,
+    policy_model,
+    safe_id,
+    sha256,
+)
+from .ledger import State, append_event, handoff, locked, reconstruct
+
+COMMANDS = ("train", "export_onnx", "eval_5d", "eval_dex")
+HANDS = {"agibot_a3": "omnihand_std", "unitree_h2": "inspire_rh56", "unitree_g1": "dex3_1"}
+
+
+def guard(job: DevJob, state: State, command: str, mode: str, argv: list[str]) -> None:
+    if command not in COMMANDS or mode not in ("dev", "final"):
+        raise ValueError("Unknown command or mode")
+    if state.running_or_orphaned_trials:
+        raise ValueError("Another trial is running or unresolved")
+    if command == "train":
+        if job.task_type != "optimize":
+            raise ValueError("Training requires an optimization job")
+        if (
+            state.spent_gpu_hours >= job.budget.gpu_hours
+            or state.training_trials_used >= job.budget.max_training_trials
+        ):
+            raise ValueError("Training budget exhausted")
+    if mode == "final":
+        if command not in ("eval_5d", "eval_dex") or "--fast-proxy" in argv:
+            raise ValueError("Final requires full evaluation without --fast-proxy")
+        if state.final_evals_used >= job.budget.max_final_evaluations:
+            raise ValueError("Final evaluation budget exhausted")
+    if command in ("eval_5d", "eval_dex"):
+        if ("--closed-chain" in argv) != job.closed_chain or (
+            job.robot == "agibot_a3" and "--closed-chain" not in argv
+        ):
+            raise ValueError("Wrong --closed-chain setting")
+        if command == "eval_5d":
+            manifests = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "--manifest"]
+            if (
+                manifests != [str(job.manifest(mode))]
+                or "--split" not in argv
+                or argv[argv.index("--split") + 1] != "eval"
+            ):
+                raise ValueError(f"Wrong manifest or split for {mode}")
+        if command == "eval_dex" and ("--clips-dir" not in argv or not job.manifest(mode, synth=True)):
+            raise ValueError("Dex requires a split-specific synthetic manifest")
+        forbidden = "dev" if mode == "final" else "heldout"
+        if any(path in argv for name, path in job.splits.items() if name.startswith((forbidden, "train"))):
+            raise ValueError(f"Forbidden manifest for {mode}")
+
+
+def _train(job, directory, checkpoint, resume, changes):
+    manifest = Path(job.splits["train_manifest"])
+    root, _ = manifest_records(manifest, train=True)
+    argv = [
+        "s0-train",
+        "--robot",
+        job.robot,
+        "--motion-dir",
+        str(root),
+        "--motion-manifest",
+        str(manifest),
+        "--log-dir",
+        str(directory),
+    ]
+    if "iterations" in job.allowed_changes and "iterations" not in changes:
+        raise ValueError("Declare --set iterations explicitly within the approved range")
+    if resume and not checkpoint:
+        raise ValueError("Resume requires a checkpoint")
+    if checkpoint:
+        argv += ["--stage", "2", "--resume" if resume else "--init", str(checkpoint)]
+    else:
+        argv += ["--stage", "1"]
+    for name, value in changes.items():
+        number(value, name)
+        if name not in job.allowed_changes:
+            raise ValueError(f"Unapproved change: {name}")
+        low, high = job.allowed_changes[name]
+        if not low <= value <= high or (name in ("iterations", "seed") and type(value) is not int):
+            raise ValueError(f"Invalid or out-of-range {name}")
+        argv += [f"--{name}", str(value)]
+    return argv
+
+
+def build_commands(
+    job: DevJob,
+    directory: Path,
+    command: str,
+    *,
+    mode="dev",
+    policy=None,
+    checkpoint=None,
+    resume=False,
+    changes=None,
+    fast_proxy=False,
+    with_dex=False,
+):
+    if command not in COMMANDS or ((fast_proxy or with_dex) and command != "eval_5d"):
+        raise ValueError("Invalid command or evaluation flags")
+    if (changes or resume) and command != "train":
+        raise ValueError("--set and --resume are training options")
+    if (policy and command in ("train", "export_onnx")) or (checkpoint and command.startswith("eval_")):
+        raise ValueError("Use --policy for evaluation and --checkpoint for training or export")
+    if checkpoint:
+        checkpoint = Path(checkpoint).resolve(strict=True)
+        if not checkpoint.is_file() or checkpoint.suffix != ".pt":
+            raise ValueError("Expected a .pt checkpoint")
+    if command == "train":
+        return [_train(job, directory, checkpoint, resume, changes or {})]
+    if command == "export_onnx":
+        if not checkpoint:
+            raise ValueError("Export requires --checkpoint")
+        return [
+            ["s0-export-onnx", "--robot", job.robot, "--ckpt", str(checkpoint), "--out", str(directory / "policy.onnx")]
+        ]
+
+    parent = Path(job.parent_policy["yaml_path"])
+    if mode == "final" and not policy:
+        raise ValueError("Final requires a candidate --policy")
+    candidate = Path(policy).resolve() if policy else parent
+    synth = job.manifest(mode, synth=True)
+    if (command == "eval_dex" or with_dex) and not synth:
+        raise ValueError(f"Missing {mode} synthetic manifest")
+    common = ["--robot", job.robot] + (["--closed-chain"] if job.closed_chain else [])
+    bundles = [(candidate, directory)]
+    if mode == "final":
+        bundles = [(parent, directory / "parent"), (candidate, directory / "candidate")]
+    commands = []
+    for bundle, output in bundles:
+        if command == "eval_5d":
+            args = [
+                sys.executable,
+                "scripts/eval_benchmark.py",
+                *common,
+                "--eval-5d",
+                "--checkpoints",
+                str(bundle),
+                "--manifest",
+                str(job.manifest(mode)),
+                "--split",
+                "eval",
+                "--out-dir",
+                str(output),
+            ]
+            if fast_proxy:
+                args += ["--fast-proxy"]
+            if synth:
+                args += ["--synth-dir", str(directory / "synth")]
+            commands.append(args)
+        if command == "eval_dex" or with_dex:
+            commands.append(
+                [
+                    sys.executable,
+                    "s0_bridge/sim2sim/suite_dex_baseline.py",
+                    *common,
+                    "--policy",
+                    str(bundle),
+                    "--hand",
+                    HANDS[job.robot],
+                    "--clips-dir",
+                    str(directory / "synth"),
+                    "--out-json",
+                    str(output / "dex.json"),
+                ]
+            )
+    return commands
+
+
+def _execute(argv, log, timeout, *, on_spawn=None):
+    if timeout <= 0:
+        raise TimeoutError("Wall clock budget exhausted")
+    env = os.environ.copy()
+    if "MUJOCO_GL" not in env and not env.get("DISPLAY"):
+        env["MUJOCO_GL"] = "disabled"
+    with subprocess.Popen(
+        argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env
+    ) as process:
+        if on_spawn is not None:
+            on_spawn(process.pid)
+        try:
+            return process.wait(timeout=timeout)
+        except BaseException:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+            raise
+
+
+def _git(*args):
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+
+def run_trial(
+    run_dir: Path,
+    trial_id: str,
+    command: str,
+    *,
+    hypothesis: str,
+    primary_change: str,
+    parent_trial=None,
+    mode="dev",
+    gpus=1,
+    **options,
+) -> int:
+    job = frozen_job(run_dir)
+    directory = run_dir.resolve() / "trials" / safe_id(trial_id)
+    if type(gpus) is not int or gpus < 1 or not hypothesis.strip() or not primary_change.strip():
+        raise ValueError("Require positive GPU count, hypothesis and primary change")
+    if command != "train":
+        gpus = 0
+    commands = build_commands(job, directory, command, mode=mode, **options)
+    inputs = {}
+    if options.get("checkpoint"):
+        ckpt = Path(options["checkpoint"]).resolve()
+        inputs[str(ckpt)] = sha256(ckpt)
+    if command.startswith("eval_"):
+        bundle = Path(options.get("policy") or job.parent_policy["yaml_path"]).resolve()
+        model = policy_model(bundle, job.robot)
+        inputs = {str(bundle): sha256(bundle), str(model): sha256(model)}
+    with locked(run_dir):
+        state = reconstruct(run_dir, recover=True)
+        if trial_id in state.completed_trials + state.interrupted_trials or directory.exists():
+            raise ValueError(f"Trial already exists: {trial_id}")
+        if parent_trial and parent_trial not in state.completed_trials + state.interrupted_trials:
+            raise ValueError("Unknown parent trial")
+        for argv in commands:
+            guard(job, state, "eval_dex" if "--clips-dir" in argv else command, mode, argv)
+        created = json.loads((run_dir / "preflight.json").read_text())["created"]
+        limit = created + job.budget.wall_clock_hours * 3600 - time.time()
+        if gpus:
+            limit = min(limit, (job.budget.gpu_hours - state.spent_gpu_hours) * 3600 / gpus)
+        if limit <= 0:
+            raise ValueError("Wall clock budget exhausted")
+        metadata = {
+            "trial_id": trial_id,
+            "command": command,
+            "mode": mode,
+            "hypothesis": hypothesis,
+            "parent_trial": parent_trial,
+            "primary_change": primary_change,
+            "gpus": gpus,
+            "argv": commands,
+            "input_hashes": inputs,
+            "git_head": _git("rev-parse", "HEAD"),
+            "git_dirty": bool(_git("status", "--porcelain")),
+        }
+        manifest = job.manifest(mode, synth=True) if command.startswith("eval_") else None
+        if manifest:
+            _, rows = manifest_records(manifest, role="dev" if mode == "dev" else "heldout")
+            if not all(Path(row["path"]).is_file() for row in rows):
+                raise ValueError("Missing synthetic clips")
+        directory.mkdir(parents=True)
+        if manifest:
+            (directory / "synth").mkdir()
+            (directory / "synth" / "heldout_synth_manifest.json").write_text(json.dumps({"clips": rows}))
+            metadata["synth_manifest"] = str(manifest)
+        trial_file = directory / "trial.json"
+        trial_file.write_text(json.dumps(metadata, indent=2))
+        append_event(
+            run_dir,
+            "start",
+            **metadata,
+            pid=os.getpid(),
+            hostname=socket.gethostname(),
+            estimated_gpu_hours=limit * gpus / 3600,
+        )
+    started = time.monotonic()
+    code = None
+    try:
+        with (directory / "output.log").open("wb") as log:
+            for argv in commands:
+                code = None
+                code = _execute(
+                    argv,
+                    log,
+                    limit - (time.monotonic() - started),
+                    on_spawn=lambda pgid: append_event(
+                        run_dir,
+                        "worker",
+                        trial_id=trial_id,
+                        worker_pgid=pgid,
+                        hostname=socket.gethostname(),
+                    ),
+                )
+                if code:
+                    break
+        return code
+    finally:
+        elapsed = time.monotonic() - started
+        usage = {"wall_s": elapsed, "gpu_hours": elapsed * gpus / 3600}
+        baseline = {}
+        if code == 0 and mode == "dev" and job.parent_policy["yaml_path"] in inputs:
+            try:
+                baseline = baseline_metrics(job, directory)
+            except (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError, OverflowError) as exc:
+                metadata["evidence_error"] = str(exc)
+        with locked(run_dir):
+            append_event(
+                run_dir,
+                "interrupted" if code is None else "finish",
+                trial_id=trial_id,
+                exit_code=code,
+                baseline=baseline,
+                **usage,
+            )
+        artifacts = {
+            str(p.relative_to(directory)): sha256(p)
+            for p in sorted(directory.rglob("*"))
+            if p.is_file() and p != trial_file and p.suffix in (".json", ".pt", ".yaml", ".onnx")
+        }
+        trial_file.write_text(
+            json.dumps({**metadata, **usage, "exit_code": code, "artifact_hashes": artifacts}, indent=2)
+        )
+        handoff(run_dir, job)

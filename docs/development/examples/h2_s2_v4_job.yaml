@@ -1,0 +1,43 @@
+job_id: h2_s2_v4
+task_type: optimize
+robot: unitree_h2
+closed_chain: false
+parent_policy:
+  yaml_path: outputs/deploy/unitree_h2_s2_v3/policy_s2.yaml
+  onnx_path: outputs/deploy/unitree_h2_s2_v3/policy_s2.onnx
+  ckpt_path: checkpoints/unitree_h2_s2_v3/last.pt
+splits:
+  train_manifest: data/unitree_h2/train.json
+  dev_manifest: data/unitree_h2/dev.json
+  heldout_manifest: data/unitree_h2/heldout.json
+  dev_synth_manifest: data/unitree_h2/dev_synth.json
+  heldout_synth_manifest: data/unitree_h2/heldout_synth.json
+allowed_changes:
+  iterations: [3000, 15000]
+  w_action_rate: [-0.40, -0.10]
+  rate_ref: [0.0, 0.8]
+  w_body_scale: [0.70, 0.95]
+  w_root_xy_scale: [0.80, 1.80]
+  synth_ratio: [0.12, 0.24]
+  wrist_kernel: [1.2, 2.0]
+  wrist_std: [0.03, 0.05]
+  wrist_ori_kernel: [0.8, 1.6]
+  wrist_ori_std: [0.18, 0.28]
+  wrist_payload_offset: [0.0, 0.12]
+budget:
+  gpu_hours: 6
+  max_training_trials: 3
+  max_final_evaluations: 1
+  wall_clock_hours: 12
+gates:
+  targets:
+    action_rate_rms: 0.5
+  tolerances:
+    lafan1_completion_pct: 1.5
+    mean_completion_pct: 0.5
+    mean_body_pos_err_mm: 1.0
+    latency_20ms_completion_pct: 0
+  floors:
+    agent_synth_completion_pct: 100
+  ceilings:
+    action_rate_rms: 2.8

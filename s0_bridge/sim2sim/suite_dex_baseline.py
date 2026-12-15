@@ -975,6 +975,7 @@ def run_dex_baseline_suite(
     object_payload_kg: float | None = None,
     clip_paths: Sequence[Path] | None = None,
     trace_dir: Path | None = None,
+    policy_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run full M1 Mounted-Hand Baseline Suite (Scenarios A, B, C) and evaluate Dex Gates."""
     obj_kg = hand_spec.default_object_payload_kg if object_payload_kg is None else float(object_payload_kg)
@@ -1023,6 +1024,7 @@ def run_dex_baseline_suite(
     report: dict[str, Any] = {
         "robot": spec.name,
         "closed_chain": bool(evaluator.closed_chain),
+        "policy": str(Path(policy_path).expanduser().resolve()) if policy_path is not None else None,
         "hand": {
             "name": hand_spec.name,
             "display_name": hand_spec.display_name,
@@ -1128,6 +1130,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         object_payload_kg=args.object_payload_kg,
         clip_paths=clips,
         trace_dir=args.trace_dir,
+        policy_path=args.policy,
     )
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
     args.out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")

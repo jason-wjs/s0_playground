@@ -1,0 +1,9 @@
+# Policy experiments
+
+- Start from scratch with Stage 1 when no compatible training state exists. For Stage 2 pass a trusted `last.pt` via `--checkpoint` to initialize weights with `--init`. Use `--resume` only for an interrupted run with the same configuration and complete optimizer state. Use a fresh trial ID and record its parent. ONNX alone cannot resume training.
+- Inspect `s0-train --dry-run` and the expanded engine command in the log. Non-debug defaults are 12,000/6,000 iterations for Stage 1/2. The published runs explicitly use 60,000/15,000. The preset also sets the cosine decay horizon to the iteration count. Keep seed, duration and sampling fixed for matched ablations.
+- Run export parity, then evaluate the actual YAML and ONNX in CPU MuJoCo. Pin the parent path to avoid silently comparing pdcal. Use closed chain for A3. Check 5D subset counts, equal-weight subset means, stillness contacts, latency probes, saturation, collisions and synthetic completion. Keep the strict 26 mm gate even where %H looks favorable.
+- For Dex, inspect A reach/hold, B paired world-frame arrival, C wrench recovery and stance slip, plus envelope clearance in all three. Match the hand spec, payload and exact clip IDs. A smaller object-minus-bare deficit from −15.19 to −4 pp can hide bare arrival falling from 76% to 62%. Reject that candidate despite the improved delta.
+- Protect mean completion within 0.5 pp, LAFAN1 within 1.5 pp, mean body error within 1 mm and bare arrival within 2 pp. Require 100% synthetic completion and the job's loaded arrival floor and action-rate ceiling. H2 dropping from 3.38 to 1.50 rad/s with a 3 pp LAFAN1 loss fails. A secondary gain never replaces a declared target.
+
+If the gates conflict, report the tradeoff and keep the parent. Do not change evaluator thresholds or select a friendlier subset. See [training recipes](../../../s0_train/README.md).

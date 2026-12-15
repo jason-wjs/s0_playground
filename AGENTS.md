@@ -34,3 +34,10 @@ S0_POLICY_YAML=/path/to/unitree_g1_s2_v3/policy_s2.yaml MUJOCO_GL=egl \
 ```
 
 For policy changes, evaluate real exported ONNX bundles in CPU MuJoCo (`scripts/eval_benchmark.py --eval-5d`; pass `--closed-chain` for `agibot_a3`). Never weaken evaluator thresholds or drop held-out subsets to pass a candidate.
+
+## Development Harness
+
+Start with [the workflow](docs/development/workflow.md) and `uv run s0-dev --help`.
+Freeze the job, split manifests, parent bundle and gates before trials.
+Keep evaluators, assets, runtime, teachers and accepted policies unchanged.
+Never tune on held-out data. Local comparisons do not authorize deployment or release.

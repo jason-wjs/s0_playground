@@ -1,0 +1,653 @@
+"""Development harness contracts with tiny manifests and no simulator imports."""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+import yaml
+
+from s0_dev import runner
+from s0_dev.cli import compare_trials
+from s0_dev.compare import compare
+from s0_dev.job import frozen_job, load_job, preflight
+from s0_dev.ledger import State, append_event, handoff, reconstruct
+
+ROOT = Path(__file__).resolve().parents[1]
+DELTA = "paired_delta_obj_vs_bare_arrival_25mm_pp"
+
+
+def dump(path, obj):
+    path.write_text(json.dumps(obj))
+    return path
+
+
+def setup_job(tmp_path, robot="unitree_h2"):
+    name = "a3" if robot == "agibot_a3" else "h2"
+    example = ROOT / f"docs/development/examples/{name}_s2_v4_job.yaml"
+    raw = yaml.safe_load(example.read_text())
+    for key, path in raw["parent_policy"].items():
+        dest = tmp_path / Path(path).name
+        dest.write_text(yaml.safe_dump({"robot": robot, "model_path": "policy_s2.onnx"}))
+        raw["parent_policy"][key] = str(dest)
+    for key in raw["splits"]:
+        clip = tmp_path / f"{key}.npz"
+        clip.touch()
+        rows = [{"motion": clip.name, "source_group": key, "sha256": key, "subset": "lafan1"}]
+        if key == "train_manifest":
+            data = {"train": rows, "eval": []}
+        elif key == "dev_manifest":
+            data = {"train": [], "eval": {"clips": rows}}
+        elif key == "heldout_manifest":
+            data = rows
+        else:
+            data = {"clips": rows}
+        raw["splits"][key] = str(dump(tmp_path / f"{key}.json", data))
+    return dump(tmp_path / "input.yaml", raw)
+
+
+@pytest.fixture
+def run(tmp_path):
+    directory = preflight(setup_job(tmp_path), tmp_path / "run")
+    return directory, frozen_job(directory)
+
+
+def _full_5d_gates(passed=True):
+    return {
+        "completion_pct": passed,
+        "lafan1_completion_pct": passed,
+        "mean_body_pos_err_mm": passed,
+        "stillness_slip_mm_s": passed,
+        "latency_20ms_completion_pct": passed,
+        "torque_sat_pct": passed,
+        "self_collision_pct": passed,
+        "all_passed": passed,
+    }
+
+
+def _full_dex_gates(passed=True):
+    return {
+        "hand_empty_completed": True,
+        "hand_obj_completed": True,
+        "hand_empty_z_droop_le_5mm": passed,
+        "hand_obj_z_droop_le_8mm": True,
+        "hand_empty_ori_le_1_5deg": True,
+        "hand_empty_jitter_le_3mm": True,
+        "paired_runs_valid_and_completed": True,
+        "paired_arrival_hand_vs_bare_ok": True,
+        "paired_arrival_obj_vs_bare_ok": passed,
+        "wrench_hand_empty_100pct": True,
+        "wrench_hand_empty_recovery_le_10mm": True,
+        "wrench_hand_empty_slip_le_5mm": True,
+        "wrench_hand_obj_100pct": True,
+        "wrench_hand_obj_recovery_le_12mm": True,
+        "wrench_hand_obj_slip_le_5mm": True,
+        "hand_envelope_self_coll_0pct": passed,
+        "all_passed": passed,
+    }
+
+
+def benchmark(job, rate=3.38, *, mode="dev", checkpoint=None):
+    ckpt = checkpoint or job.parent_policy["yaml_path"]
+    row = {
+        "robot": job.robot,
+        "checkpoint": str(ckpt),
+        "backend": "mujoco_sim2sim" + ("_closed_chain" if job.closed_chain else ""),
+        "mean_completion_pct": 96.2,
+        "mean_body_pos_err_mm": 25.0,
+        "action_rate_rms": rate,
+        "hf_action_energy_pct": 1.0,
+        "per_subset": {"lafan1": {"num_clips": 1, "completion_pct": 88.8, "body_pos_err_mm": 24}},
+        "tier1_stillness_slip_mm_s": 0.82,
+        "torque_sat_pct": 0.49,
+        "self_collision_pct": 0.1,
+        "latency_sweep": {"20ms": {"completion_pct": 87.5, "effective_ms": 20}},
+        "agent_synth": {"n_clips": 1, "completion_pct": 100, "kp_pos_err_mm": 6.8},
+        "hard_gates": _full_5d_gates(True),
+    }
+    return {
+        "robot": job.robot,
+        "closed_chain": job.closed_chain,
+        "eval_5d": True,
+        "fast_proxy": False,
+        "manifest": str(job.manifest(mode)),
+        "split": "eval",
+        "checkpoints": [row],
+    }
+
+
+def dex(bare, obj, passed=True, policy="candidate_a3.yaml"):
+    mounted = ("hand_empty", "hand_plus_obj")
+    reach = {
+        "completed": True,
+        "palm_z_droop_max_abs_mm": 4.0,
+        "wrist_ori_err_deg": 1.2,
+        "palm_jitter_p2p_mm": 2,
+        "hand_envelope_coll_pct": 0,
+    }
+    wrench = {
+        "completion_pct": 100,
+        "mean_recovery_palm_err_mm": 6,
+        "max_stance_foot_slip_mm": 1,
+        "mean_hand_envelope_coll_pct": 0,
+    }
+    conditions = {
+        key: {
+            "num_clips": 1,
+            "per_clip": [{"name": "dev_synth_manifest"}],
+            "completion_pct": 100,
+            "on_time_arrival_25mm_pct": obj if key == "hand_plus_obj" else bare,
+            "mean_world_palm_err_mm": 15.0,
+            "mean_hand_envelope_coll_pct": 0,
+        }
+        for key in ("bare_wrist", *mounted)
+    }
+    return {
+        "robot": "agibot_a3",
+        "closed_chain": True,
+        "policy": str(policy) if policy is not None else None,
+        "hand": {"name": "omnihand_std", "spec_sha256": "abc"},
+        "object_payload_kg": 0.5,
+        "scenario_a_reach_hold": dict.fromkeys(mounted, reach),
+        "scenario_c_wrench": dict.fromkeys(mounted, wrench),
+        "dex_gates": _full_dex_gates(passed),
+        "scenario_b_paired_arrival": {
+            "conditions": conditions,
+            DELTA: round(obj - bare, 2),
+            "paired_delta_hand_vs_bare_arrival_25mm_pp": 0,
+        },
+    }
+
+
+@pytest.mark.parametrize("field", ["path", "capture_id", "sha256", "source_group"])
+def test_overlap_blocked(tmp_path, field):
+    source = setup_job(tmp_path)
+    job = load_job(source)
+    path = Path(job.splits["heldout_manifest"])
+    record = json.loads(path.read_text())[0]
+    record[field] = "sub/../train_manifest.npz" if field == "path" else "TRAIN_MANIFEST"
+    if field == "capture_id":
+        train = Path(job.splits["train_manifest"])
+        data = json.loads(train.read_text())
+        data["train"][0]["source_capture"] = "train_manifest"
+        dump(train, data)
+    dump(path, [record])
+    with pytest.raises(ValueError, match="overlap"):
+        preflight(source, tmp_path / "run")
+    assert not (tmp_path / "run").exists()
+
+
+def test_frozen_inputs_and_missing_clips(tmp_path):
+    source = setup_job(tmp_path)
+    clip = tmp_path / "dev_manifest.npz"
+    clip.unlink()
+    with pytest.raises(FileNotFoundError):
+        preflight(source, tmp_path / "run")
+    clip.touch()
+    directory = preflight(source, tmp_path / "run")
+    with pytest.raises(FileExistsError):
+        preflight(source, directory)
+    Path(load_job(source).splits["dev_manifest"]).write_text("[]")
+    with pytest.raises(ValueError, match="input changed"):
+        frozen_job(directory)
+    (directory / "job.yaml").write_text("")
+    with pytest.raises(ValueError, match="snapshot"):
+        frozen_job(directory)
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [("gpu_hours", 0), ("wall_clock_hours", -1), ("max_training_trials", 1.5), ("max_final_evaluations", False)],
+)
+def test_budget_schema(tmp_path, key, value):
+    path = setup_job(tmp_path)
+    raw = json.loads(path.read_text())
+    raw["budget"][key] = value
+    with pytest.raises(ValueError):
+        load_job(dump(path, raw))
+
+
+def test_a3_closed_chain_and_anti_example(tmp_path):
+    path = setup_job(tmp_path, "agibot_a3")
+    job = load_job(path)
+    for command in ("eval_5d", "eval_dex"):
+        argv = runner.build_commands(job, tmp_path, command)[0]
+        argv.remove("--closed-chain")
+        with pytest.raises(ValueError, match="closed-chain"):
+            runner.guard(job, State(), command, "dev", argv)
+    a = dump(tmp_path / "parent.json", benchmark(job, 1.96))
+    b = dump(tmp_path / "candidate.json", benchmark(job, 1.95, checkpoint=tmp_path / "cand_s2.yaml"))
+    left = dump(tmp_path / "parent_dex.json", dex(76, 60.81, False, policy=job.parent_policy["yaml_path"]))
+    right = dump(tmp_path / "candidate_dex.json", dex(62, 58, policy=tmp_path / "cand_s2.yaml"))
+    result = compare(job, a, b, parent_dex=left, candidate_dex=right)
+    assert result["verdict"] == "REJECT"
+    assert result["improvements"][DELTA] == 11.19
+    assert any("bare_wrist" in r for r in result["reasons"])
+    assert any("hand_plus_obj" in r for r in result["reasons"])
+    dump(right, dex(76, 72, policy=tmp_path / "cand_s2.yaml"))
+    assert compare(job, a, b, parent_dex=left, candidate_dex=right)["verdict"] == "PASS"
+    dump(right, dex(76, 72, policy=None))
+    assert compare(job, a, b, parent_dex=left, candidate_dex=right)["verdict"] == "INSUFFICIENT_EVIDENCE"
+    dump(right, dex(76, 72, policy=job.parent_policy["yaml_path"]))
+    assert compare(job, a, b, parent_dex=left, candidate_dex=right)["verdict"] == "INSUFFICIENT_EVIDENCE"
+    dump(right, dex(76, 72, False, policy=tmp_path / "cand_s2.yaml"))
+    assert compare(job, a, b, parent_dex=left, candidate_dex=right)["verdict"] == "REJECT"
+    dump(right, {**dex(76, 72, policy=tmp_path / "cand_s2.yaml"), "closed_chain": False})
+    assert compare(job, a, b, parent_dex=left, candidate_dex=right)["verdict"] == "INSUFFICIENT_EVIDENCE"
+    with pytest.raises(ValueError, match="closed_chain"):
+        load_job(dump(path, {**json.loads(path.read_text()), "closed_chain": False}))
+
+
+def test_h2_anti_example_and_verdict_order(run):
+    directory, job = run
+    parent = dump(directory / "p", benchmark(job))
+    candidate = benchmark(job, 1.50, checkpoint=directory / "cand_s2.yaml")
+    row = candidate["checkpoints"][0]
+    row["per_subset"]["lafan1"]["completion_pct"] -= 3.0
+
+    def verdict():
+        return compare(job, parent, dump(directory / "c", candidate))["verdict"]
+
+    assert verdict() == "REJECT"
+    row["per_subset"]["lafan1"]["completion_pct"] = 87.3
+    assert verdict() == "PASS"
+    row["agent_synth"]["completion_pct"] = 99.9
+    assert verdict() == "REJECT"
+    row["agent_synth"]["completion_pct"] = 100
+    row["mean_body_pos_err_mm"] += 1.01
+    assert verdict() == "REJECT"
+    row["mean_body_pos_err_mm"] = 25
+    row["mean_completion_pct"] -= 0.51
+    assert verdict() == "REJECT"
+    row["mean_completion_pct"] = 96.2
+    row["action_rate_rms"] = 2.81
+    assert verdict() == "REJECT"
+    row["action_rate_rms"] = 2.8
+    job = replace(job, gates={"targets": {"action_rate_rms": 1.0}})
+    assert verdict() == "KEEP_PARENT"
+    row["hard_gates"] = _full_5d_gates(False)
+    assert verdict() == "REJECT"
+    row["action_rate_rms"] = float("nan")
+    assert verdict() == "INSUFFICIENT_EVIDENCE"
+    del row["action_rate_rms"]
+    assert verdict() == "INSUFFICIENT_EVIDENCE"
+
+
+@pytest.mark.parametrize("bad", ["manifest", "split", "closed_chain", "fast_proxy", "robot", "counts", "parent", "same_ckpt", "summary_gate"])
+def test_final_integrity(run, bad):
+    directory, job = run
+    a = benchmark(job, mode="final")
+    b = benchmark(job, 1.5, mode="final", checkpoint=directory / "cand_s2.yaml")
+    if bad == "counts":
+        b["checkpoints"][0]["per_subset"]["lafan1"]["num_clips"] = 0
+    elif bad == "parent":
+        a["checkpoints"][0]["checkpoint"] = "pdcal.yaml"
+    elif bad == "same_ckpt":
+        b["checkpoints"][0]["checkpoint"] = job.parent_policy["yaml_path"]
+    elif bad == "summary_gate":
+        b["checkpoints"][0]["hard_gates"] = {"all_passed": True}
+    else:
+        b[bad] = {
+            "manifest": str(job.manifest("dev")),
+            "split": "train",
+            "closed_chain": True,
+            "fast_proxy": True,
+            "robot": "agibot_a3",
+        }[bad]
+    result = compare(job, dump(directory / "a", a), dump(directory / "b", b), final=True)
+    assert result["verdict"] == "INSUFFICIENT_EVIDENCE"
+
+
+def test_launch_guards(run):
+    directory, job = run
+    args = runner.build_commands(job, directory, "eval_5d")[0]
+    args[args.index("--manifest") + 1] = str(job.manifest("final"))
+    with pytest.raises(ValueError, match="manifest"):
+        runner.guard(job, State(), "eval_5d", "dev", args)
+    with pytest.raises(ValueError, match="fast-proxy"):
+        runner.guard(job, State(), "eval_5d", "final", args + ["--fast-proxy"])
+    with pytest.raises(ValueError, match="budget"):
+        runner.guard(job, State(final_evals_used=1), "eval_5d", "final", args)
+    for state in [State(spent_gpu_hours=6), State(training_trials_used=3)]:
+        with pytest.raises(ValueError, match="budget"):
+            runner.guard(job, state, "train", "dev", [])
+    for change in ({"robot": 2}, {"iterations": 20000}, {"rate_ref": "shell"}, {"w_action_rate": 0.1}, {"wrist_payload_offset": -0.05}):
+        with pytest.raises(ValueError):
+            runner.build_commands(job, directory, "train", changes={"iterations": 3000, **change})
+    argv = runner.build_commands(
+        job, directory, "train", changes={"iterations": 3000, "w_action_rate": -0.25, "wrist_payload_offset": 0.1}
+    )[0]
+    assert argv[0] == "s0-train" and job.splits["train_manifest"] in argv
+    assert "--w_action_rate" in argv and "-0.25" in argv
+    assert "--wrist_payload_offset" in argv and "0.1" in argv
+
+
+def test_recovery_charges_elapsed_not_full_budget_and_blocks_foreign_host(run):
+    directory, job = run
+    append_event(
+        directory,
+        "start",
+        trial_id="dead_local",
+        hostname=socket.gethostname(),
+        pid=99999999,
+        gpus=2,
+        estimated_gpu_hours=4.0,
+        time=time.time() - 180,
+        command="train",
+        mode="dev",
+        hypothesis="dead",
+    )
+    state = handoff(directory, job)
+    assert state == reconstruct(directory) == handoff(directory, job)
+    assert state.training_trials_used == 1
+    assert 0.08 <= state.spent_gpu_hours <= 0.20  # ~3 min * 2 GPUs ≈ 0.10 GPU-h (NOT entire 4.0 GPU-h!)
+    assert state.interrupted_trials == ["dead_local"] and not state.running_or_orphaned_trials
+    with pytest.raises(ValueError, match="already exists"):
+        runner.run_trial(
+            directory, "dead_local", "train", hypothesis="retry", primary_change="rate", changes={"iterations": 3000}
+        )
+    # Foreign host pending trial MUST stay orphaned/unresolved and block new launches!
+    append_event(
+        directory,
+        "start",
+        trial_id="remote_unknown",
+        hostname="other-host",
+        pid=12345,
+        gpus=2,
+        estimated_gpu_hours=1.0,
+        time=time.time() - 60,
+        command="train",
+        mode="dev",
+        hypothesis="remote",
+    )
+    remote_state = handoff(directory, job)
+    assert remote_state.running_or_orphaned_trials == ["remote_unknown"]
+    with pytest.raises(ValueError, match="running or unresolved"):
+        runner.guard(job, remote_state, "train", "dev", [])
+
+
+def test_orphan_worker_pgid_blocks_recovery_until_exited(run):
+    directory, job = run
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"], start_new_session=True)
+    try:
+        append_event(
+            directory,
+            "start",
+            trial_id="orphan_gpu",
+            hostname=socket.gethostname(),
+            pid=99999999,  # dead supervisor
+            gpus=1,
+            estimated_gpu_hours=1.0,
+            time=time.time() - 5,
+            command="train",
+            mode="dev",
+            hypothesis="orphan worker",
+        )
+        append_event(
+            directory,
+            "worker",
+            trial_id="orphan_gpu",
+            worker_pgid=proc.pid,
+            hostname=socket.gethostname(),
+        )
+        state = handoff(directory, job)
+        assert state.running_or_orphaned_trials == ["orphan_gpu"]
+        assert "orphan_gpu" not in state.interrupted_trials
+        with pytest.raises(ValueError, match="running or unresolved"):
+            runner.guard(job, state, "train", "dev", [])
+    finally:
+        proc.kill()
+        proc.wait()
+    recovered = handoff(directory, job)
+    assert recovered.running_or_orphaned_trials == []
+    assert recovered.interrupted_trials == ["orphan_gpu"]
+
+
+def test_split_role_and_mirror_capture_isolation(tmp_path):
+    # 1. Dev manifest declaring split='heldout' must fail preflight.
+    c1 = tmp_path / "case1"
+    c1.mkdir()
+    source = setup_job(c1)
+    job = load_job(source)
+    dev_path = Path(job.splits["dev_manifest"])
+    clip = c1 / "dev_manifest.npz"
+    dump(dev_path, {"split": "heldout", "clips": [{"motion": clip.name, "source_group": "dev_unique"}]})
+    with pytest.raises(ValueError, match="Wrong declared split"):
+        preflight(source, c1 / "run")
+
+    # 2. Mirror ancestry: walk.bvh in train vs walk_M.bvh in heldout must fail preflight.
+    c2 = tmp_path / "case2"
+    c2.mkdir()
+    source2 = setup_job(c2)
+    job2 = load_job(source2)
+    t_path = Path(job2.splits["train_manifest"])
+    h_path = Path(job2.splits["heldout_manifest"])
+    t_data = json.loads(t_path.read_text())
+    t_data["train"][0]["source_motion"] = "lafan1/walk.bvh"
+    dump(t_path, t_data)
+    h_data = json.loads(h_path.read_text())
+    h_data[0]["source_motion"] = "lafan1/walk_M.bvh"
+    dump(h_path, h_data)
+    with pytest.raises(ValueError, match="overlap"):
+        preflight(source2, c2 / "run")
+
+    # 3. Ambiguous multi-split manifest carrying both val and heldout must fail preflight.
+    c3 = tmp_path / "case3"
+    c3.mkdir()
+    source3 = setup_job(c3)
+    job3 = load_job(source3)
+    dev3 = Path(job3.splits["dev_manifest"])
+    clip3 = c3 / "dev_manifest.npz"
+    dump(dev3, {"val": [{"motion": clip3.name}], "heldout": [{"motion": clip3.name}]})
+    with pytest.raises(ValueError, match="Ambiguous multi-split"):
+        preflight(source3, c3 / "run")
+
+    # 4. Path-only manifest (no metadata fields) with walk.npz vs walk_M.npz must fail preflight.
+    c4 = tmp_path / "case4"
+    c4.mkdir()
+    source4 = setup_job(c4)
+    job4 = load_job(source4)
+    (c4 / "walk.npz").touch()
+    (c4 / "walk_M.npz").touch()
+    dump(Path(job4.splits["train_manifest"]), {"train": ["walk.npz"]})
+    dump(Path(job4.splits["heldout_manifest"]), ["walk_M.npz"])
+    with pytest.raises(ValueError, match="overlap"):
+        preflight(source4, c4 / "run")
+
+    # 5. Direct subset dict in conflicting split, top-level dev+clips, and nested clips+subsets must all fail preflight.
+    for idx, payload in enumerate(
+        (
+            {"val": ["dev_manifest.npz"], "heldout": {"lafan1": ["dev_manifest.npz"]}},
+            {"dev": ["dev_manifest.npz"], "clips": ["dev_manifest.npz"]},
+            {"eval": {"clips": ["dev_manifest.npz"], "subsets": {"lafan1": ["dev_manifest.npz"]}}},
+        ),
+        start=5,
+    ):
+        ci = tmp_path / f"case{idx}"
+        ci.mkdir()
+        src = setup_job(ci)
+        jb = load_job(src)
+        dump(Path(jb.splits["dev_manifest"]), payload)
+        with pytest.raises(ValueError, match="Ambiguous"):
+            preflight(src, ci / "run")
+
+
+def test_launch_accounting_and_final_handoff(run, monkeypatch):
+    directory, job = run
+    cand_yaml = directory.parent / "cand_s2.yaml"
+    cand_yaml.write_text(Path(job.parent_policy["yaml_path"]).read_text())
+    calls = []
+
+    def execute(argv, log, timeout, *, on_spawn=None):
+        if on_spawn:
+            on_spawn(os.getpid())
+        assert reconstruct(directory).running_or_orphaned_trials == ["pair"]
+        assert timeout > 0
+        calls.append(argv)
+        assert str(job.manifest("final")) in argv
+        output = Path(argv[argv.index("--out-dir") + 1])
+        output.mkdir()
+        ckpt = job.parent_policy["yaml_path"] if output.name == "parent" else cand_yaml
+        dump(output / "benchmark.json", benchmark(job, 3.38 if output.name == "parent" else 1.5, mode="final", checkpoint=ckpt))
+        return 0
+
+    monkeypatch.setattr(runner, "_execute", execute)
+    kwargs = {
+        "mode": "final",
+        "hypothesis": "less jitter",
+        "primary_change": "rate_ref",
+        "policy": cand_yaml,
+    }
+    assert runner.run_trial(directory, "pair", "eval_5d", **kwargs) == 0
+    assert len(calls) == 2
+    with pytest.raises(ValueError, match="already exists"):
+        runner.run_trial(directory, "pair", "eval_5d", **kwargs)
+    with pytest.raises(ValueError, match="budget"):
+        runner.run_trial(directory, "again", "eval_5d", **kwargs)
+    report = compare_trials(directory, "pair", None, True)
+    assert report["verdict"] == "PASS"
+    assert (directory / "compare_report.md").is_file()
+    assert json.loads((directory / "compare_report.json").read_text()) == report
+    state = reconstruct(directory)
+    assert state.completed_trials == ["pair"] and state.final_evals_used == 1
+    assert state.best_candidate == "pair" and state.baseline["action_rate_rms"] == 3.38
+    (directory / "decision.md").unlink()
+    assert handoff(directory, job) == state
+    assert "less jitter" in (directory / "decision.md").read_text()
+    (directory / "trials/pair/candidate/benchmark.json").write_text("{}")
+    assert compare_trials(directory, "pair", None, True)["verdict"] == "INSUFFICIENT_EVIDENCE"
+
+
+def test_imports_without_training_or_simulators():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import s0_dev.cli
+for package in ('torch', 'mujoco', 'onnxruntime', 's0_train', 's0_bridge', 'harness'):
+    assert package not in sys.modules
+""",
+        ],
+        check=True,
+    )
+
+
+def test_failed_training_and_live_lock(run, monkeypatch):
+    directory, job = run
+    ckpt = job.parent_policy["ckpt_path"]
+    kwargs = {
+        "hypothesis": "reduce jitter",
+        "primary_change": "rate_ref",
+        "changes": {"iterations": 3000, "rate_ref": 0.1},
+        "checkpoint": ckpt,
+    }
+
+    def fail(argv, log, timeout, *, on_spawn=None):
+        assert "--init" in argv and ckpt in argv
+        with pytest.raises(ValueError, match="running"):
+            runner.run_trial(directory, "second", "train", **kwargs)
+        log.write(b"failure")
+        return 2
+
+    monkeypatch.setattr(runner, "_execute", fail)
+    assert runner.run_trial(directory, "first", "train", **kwargs) == 2
+    state = reconstruct(directory)
+    assert state.spent_gpu_hours > 0 and state.training_trials_used == 1
+    trial = directory / "trials/first"
+    record = json.loads((trial / "trial.json").read_text())
+    assert record["exit_code"] == 2 and record["gpu_hours"] == state.spent_gpu_hours
+    assert (trial / "output.log").read_bytes() == b"failure"
+    assert not (directory / "trials/second").exists()
+    argv = runner.build_commands(job, directory, "export_onnx", checkpoint=ckpt)[0]
+    assert argv[0] == "s0-export-onnx" and str(directory / "policy.onnx") in argv
+
+
+def test_managed_dex_pair_and_input_integrity(tmp_path, monkeypatch):
+    directory = preflight(setup_job(tmp_path, "agibot_a3"), tmp_path / "run")
+    job = frozen_job(directory)
+    candidate = tmp_path / "candidate.yaml"
+    candidate.write_text(Path(job.parent_policy["yaml_path"]).read_text())
+    calls = []
+
+    def evaluate(argv, log, timeout, *, on_spawn=None):
+        calls.append(argv)
+        assert "--closed-chain" in argv
+        synth = Path(argv[argv.index("--clips-dir" if "--policy" in argv else "--synth-dir") + 1])
+        row = json.loads((synth / "heldout_synth_manifest.json").read_text())["clips"][0]
+        assert Path(row["path"]).stem == "dev_synth_manifest"
+        if "--policy" in argv:
+            pol = argv[argv.index("--policy") + 1]
+            dump(Path(argv[argv.index("--out-json") + 1]), dex(76, 72 if str(candidate) in argv else 60.81, policy=pol))
+        else:
+            report = benchmark(job, 1.95, checkpoint=argv[argv.index("--checkpoints") + 1])
+            dump(Path(argv[argv.index("--out-dir") + 1]) / "benchmark.json", report)
+        return 0
+
+    monkeypatch.setattr(runner, "_execute", evaluate)
+    for trial, policy in (("baseline", None), ("new", candidate)):
+        runner.run_trial(
+            directory,
+            trial,
+            "eval_5d",
+            policy=policy,
+            with_dex=True,
+            hypothesis="improve paired arrival",
+            primary_change="synth_ratio",
+        )
+        if trial == "baseline":
+            assert reconstruct(directory).baseline[DELTA] == -15.19
+    assert len(calls) == 4
+    assert compare_trials(directory, "new", "baseline", False)["verdict"] == "PASS"
+    candidate.write_text("changed")
+    assert compare_trials(directory, "new", "baseline", False)["verdict"] == "INSUFFICIENT_EVIDENCE"
+    assert reconstruct(directory).best_candidate is None
+
+
+def test_cli_preflight_status_and_refused_final(tmp_path):
+    source = setup_job(tmp_path)
+    directory = tmp_path / "run"
+    cmd = [sys.executable, "-m", "s0_dev.cli"]
+    subprocess.run([*cmd, "preflight", source, "--run-dir", directory], check=True)
+    result = subprocess.run(
+        [
+            *cmd,
+            "run",
+            directory,
+            "proxy",
+            "eval_5d",
+            "--mode",
+            "final",
+            "--fast-proxy",
+            "--policy",
+            tmp_path / "policy_s2.yaml",
+            "--hypothesis",
+            "screen",
+            "--primary-change",
+            "policy",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0 and "--fast-proxy" in result.stderr
+    assert not (directory / "trials").exists()
+    state = json.loads(subprocess.check_output([*cmd, "status", directory]))
+    assert state["final_evals_used"] == 0
+
+
+def test_missing_final_or_synthetic_evidence(run):
+    directory, job = run
+    args = runner.build_commands(job, directory, "eval_5d")[0]
+    with pytest.raises(ValueError, match="manifest"):
+        runner.guard(job, State(), "eval_5d", "final", args)
+    candidate = benchmark(job, 1.50)
+    del candidate["checkpoints"][0]["agent_synth"]
+    result = compare(job, dump(directory / "p", benchmark(job)), dump(directory / "c", candidate))
+    assert result["verdict"] == "INSUFFICIENT_EVIDENCE"
