@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -309,6 +310,9 @@ def manifest_records(path: Path, train: bool = False, *, role: str | None = None
     if not isinstance(data, list) or not data:
         raise ValueError(f"Missing or empty split in {path}")
     records = []
+    root_str = str(root)
+    parent_str = str(path.parent.resolve())
+    large = len(data) > 2048
     for item in data:
         row = {"path": item} if isinstance(item, str) else item
         if not isinstance(row, dict) or not (row.get("path") or row.get("motion")):
@@ -316,11 +320,20 @@ def manifest_records(path: Path, train: bool = False, *, role: str | None = None
         raw = row.get("path") or row["motion"]
         if not isinstance(raw, str) or not raw.strip():
             raise ValueError(f"Invalid clip path in {path}")
-        clip = Path(raw).expanduser()
-        resolved = root / clip
-        if not resolved.exists():
-            resolved = path.parent / clip
-        records.append({**row, "path": str(resolved.resolve())})
+        expanded = os.path.expanduser(raw)
+        if large:
+            resolved_str = (
+                os.path.normpath(expanded)
+                if os.path.isabs(expanded)
+                else os.path.normpath(os.path.join(root_str, expanded))
+            )
+            records.append({**row, "path": resolved_str})
+        else:
+            clip = Path(expanded)
+            resolved = root / clip
+            if not resolved.exists():
+                resolved = Path(parent_str) / clip
+            records.append({**row, "path": str(resolved.resolve())})
     return root, records
 
 
@@ -357,12 +370,12 @@ def check_split_isolation(splits: dict[str, str]) -> dict[str, str]:
             all_paths.append(row["path"])
     if len(all_paths) > 256:
         with ThreadPoolExecutor(max_workers=32) as pool:
-            for p, ok in zip(all_paths, pool.map(lambda s: Path(s).is_file(), all_paths, chunksize=64)):
+            for p, ok in zip(all_paths, pool.map(os.path.isfile, all_paths, chunksize=256)):
                 if not ok:
                     raise FileNotFoundError(p)
     else:
         for p in all_paths:
-            if not Path(p).is_file():
+            if not os.path.isfile(p):
                 raise FileNotFoundError(p)
     return hashes
 
