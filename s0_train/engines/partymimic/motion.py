@@ -671,6 +671,14 @@ def _resample_clip_np(
     )
 
 
+def _stat_token(fp: str) -> str:
+    try:
+        st = os.stat(fp)
+        return f"{st.st_size}|{st.st_mtime_ns}"
+    except OSError:
+        return "missing"
+
+
 def _cache_fingerprint(
     files: Sequence[str],
     formats: Sequence[str | None],
@@ -682,12 +690,14 @@ def _cache_fingerprint(
     h = hashlib.sha256()
     h.update(f"v={CACHE_VERSION}|dt={CONTROL_DT}|robot={robot_name}|J={list(joint_names or [])}|n={len(files)}\n".encode())
     hashes = file_hashes if file_hashes is not None else [None] * len(files)
-    for fp, fm, fhash in zip(files, formats, hashes):
-        try:
-            st = os.stat(fp)
-            stat_tok = f"{st.st_size}|{st.st_mtime_ns}"
-        except OSError:
-            stat_tok = "missing"
+    if len(files) >= 4096:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=32) as pool:
+            stat_toks = list(pool.map(_stat_token, files, chunksize=512))
+    else:
+        stat_toks = [_stat_token(fp) for fp in files]
+    for fp, fm, fhash, stat_tok in zip(files, formats, hashes, stat_toks):
         h.update(f"{fp}|{fm or ''}|{stat_tok}|sha256:{fhash or ''}\n".encode())
     return h.hexdigest()
 
