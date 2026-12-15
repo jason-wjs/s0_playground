@@ -53,6 +53,7 @@ from s0_data.agent_synth.dsl import (
 
 from .core.locomotion import Locomotion, synthesize_locomotion
 from .core.upper_body import (
+    clear_free_wrist,
     reach_bounds_z,
     resolve_arm_intent,
     wrist_reach_limit,
@@ -1816,6 +1817,15 @@ def _synthesize_motion_pass(
                     wp_k, _ = palm_to_wrist_pose(pp_k_O, pq_k_O, p_loc, q_loc)
                 wp_records.append((k - 1, tk, wp_k))
             cmd_wrist_wps[side] = wp_records
+
+        if intent in ("free", "recover"):
+            # Correct after blending in the measured pose, without displacing
+            # the initial snapshot or the exact home endpoint.
+            fade = min_jerk(times / 0.25)
+            if intent == "recover":
+                fade *= min_jerk((motion_dur_s - times) / 0.25)
+            clear_free_wrist(prof, side, pel_pos, yaw_arr, wp_arr, wq_arr, fade)
+            pp_arr, pq_arr = wrist_to_palm_pose(wp_arr, wq_arr, p_loc, q_loc)
 
         palm_pos_O_map[side] = pp_arr
         palm_quat_O_map[side] = pq_arr

@@ -50,6 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Subset of families ({', '.join(FAMILIES)}) or explicit family:stage specs.",
     )
+    parser.add_argument("--dev-fraction", type=float, default=0.0, help="Fraction reserved for development.")
     parser.add_argument(
         "--heldout-fraction",
         type=float,
@@ -90,6 +91,8 @@ def _dispatch_roto_solver(args: argparse.Namespace) -> None:
         str(int(args.workers)),
         "--heldout-fraction",
         str(float(args.heldout_fraction)),
+        "--dev-fraction",
+        str(float(args.dev_fraction)),
     ]
 
     if has_explicit_stage:

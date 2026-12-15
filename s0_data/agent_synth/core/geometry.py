@@ -1,7 +1,6 @@
 """Sparse5 frame and quaternion operations (scalar first)."""
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 
 def quat_normalize_wxyz(q: np.ndarray) -> np.ndarray:
@@ -43,6 +42,8 @@ def quat_conj_wxyz(q: np.ndarray) -> np.ndarray:
 
 
 def quat_from_euler_xyz(euler: np.ndarray) -> np.ndarray:
+    from scipy.spatial.transform import Rotation
+
     e = np.asarray(euler, dtype=np.float64)
     shape = e.shape[:-1]
     xyzw = Rotation.from_euler("xyz", e.reshape(-1, 3), degrees=False).as_quat()

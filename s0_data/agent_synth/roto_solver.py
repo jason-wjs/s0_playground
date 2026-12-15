@@ -11,11 +11,11 @@ Features:
   foot slots placed directly on the sole plane so ``roto``'s Huber ground-contact rows automatically
   pin stance feet with zero slip).
 - Enforces hard physical feasibility (finite qpos, ``self_collision_mm <= 1.0``,
-  ``floor_penetration_mm <= 2.0``).
+  ``floor_penetration_mm <= 2.0``, zero mounted palm-envelope collisions).
 - Saves standard ``roto_npz`` clips readable by ``MotionLib.load_clip_arrays(..., fmt="roto_npz")``
   and ``fmt="auto"`` with zero schema changes.
 - Supports multi-worker CPU parallelism (``--workers``), atomic writes, resumability, and emits
-  ``train_synth_manifest.json`` + ``heldout_synth_manifest.json``.
+  train, optional dev and heldout manifests plus per-family solve counts.
 """
 
 from __future__ import annotations
@@ -36,7 +36,6 @@ for _env_key in BLAS_THREAD_ENV_VARS:
 
 import argparse
 import concurrent.futures
-import hashlib
 import json
 import math
 import multiprocessing
@@ -46,7 +45,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 # Ensure repo root is importable when executed directly inside third_party/roto/.venv/bin/python
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -62,6 +61,9 @@ from roto.retarget.problem import Problem, Robot, Source, load_robot
 from roto.retarget.qa import STANCE_HEEL, STANCE_TOE, clip_qa
 from roto.retarget.solver import solve
 
+from s0_data.agent_synth.core.palm import load_palm_envelope, quat_matrices
+from s0_data.agent_synth.core.palm_audit import palm_clearance_m
+from s0_data.agent_synth.core.splits import assign_split, deterministic_job_seed
 from s0_data.agent_synth.dsl import (
     FAMILIES,
     FAMILY_STAGES,
@@ -91,34 +93,13 @@ MAX_FLOOR_PENETRATION_MM = 2.0
 SLOT_RADIUS_M = 0.06
 
 
-def assign_split(clip_idx: int, heldout_fraction: float) -> Literal["train", "heldout"]:
-    """Deterministic, extension-invariant split rule.
-
-    Growing ``num_clips_per_type`` NEVER moves an existing clip between ``train`` and ``heldout``:
-    - clip_idx == 0 is always ``train`` (unless heldout_fraction >= 1.0).
-    - clip_idx % stride == 1 is ``heldout`` where ``stride = max(2, round(1 / heldout_fraction))``.
-    """
-    frac = float(heldout_fraction)
-    if frac <= 0.0:
-        return "train"
-    if frac >= 1.0:
-        return "heldout"
-    stride = max(2, int(round(1.0 / frac)))
-    return "heldout" if (int(clip_idx) % stride == 1) else "train"
-
-
-def deterministic_job_seed(base_seed: int, tag: str, clip_idx: int) -> int:
-    """Stable per-job seed independent of ``num_clips_per_type`` or family ordering."""
-    payload = f"{int(base_seed)}:{tag}:{int(clip_idx)}".encode("utf-8")
-    return int.from_bytes(hashlib.sha256(payload).digest()[:4], "little") & 0x7FFFFFFF
-
 # Energy-matched 18-slot sparse5 weights + 2 soft elbow anti-nullspace hints (prevents 7-DoF arm swivel drift)
 _BODY_POINT_COSTS: tuple[float, ...] = (150.0, 120.0, 160.0, 160.0, 250.0, 250.0)
 _BODY_NORMAL_COSTS: tuple[float, ...] = (1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
 _ELBOW_HINT_POINT_COST: float = 6.0
 
 
-def default_sqp_config() -> SqpConfig:
+def default_sqp_config(*, max_iter: int = 50) -> SqpConfig:
     """Default SqpConfig calibrated for 18-slot 6D sparse5 tracking at 30 Hz."""
     return SqpConfig(
         w_point=1.0,
@@ -134,7 +115,7 @@ def default_sqp_config() -> SqpConfig:
         contact_delta=0.003,
         coll_margin=0.01,
         w_coll=1e4,
-        max_iter=50,
+        max_iter=max_iter,
     )
 
 
@@ -198,6 +179,8 @@ class RobotRotoContext:
     profile: MorphologyProfile
     roto_robot: Robot
     model: mujoco.MjModel
+    audit_model: mujoco.MjModel
+    audit_qadr: np.ndarray
     standing_qpos: np.ndarray  # (nq,) grounded default_joint_pos
     nominal_pose: NominalPose
     slot_body_names: np.ndarray  # (K,) str (18 sparse5 + 2 elbow hints)
@@ -213,6 +196,19 @@ class RobotRotoContext:
     heel_local: np.ndarray  # (2, 3) left/right heel local pos on foot body
     hinge_names: tuple[str, ...]
     hinge_qadr: np.ndarray
+
+
+def _training_mjcf(robot: str) -> Path:
+    if robot != "unitree_g1":
+        return REPO_ROOT / "s0_assets" / robot / "mjcf" / "train.xml"
+    # G1 is shipped by mjlab in the main environment. Read only the XML
+    # and meshes, without importing the training stack in the roto process.
+    if "S0_G1_XML" in os.environ:
+        return Path(os.environ["S0_G1_XML"])
+    matches = list(REPO_ROOT.glob(".venv/lib/python*/site-packages/mjlab/asset_zoo/robots/unitree_g1/xmls/g1.xml"))
+    if len(matches) != 1:
+        raise FileNotFoundError("Set S0_G1_XML to the main environment's mjlab G1_XML for clearance replay")
+    return matches[0]
 
 
 def build_robot_context(robot: str, ground_margin: float = 0.001) -> RobotRotoContext:
@@ -388,12 +384,18 @@ def build_robot_context(robot: str, ground_margin: float = 0.001) -> RobotRotoCo
     hinge_jids, _, hinge_qadr = roto.kin.hinges(model)
     hinge_names = tuple(model.joint(int(j)).name for j in hinge_jids)
 
+    audit_model = mujoco.MjModel.from_xml_path(str(_training_mjcf(canon)))
+    # Match MotionLib's name-based subset from 31 hinges to the locked-neck 29.
+    joint_qadr = [int(model.joint(audit_model.joint(j).name).qposadr[0]) for j in range(1, audit_model.njnt)]
+    audit_qadr = np.array([*range(7), *joint_qadr])
     return RobotRotoContext(
         robot_name=canon,
         roto_arg=roto_arg,
         profile=prof,
         roto_robot=roto_robot,
         model=model,
+        audit_model=audit_model,
+        audit_qadr=audit_qadr,
         standing_qpos=q_stand,
         nominal_pose=nominal_pose,
         slot_body_names=np.asarray(body_names_list, dtype=str),
@@ -417,32 +419,6 @@ def build_robot_context(robot: str, ground_margin: float = 0.001) -> RobotRotoCo
 # ---------------------------------------------------------------------------
 
 
-def _quats_to_mats_wxyz(quats: np.ndarray) -> np.ndarray:
-    """Convert (..., 4) wxyz unit quaternions to (..., 3, 3) rotation matrices."""
-    q = quat_normalize_wxyz(quats)
-    w, x, y, z = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
-    xx, yy, zz = x * x, y * y, z * z
-    xy, xz, yz = x * y, x * z, y * z
-    wx, wy, wz = w * x, w * y, w * z
-    m00 = 1.0 - 2.0 * (yy + zz)
-    m01 = 2.0 * (xy - wz)
-    m02 = 2.0 * (xz + wy)
-    m10 = 2.0 * (xy + wz)
-    m11 = 1.0 - 2.0 * (xx + zz)
-    m12 = 2.0 * (yz - wx)
-    m20 = 2.0 * (xz - wy)
-    m21 = 2.0 * (yz + wx)
-    m22 = 1.0 - 2.0 * (xx + yy)
-    return np.stack(
-        [
-            np.stack([m00, m01, m02], axis=-1),
-            np.stack([m10, m11, m12], axis=-1),
-            np.stack([m20, m21, m22], axis=-1),
-        ],
-        axis=-2,
-    )
-
-
 def build_problem_from_track(
     track: RobotTaskTrack,
     ctx: RobotRotoContext,
@@ -450,7 +426,7 @@ def build_problem_from_track(
     """Build a 18-slot 6D ``roto.retarget.problem.Problem`` and QA ``Source`` from a ``RobotTaskTrack``."""
     pos = np.asarray(track.sparse5_pos, dtype=np.float64)  # (T, 6, 3)
     quat = np.asarray(track.sparse5_quat, dtype=np.float64)  # (T, 6, 4)
-    rot = _quats_to_mats_wxyz(quat)  # (T, 6, 3, 3)
+    rot = quat_matrices(quat)  # (T, 6, 3, 3)
 
     b_idx = ctx.slot_sparse5_idx  # (18,)
     n_s5 = len(b_idx)
@@ -531,7 +507,7 @@ def build_problem_from_track(
 
 
 def compute_feasibility(
-    model: mujoco.MjModel,
+    ctx: RobotRotoContext,
     qpos: np.ndarray,
     fps: float,
     qa: Mapping[str, Any],
@@ -539,6 +515,7 @@ def compute_feasibility(
     heel: np.ndarray,
     reason: str,
 ) -> dict[str, Any]:
+    model = ctx.model
     q = np.asarray(qpos, dtype=np.float64)
     _, dofs, qadr = roto.kin.hinges(model)
     qj = q[:, qadr]
@@ -566,9 +543,20 @@ def compute_feasibility(
     floor_pen_mm = float(qa["pen_max_mm"])
     stationary = bool(reason == "stationary")
     finite_ok = bool(np.isfinite(q).all() and math.isfinite(self_col_mm) and math.isfinite(floor_pen_mm))
+    # Replay the actual float32 archive values. Gate on the unrounded
+    # distances, including sub-0.005 mm penetrations that display as -0.00.
+    palm_min_mm = palm_coll_pct = None
+    if finite_ok and t_len:
+        replay = q[:, ctx.audit_qadr].astype(np.float32)
+        gaps = palm_clearance_m(ctx.audit_model, ctx.profile, replay)
+        palm_min_mm = float(gaps.min() * 1000.0)
+        palm_coll_pct = float(100.0 * np.mean(gaps < 0.0))
     feasible = bool(
         stationary
         and finite_ok
+        and palm_min_mm is not None
+        and palm_min_mm >= 0.0
+        and palm_coll_pct == 0.0
         and self_col_mm <= MAX_SELF_COLLISION_MM
         and floor_pen_mm <= MAX_FLOOR_PENETRATION_MM
     )
@@ -582,6 +570,8 @@ def compute_feasibility(
     return {
         "feasible": feasible,
         "stationary": stationary,
+        "palm_envelope_min_clearance_mm": palm_min_mm,
+        "palm_envelope_coll_pct": palm_coll_pct,
         "self_collision_mm": self_col_mm,
         "floor_penetration_mm": floor_pen_mm,
         "max_vel_ratio": max_vel_ratio,
@@ -609,11 +599,14 @@ def solve_track(
 ) -> dict[str, Any]:
     """Solve one ``RobotTaskTrack`` with ``roto`` whole-trajectory SQP and return arrays + QA/feasibility."""
     t0 = time.perf_counter()
-    sqp_cfg = default_sqp_config() if cfg is None else cfg
+    # H2's long door arcs can require more than 50 iterations to reach
+    # stationarity. Preserve explicit caller budgets and all QA thresholds.
+    long_arc = ctx.robot_name == "unitree_h2" and "hinge_arc_open" in track.stages
+    sqp_cfg = default_sqp_config(max_iter=90 if long_arc else 50) if cfg is None else cfg
     problem, src, qa_slots = build_problem_from_track(track, ctx)
     q, info = solve(problem, sqp_cfg)
     qa = clip_qa(q, info, src, ctx.model, qa_slots, FLOOR)
-    feas = compute_feasibility(ctx.model, q, float(info["fps"]), qa, src.toe, src.heel, str(info["reason"]))
+    feas = compute_feasibility(ctx, q, float(info["fps"]), qa, src.toe, src.heel, str(info["reason"]))
     elapsed = time.perf_counter() - t0
 
     q_f32 = np.asarray(q, dtype=np.float32)
@@ -632,6 +625,7 @@ def solve_track(
             "subset": "agent_synth",
             "split": str(split),
             "robot": ctx.robot_name,
+            "hand": load_palm_envelope(ctx.robot_name).name,
             "roto_robot": ctx.roto_arg,
             "scene_id": scene_id,
             "family": track.family,
@@ -784,7 +778,7 @@ def _try_resume_clip(
     expected_requested_seed: int,
     expected_fps: float,
     expected_split: str,
-    expected_nq: int,
+    ctx: RobotRotoContext,
 ) -> dict[str, Any] | None:
     if not out_path.is_file():
         return None
@@ -793,7 +787,9 @@ def _try_resume_clip(
             if not {"qpos", "fps", "joint_names", "s0_meta"}.issubset(set(z.files)):
                 return None
             qpos = z["qpos"]
-            if qpos.ndim != 2 or len(qpos) == 0 or qpos.shape[1] != expected_nq or not np.isfinite(qpos).all():
+            if qpos.ndim != 2 or len(qpos) == 0 or qpos.shape[1] != ctx.model.nq or not np.isfinite(qpos).all():
+                return None
+            if tuple(z["joint_names"].tolist()) != ctx.hinge_names:
                 return None
             fps_arr = float(np.asarray(z["fps"]).reshape(-1)[0])
             if not math.isfinite(fps_arr) or abs(fps_arr - float(expected_fps)) > 1e-3:
@@ -817,6 +813,12 @@ def _try_resume_clip(
             return None
         feas = meta.get("feasibility", {})
         if not isinstance(feas, dict) or not (feas.get("feasible") is True and feas.get("stationary") is True):
+            return None
+        if meta.get("hand") != load_palm_envelope(expected_robot).name or feas.get("palm_envelope_coll_pct") != 0.0:
+            return None
+        # A cached archive can outlive a hand profile or MJCF revision.
+        gaps = palm_clearance_m(ctx.audit_model, ctx.profile, qpos[:, ctx.audit_qadr])
+        if gaps.min() < 0 or not math.isclose(1000 * gaps.min(), feas["palm_envelope_min_clearance_mm"], abs_tol=1e-6):
             return None
         return {
             "status": "ok",
@@ -856,7 +858,7 @@ def _worker_run_one(job: tuple[str, str, str, int, str, str, float, bool]) -> di
             expected_requested_seed=req_seed,
             expected_fps=fps,
             expected_split=split,
-            expected_nq=int(ctx.model.nq),
+            ctx=ctx,
         )
         if resumed is not None:
             return resumed
@@ -884,8 +886,9 @@ def generate_dataset(
     workers: int = 1,
     overwrite: bool = False,
     heldout_fraction: float = 0.15,
+    dev_fraction: float = 0.0,
 ) -> dict[str, Any]:
-    """Generate a full synthetic dataset for ``robot`` under disjoint ``train/`` & ``heldout/`` dirs.
+    """Generate a full synthetic dataset for ``robot`` with disjoint train, optional dev and heldout splits.
 
     ``stage_requests`` optionally supplies explicit ``(family, stage, tag)`` items (used when exact
     stage generation is requested, e.g., legacy ``--clip-types`` mapping).
@@ -893,11 +896,54 @@ def generate_dataset(
     canon = canonical_robot_name(robot)
     out_dir = output_dir.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    report_path = out_dir / "generation_report.json"
+    if not overwrite and report_path.is_file():
+        prev = json.loads(report_path.read_text(encoding="utf-8"))
+        prev_h = prev.get("heldout_fraction")
+        prev_d = prev.get("dev_fraction")
+        prev_s = prev.get("seed")
+        if (
+            (prev_h is not None and not math.isclose(float(prev_h), float(heldout_fraction), abs_tol=1e-9))
+            or (prev_d is not None and not math.isclose(float(prev_d), float(dev_fraction), abs_tol=1e-9))
+            or (prev_s is not None and int(prev_s) != int(seed))
+        ):
+            raise ValueError(
+                f"Incompatible split/seed configuration on resume in {out_dir}: "
+                f"existing (heldout={prev_h}, dev={prev_d}, seed={prev_s}) vs "
+                f"requested (heldout={heldout_fraction}, dev={dev_fraction}, seed={seed}); "
+                "pass --overwrite or use a fresh --output-dir."
+            )
 
     # Build deduplicated deterministic job plan with extension-invariant split assignment
     jobs: list[tuple[str, str, str, int, str, str, float, bool]] = []
     seen_keys: set[tuple[str, str, int]] = set()
     seen_paths: set[str] = set()
+    reserved_seeds: dict[int, str] = {}
+    retry_span = 3  # max_retries=2 -> attempts 0, 1, 2 with step 10007
+
+    def _reserve_disjoint_seed(initial_seed: int, split_name: str) -> int:
+        cand = int(initial_seed) & 0x7FFFFFFF
+        while True:
+            retry_seeds = [cand + attempt * 10007 for attempt in range(retry_span)]
+            if all(reserved_seeds.get(s, split_name) == split_name for s in retry_seeds):
+                for s in retry_seeds:
+                    reserved_seeds[s] = split_name
+                return cand
+            cand = (cand + 1000003) & 0x7FFFFFFF
+
+    def _check_cross_split_stale_file(fam_name: str, clip_name: str, target_split: str) -> None:
+        for other_split in ("train", "dev", "heldout"):
+            if other_split == target_split:
+                continue
+            stale = out_dir / other_split / fam_name / clip_name
+            if stale.exists():
+                if overwrite:
+                    stale.unlink()
+                else:
+                    raise ValueError(
+                        f"Stale cross-split clip {stale} conflicts with target split {target_split!r}; "
+                        "pass --overwrite or use a fresh --output-dir."
+                    )
 
     if stage_requests is not None:
         for fam, stage, tag in stage_requests:
@@ -910,9 +956,10 @@ def generate_dataset(
                 if key in seen_keys:
                     continue
                 seen_keys.add(key)
-                split = assign_split(idx, heldout_fraction)
-                req_seed = deterministic_job_seed(int(seed), f"{fam}:{tag}", idx)
+                split = assign_split(idx, heldout_fraction, dev_fraction)
+                req_seed = _reserve_disjoint_seed(deterministic_job_seed(int(seed), f"{fam}:{tag}", idx), split)
                 clip_name = f"synth_{canon}_{tag}_{idx:04d}.npz"
+                _check_cross_split_stale_file(fam, clip_name, split)
                 clip_path = out_dir / split / fam / clip_name
                 if str(clip_path) in seen_paths:
                     raise RuntimeError(f"Duplicate output clip path detected: {clip_path}")
@@ -933,9 +980,10 @@ def generate_dataset(
                 if key in seen_keys:
                     continue
                 seen_keys.add(key)
-                split = assign_split(idx, heldout_fraction)
-                req_seed = deterministic_job_seed(int(seed), fam, idx)
+                split = assign_split(idx, heldout_fraction, dev_fraction)
+                req_seed = _reserve_disjoint_seed(deterministic_job_seed(int(seed), fam, idx), split)
                 clip_name = f"synth_{canon}_{fam}_{idx:04d}.npz"
+                _check_cross_split_stale_file(fam, clip_name, split)
                 clip_path = out_dir / split / fam / clip_name
                 if str(clip_path) in seen_paths:
                     raise RuntimeError(f"Duplicate output clip path detected: {clip_path}")
@@ -965,8 +1013,16 @@ def generate_dataset(
     ok_recs = [r for r in results if r["status"] == "ok"]
     rej_recs = [r for r in results if r["status"] != "ok"]
 
-    train_clips: list[dict[str, Any]] = []
-    heldout_clips: list[dict[str, Any]] = []
+    clips: dict[str, list[dict[str, Any]]] = {"train": [], "heldout": []}
+    # Clear stale dev entries when resuming a directory with dev disabled.
+    if dev_fraction > 0 or (out_dir / "dev_synth_manifest.json").is_file():
+        clips["dev"] = []
+    seed_splits: dict[int, str] = {}
+    for rec in results:
+        for key in ("requested_seed", "solve_seed"):
+            if key in rec and seed_splits.setdefault(rec[key], rec["split"]) != rec["split"]:
+                raise ValueError(f"Cross-split seed collision for {rec[key]}")
+
     for r in sorted(ok_recs, key=lambda rec: rec["path"]):
         rel = str(Path(r["path"]).relative_to(out_dir))
         entry = {
@@ -978,47 +1034,50 @@ def generate_dataset(
             "stages": r["stages"],
             "scene_id": r["scene_id"],
             "name": r["stem"],
+            "requested_seed": r["requested_seed"],
+            "solve_seed": r["solve_seed"],
             "frames": r["frames"],
             "fps": r["fps"],
         }
-        if r["split"] == "heldout":
-            heldout_clips.append(entry)
-        else:
-            train_clips.append(entry)
+        clips[r["split"]].append(entry)
 
-    train_manifest = {
-        "version": GENERATOR_VERSION,
-        "split": "train",
-        "robot": canon,
-        "format": "roto_npz",
-        "data_root": str(out_dir),
-        "clips": train_clips,
-    }
-    heldout_manifest = {
-        "version": GENERATOR_VERSION,
-        "split": "eval",
-        "robot": canon,
-        "format": "roto_npz",
-        "data_root": str(out_dir),
-        "clips": heldout_clips,
-    }
-    _atomic_write_json(out_dir / "train_synth_manifest.json", train_manifest)
-    _atomic_write_json(out_dir / "heldout_synth_manifest.json", heldout_manifest)
+    for split, entries in clips.items():
+        manifest = {
+            "version": GENERATOR_VERSION,
+            "split": "eval" if split == "heldout" else split,
+            "robot": canon,
+            "format": "roto_npz",
+            "data_root": str(out_dir),
+            "clips": entries,
+        }
+        _atomic_write_json(out_dir / f"{split}_synth_manifest.json", manifest)
 
+    per_family = {}
+    for rec in results:
+        counts = per_family.setdefault(rec["family"], {"requested": 0, "solved": 0})
+        counts["requested"] += 1
+        counts["solved"] += int(rec["status"] == "ok")
     summary = {
         "generator_version": GENERATOR_VERSION,
         "robot": canon,
         "output_dir": str(out_dir),
         "fps": float(fps),
+        "seed": int(seed),
+        "heldout_fraction": heldout_fraction,
+        "dev_fraction": dev_fraction,
         "requested": len(jobs),
+        "solved": len(ok_recs),
         "ok": len(ok_recs),
         "rejected": len(rej_recs),
-        "train_clips": len(train_clips),
-        "heldout_clips": len(heldout_clips),
+        "train_clips": len(clips["train"]),
+        "dev_clips": len(clips.get("dev", [])),
+        "heldout_clips": len(clips["heldout"]),
+        "per_family": per_family,
         "wall_seconds": round(wall_total, 2),
         "records": results,
     }
     _atomic_write_json(out_dir / "synth_summary.json", summary)
+    _atomic_write_json(out_dir / "generation_report.json", summary)
     return summary
 
 
@@ -1050,6 +1109,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fps", type=float, default=30.0, help="Target solve FPS (default: 30.0).")
     p.add_argument("--workers", type=int, default=1, help="Parallel CPU worker processes (default: 1).")
     p.add_argument("--overwrite", action="store_true", help="Re-solve and overwrite existing clips.")
+    p.add_argument("--dev-fraction", type=float, default=0.0, help="Fraction reserved for development.")
     p.add_argument(
         "--heldout-fraction",
         type=float,
@@ -1088,10 +1148,11 @@ def main(argv: list[str] | None = None) -> None:
         workers=args.workers,
         overwrite=args.overwrite,
         heldout_fraction=args.heldout_fraction,
+        dev_fraction=args.dev_fraction,
     )
     print(
         f"[agent_synth 3.0] robot={summary['robot']} ok={summary['ok']}/{summary['requested']} "
-        f"rejected={summary['rejected']} train={summary['train_clips']} heldout={summary['heldout_clips']} "
+        f"rejected={summary['rejected']} train={summary['train_clips']} dev={summary['dev_clips']} heldout={summary['heldout_clips']} "
         f"wall={summary['wall_seconds']:.2f}s -> {summary['output_dir']}"
     )
     if summary["ok"] == 0 and summary["requested"] > 0:

@@ -32,7 +32,13 @@ from .core.geometry import (
     rot_z_2d,
 )
 from .core.locomotion import synthesize_locomotion
-from .core.upper_body import reach_bounds_z, shoulder_offset_in_torso, wrist_reach_limit
+from .core.upper_body import (
+    clear_free_wrist,
+    palm_body_gaps,
+    reach_bounds_z,
+    shoulder_offset_in_torso,
+    wrist_reach_limit,
+)
 
 # ---------------------------------------------------------------------------
 # Public constants
@@ -619,6 +625,10 @@ def _make_carry_box_spec(
     # Gentle inward wrist orientation relative to nominal wrist pose (safe for H2 ±0.58 rad wrist pitch!)
     local_quat_l = quat_mul_wxyz(quat_from_euler_xyz(np.array([0.0, -0.18, -0.15])), nom.quat[2])
     local_quat_r = quat_mul_wxyz(quat_from_euler_xyz(np.array([0.0, -0.18, +0.15])), nom.quat[3])
+    # Reserve depth for both palms before constructing pick, place and carry paths.
+    for side, offset, quat in (("left", local_pos_l, local_quat_l), ("right", local_pos_r, local_quat_r)):
+        front, _ = palm_body_gaps(prof, side, np.zeros(3), 0.0, carry_rel + offset, quat)
+        carry_rel[0] += max(0.0, -front)
     return (bx, by, bz), mass, local_pos_l, local_pos_r, local_quat_l, local_quat_r, carry_rel
 
 
@@ -881,7 +891,12 @@ def _stage_crouch_pick_place(
     pick_rel[2] = float(carry_rel[2] - 0.82 * drop)
     if floor:
         # Grasp a floor-standing container by handles near its upper rim.
-        box_size = (*box_size[:2], max(.38 * z0, z0 - prof.arm_reach_m))
+        # H2's long thighs and downward-facing palms require a higher
+        # rim farther in front of the bent knee during the bottom hold.
+        tall_rim = prof.name == "unitree_h2"
+        min_height = (0.65 if tall_rim else 0.38) * z0
+        box_size = (*box_size[:2], max(min_height, z0 - prof.arm_reach_m))
+        pick_rel[0] += (0.16 if tall_rim else 0.08) * prof.arm_reach_m
         pick_rel[2] = .5 * box_size[2] - z0
         lp_l[2] = lp_r[2] = .45 * box_size[2]
         carry_rel[2] -= lp_l[2]
@@ -1022,6 +1037,14 @@ def _stage_crouch_pick_place(
 
     lw_pos = (1.0 - grasp_alpha[:, None]) * lw_nom + grasp_alpha[:, None] * lw_grasp
     rw_pos = (1.0 - grasp_alpha[:, None]) * rw_nom + grasp_alpha[:, None] * rw_grasp
+
+    if floor:
+        # As the thighs fold forward, reach around them before closing in
+        # on the handles. The detour vanishes at both ends of the approach.
+        out = 0.14 * prof.arm_reach_m * np.sin(np.pi * grasp_alpha) ** 2
+        lateral = rot_z_2d(yaw, np.column_stack((np.zeros(t_len), out)))
+        lw_pos[:, :2] += lateral
+        rw_pos[:, :2] -= lateral
 
     lw_e = np.zeros((t_len, 3), dtype=np.float64)
     rw_e = np.zeros((t_len, 3), dtype=np.float64)
@@ -1262,6 +1285,10 @@ def _stage_lift_and_hold(
     high_rel = carry_rel.copy()
     high_rel[2] = carry_rel[2] + 0.28 * prof.arm_reach_m
     crouch_drop = float(rng.uniform(0.14, 0.22) * z0)
+    if prof.name == "unitree_h2":
+        # Align the low handles with the crouched resting wrist. Reaching
+        # below this with the outboard approach straightens H2's elbows.
+        low_rel[2] = nom.pos[2, 2] - z0 - crouch_drop
 
     if compact:
         marks = [0.0, 0.25, 1.15, 2.25, 3.35, 4.25, 4.95]
@@ -1424,6 +1451,9 @@ def _stage_linear_slide_pull_push(
     pel_disp = (s5_pos[:, 0, :2] - state.pelvis_xy[None, :]) @ fwd  # <= 0 when stepping back
     if pushing:
         pel_disp, pull_dist = -pel_disp, -pull_dist
+    else:
+        # Limit arm retraction relative to the actual backward step.
+        pull_dist = min(pull_dist, -float(pel_disp.min()) + 0.20 * reach)
     min_disp = min(float(pel_disp.min()), -1e-4)
     slide_u = np.clip(pel_disp / min_disp, 0.0, 1.0)  # 0 closed -> 1 open -> 0 closed
 
@@ -1453,6 +1483,12 @@ def _stage_linear_slide_pull_push(
     lq_l = quat_mul_wxyz(quat_from_euler_xyz(np.array([0.0, -0.20, 0.0])), nom.quat[2])
     lq_r = quat_mul_wxyz(quat_from_euler_xyz(np.array([0.0, -0.20, 0.0])), nom.quat[3])
 
+    # Move the entire rail forward by the worst deficit over the stroke.
+    for side, lp, lq in (("left", lp_l, lq_l), ("right", lp_r, lq_r)):
+        front, _ = palm_body_gaps(
+            prof, side, s5_pos[:, 0], yaw, obj_pos + rot_z_2d(yaw, lp), quat_mul_wxyz(obj_quat, lq)
+        )
+        obj_pos[:, :2] += max(0.0, -front.min()) * fwd
     lw_grasp = obj_pos + quat_rotate_vec(obj_quat, np.broadcast_to(lp_l, (t_len, 3)))
     rw_grasp = obj_pos + quat_rotate_vec(obj_quat, np.broadcast_to(lp_r, (t_len, 3)))
 
@@ -1582,6 +1618,21 @@ def _stage_hinge_arc_open(
 
     hand_grasp = obj_pos + quat_rotate_vec(obj_quat, np.broadcast_to(lp, (t_len, 3)))
     hand_grasp_quat = quat_continuity_wxyz(quat_mul_wxyz(obj_quat, np.broadcast_to(lq, (t_len, 4))))
+    # Translate the fixed hinge once. Pull in front of the body, or pass
+    # alongside the open door. Account for the changing pelvis heading.
+    heading = 2.0 * np.arctan2(s5_quat[:, 0, 3], s5_quat[:, 0, 0])
+    front, lateral = palm_body_gaps(prof, door_side, s5_pos[:, 0], heading, hand_grasp, hand_grasp_quat)
+    gap = lateral if passing else front
+    distance = max(0.0, -np.min(gap[grasp_active] / np.cos(heading[grasp_active] - yaw)))
+    direction = np.array([0.0, hinge_sign]) if passing else np.array([1.0, 0.0])
+    shift = rot_z_2d(yaw, distance * direction)
+    obj_pos[:, :2] += shift
+    hand_grasp[:, :2] += shift
+    # A deep forward offset may put a low handle outside the reach sphere.
+    # Raise the hinge and handle together, keeping the opening arc horizontal.
+    shoulder = s5_pos[:, 1] + quat_rotate_vec(s5_quat[:, 1], shoulder_offset_in_torso(prof, door_side))
+    low, _ = reach_bounds_z(hand_grasp[:, :2], shoulder, 0.97 * wrist_reach_limit(prof))
+    hand_grasp[:, 2] = obj_pos[:, 2] = max(handle_z, low[grasp_active].max())
     s5_pos[:, hand_idx] = (1.0 - grasp_alpha[:, None]) * s5_pos[:, hand_idx] + grasp_alpha[:, None] * hand_grasp
 
     # Blend smoothly between free hand quat and exact rigid grasp quat (exact during grasp_alpha == 1)
@@ -1646,6 +1697,52 @@ def _stage_wrist_operation(
         obj_q = quat_from_euler_xyz(rpy)
         local_q = quat_normalize_wxyz(nom.quat[wrist])
         target = center + quat_rotate_vec(obj_q, lp)
+        # Size the approach for the full rotation, including the far edge
+        # of a lid as it tips toward the body, while respecting shoulder reach.
+        front, _ = palm_body_gaps(prof, side, pos[:, 0], 0.0, target, quat_mul_wxyz(obj_q, local_q))
+        pad = 0.030 * prof.height_m
+        shift = max(0.0, pad - front.min())
+        if shift > 0.0:
+            center[:, 0] += shift
+            target[:, 0] += shift
+        shoulder = pos[:, 1] + shoulder_offset_in_torso(prof, side)
+        max_r = wrist_reach_limit(prof) - 0.015
+        rel = target - shoulder
+        dists = np.linalg.norm(rel, axis=-1)
+        worst = float(dists.max())
+        if worst > max_r:
+            # First align lateral Y and vertical Z toward shoulder height (preserves forward clearance X).
+            dy_pull = float(np.clip(shoulder[0, 1] - target[:, 1].mean(), -0.10, 0.10))
+            dz_pull = float(np.clip(shoulder[0, 2] - target[:, 2].mean(), -0.10, 0.10))
+            for frac in (0.25, 0.5, 0.75, 1.0):
+                cand = target + np.array([0.0, frac * dy_pull, frac * dz_pull])
+                if float(np.linalg.norm(cand - shoulder, axis=-1).max()) <= max_r:
+                    center[:, 1] += frac * dy_pull
+                    center[:, 2] += frac * dz_pull
+                    target = cand
+                    break
+            else:
+                center[:, 1] += dy_pull
+                center[:, 2] += dz_pull
+                target = target + np.array([0.0, dy_pull, dz_pull])
+                rel = target - shoulder
+                worst = float(np.linalg.norm(rel, axis=-1).max())
+                if worst > max_r:
+                    # Compress excess forward X delta toward the earliest non-penetrating X.
+                    idx_w = int(np.argmax(np.linalg.norm(rel, axis=-1)))
+                    excess = worst - max_r
+                    front_after, _ = palm_body_gaps(prof, side, pos[:, 0], 0.0, target, quat_mul_wxyz(obj_q, local_q))
+                    avail_x = max(0.0, float(front_after.min()))
+                    pull_x = min(excess + 0.005, avail_x)
+                    center[:, 0] -= pull_x
+                    target[:, 0] -= pull_x
+                    rel = target - shoulder
+                    worst2 = float(np.linalg.norm(rel, axis=-1).max())
+                    if worst2 > max_r:
+                        scale = max_r / worst2
+                        delta = (rel[idx_w] * (scale - 1.0))
+                        center += delta
+                        target += delta
         pos[:, wrist] += blend * (target - pos[:, wrist])
         quat[:, wrist] = quat_normalize_wxyz((1. - blend) * local_q + blend * quat_mul_wxyz(obj_q, local_q))
         chunk.objects[name] = ("box", size, .25, center, obj_q)
@@ -2343,7 +2440,24 @@ def generate_scene(
         "standing_pelvis_z_m": prof.standing_pelvis_z_m,
         "arm_reach_m": prof.arm_reach_m,
     }
-    return _stitch_chunks(chunks, canon, fps, family, sid, meta)
+    scene = _stitch_chunks(chunks, canon, fps, family, sid, meta)
+    # Include the interpolated approach, release and inter-stage frames. Rigid
+    # grasps already have clearance in object space and must stay exact.
+    track = scene.robots[0]
+    pos, quat = track.sparse5_pos, track.sparse5_quat
+    yaw = 2.0 * np.arctan2(quat[:, 0, 3], quat[:, 0, 0])
+    for idx, side in enumerate(("left", "right"), 2):
+        free = np.ones(len(pos), dtype=bool)
+        for grasp in track.grasps:
+            if grasp.hand == side:
+                free &= ~grasp.active
+        clear_free_wrist(prof, side, pos[:, 0], yaw, pos[:, idx], quat[:, idx], free)
+        # While bending down, the lateral detour can otherwise pull the
+        # free arm past full extension before the torso has descended.
+        shoulder = pos[:, 1] + quat_rotate_vec(quat[:, 1], shoulder_offset_in_torso(prof, side))
+        low, _ = reach_bounds_z(pos[:, idx, :2], shoulder, 0.97 * wrist_reach_limit(prof))
+        pos[free, idx, 2] = np.maximum(pos[free, idx, 2], low[free])
+    return scene
 
 
 def generate_multi_robot_coop_scene(

@@ -24,6 +24,7 @@ from .prior import (
     eval_upper_body_walk,
     load_motion_prior,
 )
+from .upper_body import clear_free_wrist
 
 
 class Locomotion(NamedTuple):
@@ -204,6 +205,10 @@ def synthesize_locomotion(
     q_pitch = np.zeros((*angles.shape, 4))
     q_pitch[..., 0], q_pitch[..., 2] = np.cos(0.5 * angles), np.sin(0.5 * angles)
     quat = quat_mul_wxyz(quat_from_yaw(heading), quat_mul_wxyz(q_pitch, quat_normalize_wxyz(nom.quat)))
+    # Keep the measured neutral endpoints. Guard the swinging hand even
+    # when the wrist pitches down and the palm sweeps behind the hip.
+    for idx, hand in enumerate(("left", "right"), 2):
+        clear_free_wrist(prof, hand, pos[:, 0], yaw, pos[:, idx], quat[:, idx], env)
     minimum = 0.0
     if mode == "shuffle":
         # Below the shortest fitted stride, taper the transfer time for micro adjustments.
