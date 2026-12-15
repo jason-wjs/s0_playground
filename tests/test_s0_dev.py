@@ -652,3 +652,59 @@ def test_missing_final_or_synthetic_evidence(run):
     del candidate["checkpoints"][0]["agent_synth"]
     result = compare(job, dump(directory / "p", benchmark(job)), dump(directory / "c", candidate))
     assert result["verdict"] == "INSUFFICIENT_EVIDENCE"
+
+
+def test_truncated_stem_disambiguated_by_source_motion_and_extra_train_controls(tmp_path):
+    source = setup_job(tmp_path)
+    raw = yaml.safe_load(source.read_text())
+    raw["allowed_changes"].update(
+        {
+            "lr": [0.00003, 0.0002],
+            "lr_decay_iters": [3000, 15000],
+            "ckpt_every": [2000, 15000],
+            "wrist_frame": ["pelvis", "world"],
+            "act_lag": [0, 4],
+        }
+    )
+    source.write_text(yaml.safe_dump(raw))
+    # Two retargeted clips sharing a 48-char truncated filename stem but distinct source_motion must NOT collide.
+    tr_clip = tmp_path / "small_light_two_hands_right_side_low_to_right_si_016ea19d583c4c62.npz"
+    ho_clip = tmp_path / "small_light_two_hands_right_side_low_to_right_si_22655400b917d343.npz"
+    tr_clip.write_bytes(b"tr")
+    ho_clip.write_bytes(b"ho")
+    job = load_job(source)
+    dump(
+        Path(job.splits["train_manifest"]),
+        {"split": "train", "clips": [{"path": str(tr_clip), "source_motion": "sonic/actor_A517_M.motion.npz"}]},
+    )
+    dump(
+        Path(job.splits["heldout_manifest"]),
+        {"split": "eval", "clips": [{"path": str(ho_clip), "source_motion": "sonic/actor_A516.motion.npz"}]},
+    )
+    run_dir = preflight(source, tmp_path / "run_ok")
+    frozen = frozen_job(run_dir)
+    cmd = runner.build_commands(
+        frozen,
+        run_dir / "t1",
+        "train",
+        checkpoint=Path(frozen.parent_policy["ckpt_path"]),
+        changes={
+            "iterations": 12000,
+            "lr": 0.00008,
+            "lr_decay_iters": 12000,
+            "ckpt_every": 4000,
+            "wrist_frame": "world",
+            "act_lag": "1,4",
+        },
+        gpus=2,
+    )[0]
+    assert "--wrist_frame" in cmd and cmd[cmd.index("--wrist_frame") + 1] == "world"
+    assert "--lr" in cmd and cmd[cmd.index("--lr") + 1] == "8e-05"
+    assert "--pipeline" in cmd and "--act_lag" in cmd
+    # Same source_motion (mirrored) MUST still fail preflight.
+    dump(
+        Path(job.splits["train_manifest"]),
+        {"split": "train", "clips": [{"path": str(tr_clip), "source_motion": "sonic/actor_A516_M.motion.npz"}]},
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        preflight(source, tmp_path / "run_leak")
