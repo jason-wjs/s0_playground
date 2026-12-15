@@ -351,16 +351,21 @@ def check_split_isolation(splits: dict[str, str]) -> dict[str, str]:
         _, rows = manifest_records(path, role=role)
         for row in rows:
             ids = [("path", row["path"])]
-            path_canon = _canonical_capture(row["path"])
-            if path_canon:
-                ids.append(("capture", path_canon))
-            for field in ("motion", "source_capture", "capture_id", "source_group", "source_motion", "sha256"):
+            has_ancestry = False
+            for field in ("source_capture", "capture_id", "source_group", "source_motion", "sha256"):
                 value = row.get(field)
                 if value is not None and str(value).strip():
                     if field == "sha256":
                         ids.append(("sha256", str(value).strip().casefold()))
                     else:
+                        has_ancestry = True
                         canon = _canonical_capture(str(value))
+                        if canon:
+                            ids.append(("capture", canon))
+            if not has_ancestry:
+                for field_val in (row["path"], row.get("motion")):
+                    if field_val is not None and str(field_val).strip():
+                        canon = _canonical_capture(str(field_val))
                         if canon:
                             ids.append(("capture", canon))
             for identity in ids:
