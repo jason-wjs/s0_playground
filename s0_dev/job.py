@@ -5,12 +5,34 @@ import json
 import math
 import os
 import re
+import stat
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import yaml
+
+
+class _SafeFloatDumper(yaml.SafeDumper):
+    """Ensure PyYAML 1.1 round-trips scientific floats like 3e-05 as float (3.0e-05)."""
+
+
+def _represent_float(dumper: yaml.SafeDumper, data: float):
+    if math.isfinite(data):
+        text = repr(data)
+        if ("e" in text or "E" in text) and "." not in text:
+            mantissa, exp = text.lower().split("e", 1)
+            text = f"{mantissa}.0e{exp}"
+        return dumper.represent_scalar("tag:yaml.org,2002:float", text)
+    return dumper.represent_float(data)
+
+
+_SafeFloatDumper.add_representer(float, _represent_float)
+
+
+def dump_yaml(data) -> str:
+    return yaml.dump(data, Dumper=_SafeFloatDumper, sort_keys=False)
 
 
 @dataclass(frozen=True)
@@ -127,7 +149,8 @@ def sha256(path: Path) -> str:
 
 
 def load_job(path: Path) -> DevJob:
-    raw = yaml.safe_load(Path(path).read_text())
+    text = Path(path).read_text()
+    raw = json.loads(text) if text.lstrip().startswith("{") else yaml.safe_load(text)
     if not isinstance(raw, dict) or not raw:
         raise ValueError("Expected a job mapping")
     try:
@@ -175,6 +198,8 @@ def load_job(path: Path) -> DevJob:
         if not isinstance(bounds, list) or len(bounds) != 2 or number(bounds[0], name) > number(bounds[1], name):
             raise ValueError(f"Expected [min, max] for {name}")
         lo, hi = bounds
+        if name in INT_TRAIN_OPTIONS and not (type(lo) is int and type(hi) is int):
+            raise ValueError(f"{name} bounds must be integers")
         if name in NONPOSITIVE_TRAIN_OPTIONS and hi > 0:
             raise ValueError(f"{name} bounds must be <= 0")
         if name in NONNEGATIVE_TRAIN_OPTIONS and lo < 0:
@@ -309,10 +334,8 @@ def manifest_records(path: Path, train: bool = False, *, role: str | None = None
                 data = merged
     if not isinstance(data, list) or not data:
         raise ValueError(f"Missing or empty split in {path}")
-    records = []
-    root_str = str(root)
-    parent_str = str(path.parent.resolve())
-    large = len(data) > 2048
+    raw_rows = []
+    raw_paths = []
     for item in data:
         row = {"path": item} if isinstance(item, str) else item
         if not isinstance(row, dict) or not (row.get("path") or row.get("motion")):
@@ -320,21 +343,60 @@ def manifest_records(path: Path, train: bool = False, *, role: str | None = None
         raw = row.get("path") or row["motion"]
         if not isinstance(raw, str) or not raw.strip():
             raise ValueError(f"Invalid clip path in {path}")
-        expanded = os.path.expanduser(raw)
-        if large:
-            resolved_str = (
-                os.path.normpath(expanded)
-                if os.path.isabs(expanded)
-                else os.path.normpath(os.path.join(root_str, expanded))
-            )
-            records.append({**row, "path": resolved_str})
-        else:
-            clip = Path(expanded)
-            resolved = root / clip
-            if not resolved.exists():
-                resolved = Path(parent_str) / clip
-            records.append({**row, "path": str(resolved.resolve())})
+        raw_rows.append(row)
+        raw_paths.append(raw)
+    resolved_paths = _resolve_clip_paths(raw_paths, root, path.parent.resolve())
+    records = [{**row, "path": resolved} for row, resolved in zip(raw_rows, resolved_paths)]
     return root, records
+
+
+def _resolve_clip_paths(raws: list[str], root: Path, parent_dir: Path) -> list[str]:
+    root_str = str(root)
+
+    def _fallback_realpath(raw: str) -> str:
+        clip = Path(raw).expanduser()
+        cand = root / clip
+        if not cand.exists():
+            cand = parent_dir / clip
+        return str(cand.resolve())
+
+    if len(raws) <= 256:
+        return [_fallback_realpath(r) for r in raws]
+
+    candidates: list[tuple[str, str | None, str | None]] = []
+    unique_dirs: set[str] = set()
+    for raw in raws:
+        expanded = os.path.expanduser(raw)
+        if ".." in Path(expanded).parts:
+            candidates.append((raw, None, None))
+            continue
+        joined = expanded if os.path.isabs(expanded) else os.path.join(root_str, expanded)
+        cand = os.path.normpath(joined)
+        dname, bname = os.path.split(cand)
+        unique_dirs.add(dname)
+        candidates.append((raw, dname, bname))
+
+    dir_cache = {d: os.path.realpath(d) for d in unique_dirs}
+
+    def _resolve_one(item: tuple[str, str | None, str | None]) -> str:
+        raw, dname, bname = item
+        if dname is None:
+            return _fallback_realpath(raw)
+        real_d = dir_cache[dname]
+        full = os.path.join(real_d, bname) if bname else real_d
+        try:
+            st = os.lstat(full)
+        except OSError:
+            return _fallback_realpath(raw)
+        if stat.S_ISLNK(st.st_mode):
+            return os.path.realpath(full)
+        return full
+
+    out: list[str] = []
+    with ThreadPoolExecutor(max_workers=32) as pool:
+        for start in range(0, len(candidates), 4096):
+            out.extend(pool.map(_resolve_one, candidates[start : start + 4096]))
+    return out
 
 
 def check_split_isolation(splits: dict[str, str]) -> dict[str, str]:
@@ -375,9 +437,11 @@ def check_split_isolation(splits: dict[str, str]) -> dict[str, str]:
             all_paths.append(row["path"])
     if len(all_paths) > 256:
         with ThreadPoolExecutor(max_workers=32) as pool:
-            for p, ok in zip(all_paths, pool.map(os.path.isfile, all_paths, chunksize=256)):
-                if not ok:
-                    raise FileNotFoundError(p)
+            for start in range(0, len(all_paths), 4096):
+                batch = all_paths[start : start + 4096]
+                for p, ok in zip(batch, pool.map(os.path.isfile, batch)):
+                    if not ok:
+                        raise FileNotFoundError(p)
     else:
         for p in all_paths:
             if not os.path.isfile(p):
@@ -395,7 +459,7 @@ def preflight(job_path: Path, run_dir: Path | None = None) -> Path:
     hashes.update(check_split_isolation(job.splits))
     run_dir.mkdir(parents=True, exist_ok=False)
     snapshot = run_dir / "job.yaml"
-    snapshot.write_text(yaml.safe_dump(asdict(job), sort_keys=False))
+    snapshot.write_text(dump_yaml(asdict(job)))
     info = {"job_sha256": sha256(snapshot), "hashes": hashes, "created": time.time()}
     (run_dir / "preflight.json").write_text(json.dumps(info, indent=2) + "\n")
     return run_dir

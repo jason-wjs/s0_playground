@@ -121,7 +121,7 @@ def benchmark(job, rate=3.38, *, mode="dev", checkpoint=None):
     }
 
 
-def dex(bare, obj, passed=True, policy="candidate_a3.yaml"):
+def dex(bare, obj, passed=True, policy="candidate_a3.yaml", *, robot="agibot_a3", closed_chain=True, clip="dev_synth_manifest"):
     mounted = ("hand_empty", "hand_plus_obj")
     reach = {
         "completed": True,
@@ -136,10 +136,11 @@ def dex(bare, obj, passed=True, policy="candidate_a3.yaml"):
         "max_stance_foot_slip_mm": 1,
         "mean_hand_envelope_coll_pct": 0,
     }
+    hand_name = "omnihand_std" if robot == "agibot_a3" else "inspire_rh56"
     conditions = {
         key: {
             "num_clips": 1,
-            "per_clip": [{"name": "dev_synth_manifest"}],
+            "per_clip": [{"name": clip}],
             "completion_pct": 100,
             "on_time_arrival_25mm_pct": obj if key == "hand_plus_obj" else bare,
             "mean_world_palm_err_mm": 15.0,
@@ -148,10 +149,10 @@ def dex(bare, obj, passed=True, policy="candidate_a3.yaml"):
         for key in ("bare_wrist", *mounted)
     }
     return {
-        "robot": "agibot_a3",
-        "closed_chain": True,
+        "robot": robot,
+        "closed_chain": closed_chain,
         "policy": str(policy) if policy is not None else None,
-        "hand": {"name": "omnihand_std", "spec_sha256": "abc"},
+        "hand": {"name": hand_name, "spec_sha256": "abc"},
         "object_payload_kg": 0.5,
         "scenario_a_reach_hold": dict.fromkeys(mounted, reach),
         "scenario_c_wrench": dict.fromkeys(mounted, wrench),
@@ -246,12 +247,15 @@ def test_a3_closed_chain_and_anti_example(tmp_path):
 def test_h2_anti_example_and_verdict_order(run):
     directory, job = run
     parent = dump(directory / "p", benchmark(job))
-    candidate = benchmark(job, 1.50, checkpoint=directory / "cand_s2.yaml")
+    cand_yaml = directory / "cand_s2.yaml"
+    candidate = benchmark(job, 1.50, checkpoint=cand_yaml)
+    p_dex = dump(directory / "p_dex", dex(45, 44, policy=job.parent_policy["yaml_path"], robot="unitree_h2", closed_chain=False))
+    c_dex = dump(directory / "c_dex", dex(70, 68, policy=cand_yaml, robot="unitree_h2", closed_chain=False))
     row = candidate["checkpoints"][0]
     row["per_subset"]["lafan1"]["completion_pct"] -= 3.0
 
     def verdict():
-        return compare(job, parent, dump(directory / "c", candidate))["verdict"]
+        return compare(job, parent, dump(directory / "c", candidate), parent_dex=p_dex, candidate_dex=c_dex)["verdict"]
 
     assert verdict() == "REJECT"
     row["per_subset"]["lafan1"]["completion_pct"] = 87.3
@@ -265,9 +269,9 @@ def test_h2_anti_example_and_verdict_order(run):
     row["mean_completion_pct"] -= 0.51
     assert verdict() == "REJECT"
     row["mean_completion_pct"] = 96.2
-    row["action_rate_rms"] = 2.81
+    row["action_rate_rms"] = 2.41
     assert verdict() == "REJECT"
-    row["action_rate_rms"] = 2.8
+    row["action_rate_rms"] = 2.4
     job = replace(job, gates={"targets": {"action_rate_rms": 1.0}})
     assert verdict() == "KEEP_PARENT"
     row["hard_gates"] = _full_5d_gates(False)
@@ -490,9 +494,26 @@ def test_launch_accounting_and_final_handoff(run, monkeypatch):
         assert reconstruct(directory).running_or_orphaned_trials == ["pair"]
         assert timeout > 0
         calls.append(argv)
+        if "--policy" in argv:
+            out_json = Path(argv[argv.index("--out-json") + 1])
+            out_json.parent.mkdir(exist_ok=True)
+            is_parent = out_json.parent.name == "parent"
+            ckpt = job.parent_policy["yaml_path"] if is_parent else cand_yaml
+            dump(
+                out_json,
+                dex(
+                    45 if is_parent else 70,
+                    44 if is_parent else 68,
+                    policy=ckpt,
+                    robot="unitree_h2",
+                    closed_chain=False,
+                    clip="heldout_synth_manifest",
+                ),
+            )
+            return 0
         assert str(job.manifest("final")) in argv
         output = Path(argv[argv.index("--out-dir") + 1])
-        output.mkdir()
+        output.mkdir(exist_ok=True)
         ckpt = job.parent_policy["yaml_path"] if output.name == "parent" else cand_yaml
         dump(output / "benchmark.json", benchmark(job, 3.38 if output.name == "parent" else 1.5, mode="final", checkpoint=ckpt))
         return 0
@@ -500,12 +521,13 @@ def test_launch_accounting_and_final_handoff(run, monkeypatch):
     monkeypatch.setattr(runner, "_execute", execute)
     kwargs = {
         "mode": "final",
+        "with_dex": True,
         "hypothesis": "less jitter",
         "primary_change": "rate_ref",
         "policy": cand_yaml,
     }
     assert runner.run_trial(directory, "pair", "eval_5d", **kwargs) == 0
-    assert len(calls) == 2
+    assert len(calls) == 4
     with pytest.raises(ValueError, match="already exists"):
         runner.run_trial(directory, "pair", "eval_5d", **kwargs)
     with pytest.raises(ValueError, match="budget"):
@@ -708,3 +730,59 @@ def test_truncated_stem_disambiguated_by_source_motion_and_extra_train_controls(
     )
     with pytest.raises(ValueError, match="overlap"):
         preflight(source, tmp_path / "run_leak")
+
+
+def test_large_manifest_symlink_isolation_parent_fallback_and_int_bounds(tmp_path):
+    # 1. Fractional integer bounds must be rejected at job load.
+    bad_dir = tmp_path / "bad_int"
+    bad_dir.mkdir()
+    bad_src = setup_job(bad_dir)
+    bad_raw = json.loads(bad_src.read_text())
+    bad_raw["allowed_changes"]["iterations"] = [3000.5, 6000]
+    dump(bad_src, bad_raw)
+    with pytest.raises(ValueError, match="integers"):
+        load_job(bad_src)
+
+    # 2. >2048-entry manifest MUST still resolve symlinks AND manifest-parent relative fallback.
+    case_dir = tmp_path / "large"
+    case_dir.mkdir()
+    src = setup_job(case_dir)
+    job = load_job(src)
+    # Verify scientific-notation float roundtrip (3e-05 -> float, not str) through preflight -> frozen_job.
+    assert job.allowed_changes["lr"][0] == pytest.approx(3e-5)
+
+    real_file = case_dir / "shared_physical.npz"
+    real_file.write_bytes(b"phys")
+    sym_train = case_dir / "alias_train_0.npz"
+    sym_heldout = case_dir / "alias_heldout_0.npz"
+    sym_train.symlink_to(real_file)
+    sym_heldout.symlink_to(real_file)
+
+    other_root = case_dir / "empty_root"
+    other_root.mkdir()
+    rel_in_parent = case_dir / "relative_in_manifest_parent.npz"
+    rel_in_parent.write_bytes(b"rel")
+
+    # Build 2,049 train entries using a single real clip + 1 relative parent-fallback clip + 1 symlink clip.
+    train_base = Path(job.splits["train_manifest"]).parent / "train_manifest.npz"
+    rows = [
+        {"path": str(train_base), "source_motion": f"cap/clip_{i}.motion.npz"} for i in range(2047)
+    ] + [
+        {"path": rel_in_parent.name, "source_motion": "cap/rel_parent.motion.npz"},
+        {"path": str(sym_train), "source_motion": "cap/sym_tr_distinct.motion.npz"},
+    ]
+    dump(
+        Path(job.splits["train_manifest"]),
+        {"split": "train", "data_root": str(other_root), "clips": rows},
+    )
+    # 2a. With distinct heldout file, 2,049-entry manifest with parent-dir relative fallback MUST pass preflight!
+    ok_run = preflight(src, case_dir / "run_ok")
+    assert frozen_job(ok_run).allowed_changes["lr"][0] == pytest.approx(3e-5)
+
+    # 2b. With heldout pointing to a different symlink name targeting the SAME physical file, preflight MUST fail!
+    dump(
+        Path(job.splits["heldout_manifest"]),
+        {"split": "eval", "clips": [{"path": str(sym_heldout), "source_motion": "cap/sym_ho_distinct.motion.npz"}]},
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        preflight(src, case_dir / "run_symlink_leak")

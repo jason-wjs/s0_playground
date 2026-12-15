@@ -693,8 +693,10 @@ def _cache_fingerprint(
     if len(files) >= 4096:
         from concurrent.futures import ThreadPoolExecutor
 
+        stat_toks = []
         with ThreadPoolExecutor(max_workers=32) as pool:
-            stat_toks = list(pool.map(_stat_token, files, chunksize=512))
+            for start in range(0, len(files), 4096):
+                stat_toks.extend(pool.map(_stat_token, files[start : start + 4096]))
     else:
         stat_toks = [_stat_token(fp) for fp in files]
     for fp, fm, fhash, stat_tok in zip(files, formats, hashes, stat_toks):
