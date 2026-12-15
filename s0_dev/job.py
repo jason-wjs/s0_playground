@@ -150,7 +150,13 @@ def sha256(path: Path) -> str:
 
 def load_job(path: Path) -> DevJob:
     text = Path(path).read_text()
-    raw = json.loads(text) if text.lstrip().startswith("{") else yaml.safe_load(text)
+    if text.lstrip().startswith("{"):
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError:
+            raw = yaml.safe_load(text)
+    else:
+        raw = yaml.safe_load(text)
     if not isinstance(raw, dict) or not raw:
         raise ValueError("Expected a job mapping")
     try:
@@ -389,7 +395,7 @@ def _resolve_clip_paths(raws: list[str], root: Path, parent_dir: Path) -> list[s
         except OSError:
             return _fallback_realpath(raw)
         if stat.S_ISLNK(st.st_mode):
-            return os.path.realpath(full)
+            return _fallback_realpath(raw)
         return full
 
     out: list[str] = []

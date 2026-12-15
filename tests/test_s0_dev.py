@@ -786,3 +786,26 @@ def test_large_manifest_symlink_isolation_parent_fallback_and_int_bounds(tmp_pat
     )
     with pytest.raises(ValueError, match="overlap"):
         preflight(src, case_dir / "run_symlink_leak")
+
+    # 3. Dangling symlink under data_root must fall back to manifest.parent; flow-style YAML '{...}' must parse.
+    dangling = other_root / "dangling_fallback.npz"
+    dangling.symlink_to(other_root / "nonexistent_target.npz")
+    parent_target = case_dir / "dangling_fallback.npz"
+    parent_target.write_bytes(b"parent_real")
+    rows_dangling = [
+        {"path": str(train_base), "source_motion": f"cap/clip_{i}.motion.npz"} for i in range(2048)
+    ] + [{"path": "dangling_fallback.npz", "source_motion": "cap/dangling_unique.motion.npz"}]
+    dump(
+        Path(job.splits["train_manifest"]),
+        {"split": "train", "data_root": str(other_root), "clips": rows_dangling},
+    )
+    dump(
+        Path(job.splits["heldout_manifest"]),
+        {"split": "eval", "clips": [{"path": str(case_dir / "heldout_manifest.npz"), "source_motion": "cap/ho_ok.motion.npz"}]},
+    )
+    ok_dangling = preflight(src, case_dir / "run_dangling_ok")
+    assert ok_dangling.is_dir()
+    flow_yaml = case_dir / "flow_job.yaml"
+    flow_yaml.write_text("{job_id: bad_flow, robot: unitree_h2}")
+    with pytest.raises(ValueError, match="Invalid job schema"):
+        load_job(flow_yaml)
