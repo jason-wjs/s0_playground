@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "s0-playground"
 version = "1.0.0"
-description = "System-0 Playground: modular humanoid whole-body controller suite (assets, data, training, bridge) built on mjlab and PartyMimic."
+description = "System-0 Playground: modular humanoid whole-body controller suite (assets, data, training, bridge, harness) built on mjlab and PartyMimic."
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 dependencies = [
@@ -33,7 +33,7 @@ s0-export-onnx = "s0_bridge.export_onnx:main"
 s0-eval-sim2sim = "s0_bridge.sim2sim.runner:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["s0_assets", "s0_data", "s0_train", "s0_bridge"]
+packages = ["s0_assets", "s0_data", "s0_train", "s0_bridge", "harness"]
 
 [tool.uv]
 required-environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]

@@ -46,11 +46,15 @@ uv run python scripts/eval_benchmark.py \
 
 Produces `benchmark.json`, `benchmark_table.md`, `wall_clock_vs_error.png`, and failure contact sheets covering 5 evaluation dimensions: MoCap tracking + LAFAN1 generalization, stillness & hardware safety (`TorqueSat`, `SelfColl`, `ActRate`, `HF>8Hz`, `FootYaw`), `0/10/20 ms` control-latency sweeps, morphology-scaled wrist payload + lateral push disturbance recovery, and zero-leakage `agent_synth` loco-manipulation accuracy.
 
-## Cross-Embodiment 5D ONNX Sim2Sim Benchmark
+## Closed-Loop Task Rollouts (Unitree G1 + Dex3, Online `agent_synth`)
 
 <p align="center">
-  <img src="assets/tracking_sparse5_3x4.webp" width="100%" alt="Closed-loop MuJoCo Sim2Sim tracking rollouts across Unitree G1, AgiBot A3 (Closed-Chain), and Unitree H2">
+  <img src="assets/locomanip_agent_synth_2x2.webp" width="100%" alt="Closed-loop LocoManiLab task rollouts on Unitree G1 with Dex3 hands tracking online agent_synth Sparse5 targets">
 </p>
+
+*Selected closed-loop LocoManiLab simulation rollouts on Unitree G1 with Dex3 hands (`can`, `fridge`, `apple`, `drawer`). A scripted public-tool controller generates online `agent_synth` Sparse5 targets tracked by the Stage-2 v3 ONNX policy with relaxed idle hands (`0` self-collisions). These examples demonstrate the interface available to frontier LLM agents.*
+
+## Cross-Embodiment 5D ONNX Sim2Sim Benchmark
 
 | Robot & Policy | Physics Chain | Mean Err (mm / %H) | Comp (%) | KP Pos / Ori | Still Slip (mm/s) | ActRate / HF>8Hz | 100STYLE | BONES-SEED | LAFAN1 | MotionDecode | Unseen Loco-Manip (Comp / KP / Ori) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
@@ -61,4 +65,4 @@ Produces `benchmark.json`, `benchmark_table.md`, `wall_clock_vs_error.png`, and 
 | **Unitree H2** `S1-60k` | MuJoCo-Open | 27.7 / `1.51%` | 94.8% | 32.6 / 4.36° | 1.00 | **2.71** / `1.12%` | 25.1 / 100% | 24.9 / 100% | 48.4 / 80.0% | 12.5 / 99.2% | `100%` / `15.2 mm` / `2.06°` |
 | **Unitree H2** `S2-v3-15k` | MuJoCo-Open | **26.5** / `1.45%` | **96.2%** | **28.0** / **4.10°** | **0.82** | **3.38** / `1.88%` | 26.6 / 100% | **24.7** / 97.1% | **41.7 / 88.8%** | 12.8 / 98.8% | **`100%` (148) / `6.8 mm` / `1.55°`** |
 
-*(All six deployed ONNX policies achieve `100%` completion under wrist-payload + lateral-push disturbances, `100%` unseen loco-manipulation completion across all `466/466` Stage-2 v3 8-family held-out tasks, `<= 0.49%` torque saturation, and `<= 0.17%` self-collision.)*
+*(All six deployed ONNX policies achieve `100%` completion under wrist-payload + lateral-push disturbances, `100%` Stage-2 v3 synthetic reference-tracking completion across all `466/466` held-out 8-family clips—distinct from closed-loop object-task or autonomous LLM success—`<= 0.49%` torque saturation, and `<= 0.17%` self-collision.)*

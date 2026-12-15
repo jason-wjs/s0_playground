@@ -26,7 +26,7 @@ Evaluated end-to-end with exported ONNX policies in headless CPU MuJoCo (`script
 | **Unitree H2** `Stage-1` | MuJoCo-Open | 27.7 / `1.51%` | 94.8% | 80.0% | `99.2%` | 1.00 | **2.71** / `1.12%` | **100%** / **100%** | `100%` / `18.3 mm` / `15.2 mm` / `2.06°` |
 | **Unitree H2** `Stage-2 v3` | MuJoCo-Open | **26.5** / `1.45%` | **96.2%** | **88.8%** | `98.8%` | **0.82** | **3.38** / `1.88%` | `87.5%` / **100%** | **`100%` (148) / `9.1 mm` / `6.8 mm` / `1.55°`** |
 
-*(All six deployed ONNX policies achieve `<= 0.49%` torque saturation, `<= 0.17%` self-collision, `100%` disturbance recovery under morphology-scaled wrist payload + lateral push, `100%` unseen 8-family loco-manipulation completion (`466/466` Stage-2 v3 held-out tasks across G1/A3/H2), and `<= 1.6e-5` PyTorch-to-ONNX numerical parity.)*
+*(All six deployed ONNX policies achieve `<= 0.49%` torque saturation, `<= 0.17%` self-collision, `100%` disturbance recovery under morphology-scaled wrist payload + lateral push, `100%` Stage-2 v3 synthetic reference-tracking completion across all `466/466` held-out 8-family clips—distinct from closed-loop object-task or autonomous LLM success—and `<= 1.6e-5` PyTorch-to-ONNX numerical parity.)*
 
 ---
 
@@ -56,8 +56,10 @@ See **[s0_data/README.md](s0_data/README.md)** for full dataset preparation, clu
 See **[s0_train/README.md](s0_train/README.md)** for training, cache pre-warming, and 5D benchmark commands.
 
 <p align="center">
-  <img src="s0_train/assets/tracking_sparse5_3x4.webp" width="100%" alt="Closed-loop MuJoCo Sim2Sim sparse5 tracking across Unitree G1, AgiBot A3 (Closed-Chain), and Unitree H2">
+  <img src="s0_train/assets/locomanip_agent_synth_2x2.webp" width="100%" alt="Closed-loop LocoManiLab task rollouts on Unitree G1 with Dex3 hands tracking online agent_synth Sparse5 targets">
 </p>
+
+*Selected closed-loop LocoManiLab simulation rollouts on Unitree G1 with Dex3 hands (`can`, `fridge`, `apple`, `drawer`). A scripted public-tool controller generates online `agent_synth` Sparse5 targets tracked by the Stage-2 v3 ONNX policy with relaxed idle hands (`0` self-collisions). These examples demonstrate the closed-loop interface available to frontier LLM agents.*
 
 ### `s0_bridge` — ONNX Runtime, Sim2Sim & Sim2Real Deployment
 
@@ -66,18 +68,26 @@ See **[s0_train/README.md](s0_train/README.md)** for training, cache pre-warming
 
 See **[s0_bridge/README.md](s0_bridge/README.md)** for export, Sim2Sim, and hardware runner instructions.
 
+### `harness` — Frontier Agent Execution & LocoManiLab MCP Harness
+
+- Dual-clock 50 Hz execution session (`harness/session.py`) connecting `OnlineSparse5Compiler` → `AgentCommandGovernor` → `Sparse5RuntimePolicy` → `NativeLocoManiLabEnv` (supporting both deterministic `paused=True` and real-time 50 Hz `paused=False` idle-hold modes).
+- Zero-leakage 5-tool UNIX-socket broker & stdio MCP server (`harness/broker.py`, `harness/mcp_server.py`: `robot_observe`, `robot_perceive`, `robot_perceive_region`, `robot_execute`, `robot_finish`), plus opt-in non-blocking `StreamingSession` (`harness/streaming.py`: `check`, `chain`, `dispatch`, `status`, `replace`, `stop`).
+- Internal `relaxed` Dex3 idle/walking hand posture (`relaxed_idle_hands=True` by default, legacy `open` selectable via `relaxed_idle_hands=False`) with compiler arm-intent gating, smooth pre-grasp auto-opening, ramp cancellation on interruption, and strict protection of active grasps and explicit `grip` commands.
+- Layered offline/native episode verifier & Fast-RUA SFT exporter (`harness/verifier.py`, `harness/cli.py`). Simulator imports remain lazy so the package imports cleanly without LocoManiLab installed; pass `S0_POLICY_YAML=/path/to/policy_s2.yaml` (e.g. Stage-2 v3) and `S0_LOCOMANILAB_ROOT` when running native simulation tasks.
+
 ---
 
 ## Repository Layout & Quick Start
 
 ```text
 s0_playground/
-├── s0_assets/    # SSOT robot.yaml + motion_prior.json + MJCFs + exterior-projected roto bindings (G1, A3, H2)
-├── s0_data/      # retarget (roto SQP + zero-leakage splits) + agent_synth v3 (prior mining, unified core/, 8-family DSL)
+├── s0_assets/    # SSOT robot.yaml + motion_prior.json + hands.yaml + MJCFs + roto bindings (G1, A3, H2)
+├── s0_data/      # retarget (roto SQP + zero-leakage splits) + agent_synth v3 (prior mining, core/, dsl.py, online.py)
 ├── s0_train/     # sparse5 interface + two-stage curricula + lossless compact-float32 PartyMimic engine
 ├── s0_bridge/    # ONNX export + zero-PyTorch runtime + ZMQ agent_api + Sim2Sim + Sim2Real runners
+├── harness/      # Dual-clock LocoManiLab execution session, zero-leakage MCP broker, opt-in streaming, verifier
 ├── scripts/      # eval_benchmark.py (5D evaluator) + render_teaser.py (multi-cell WebP renderer)
-├── tests/        # Asset, compact MotionLib, bridge safety, retarget, agent_synth, and renderer tests
+├── tests/        # Asset, compact MotionLib, bridge safety, retarget, agent_synth, harness, and renderer tests
 └── third_party/
     └── roto/     # git submodule (isolated Python 3.14 + C++ BLASFEO/HPIPM SQP retargeter)
 ```
@@ -91,8 +101,12 @@ git submodule update --init third_party/roto && (cd third_party/roto && uv sync)
 uv run s0-validate-assets --robot all
 
 # 3. Run unit & integration test suites
-uv run pytest tests/test_compact_motion.py tests/test_bridge_safety.py tests/test_agent_synth_v2.py tests/test_motion_prior.py
+uv run pytest tests/test_compact_motion.py tests/test_bridge_safety.py tests/test_agent_synth_v2.py tests/test_motion_prior.py tests/test_hand_spec_and_dex_eval.py tests/test_harness_online_dsl.py
 MUJOCO_GL=egl uv run pytest tests/test_render_teaser.py
+
+# 4. (Optional, inside a LocoManiLab Python 3.11 env) Run native harness & streaming contract tests
+S0_POLICY_YAML=/path/to/unitree_g1_s2_v3/policy_s2.yaml MUJOCO_GL=egl \
+  pytest tests/test_harness_contracts.py tests/test_harness_streaming.py
 ```
 
 ## Adding a New Robot
