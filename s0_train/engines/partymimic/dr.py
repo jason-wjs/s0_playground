@@ -21,6 +21,70 @@ from mjlab.managers.event_manager import RecomputeLevel
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 
 from . import grip, terrain
+from .rotations import mat_to_quat, quat_to_mat
+
+# Unit-mass solid box inertia (0.15 x 0.08 x 0.045 m) for distal wrist payload DR (matches dex hand + object scale).
+_PAYLOAD_BOX_UNIT_INERTIA: tuple[float, float, float] = (
+    (0.08**2 + 0.045**2) / 12.0,
+    (0.15**2 + 0.045**2) / 12.0,
+    (0.15**2 + 0.08**2) / 12.0,
+)
+
+
+def compose_distal_wrist_payload(
+    m0: torch.Tensor,
+    c0: torch.Tensor,
+    I0: torch.Tensor,
+    q0: torch.Tensor,
+    kg: torch.Tensor,
+    offset_x: float,
+    box_unit_inertia: tuple[float, float, float] = _PAYLOAD_BOX_UNIT_INERTIA,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compose distal wrist payload ``kg`` at local ``[offset_x, 0, 0]`` via exact 3D Steiner theorem."""
+    orig_dtype = m0.dtype
+    dev = kg.device
+    m0_d = m0.to(device=dev, dtype=torch.float64).unsqueeze(0)        # (1, B)
+    c0_d = c0.to(device=dev, dtype=torch.float64).unsqueeze(0)        # (1, B, 3)
+    I0_d = I0.to(device=dev, dtype=torch.float64).unsqueeze(0)        # (1, B, 3)
+    q0_d = q0.to(device=dev, dtype=torch.float64).unsqueeze(0)        # (1, B, 4)
+    kg_d = kg.to(device=dev, dtype=torch.float64)                     # (N, B)
+    N, B = kg_d.shape
+
+    m_new = m0_d + kg_d
+    cp = torch.tensor([float(offset_x), 0.0, 0.0], device=dev, dtype=torch.float64).view(1, 1, 3)
+    c_new = (m0_d.unsqueeze(-1) * c0_d + kg_d.unsqueeze(-1) * cp) / m_new.unsqueeze(-1).clamp_min(1e-9)
+
+    R0 = quat_to_mat(q0_d)                                            # (1, B, 3, 3)
+    I0_body = (R0 * I0_d.unsqueeze(-2)) @ R0.transpose(-1, -2)        # (1, B, 3, 3)
+
+    eye3 = torch.eye(3, device=dev, dtype=torch.float64).view(1, 1, 3, 3)
+    d0 = c0_d - c_new
+    dp = cp - c_new
+    s0 = m0_d[..., None, None] * ((d0 * d0).sum(-1)[..., None, None] * eye3 - d0.unsqueeze(-1) * d0.unsqueeze(-2))
+    sp = kg_d[..., None, None] * ((dp * dp).sum(-1)[..., None, None] * eye3 - dp.unsqueeze(-1) * dp.unsqueeze(-2))
+    Ip_unit = torch.diag(torch.tensor(box_unit_inertia, device=dev, dtype=torch.float64)).view(1, 1, 3, 3)
+    I_tot = I0_body + s0 + kg_d[..., None, None] * Ip_unit + sp
+    I_tot = 0.5 * (I_tot + I_tot.transpose(-1, -2))
+
+    eigvals, eigvecs = torch.linalg.eigh(I_tot)
+    # Enforce right-handed principal frame (det = +1) for valid quaternion conversion.
+    det = torch.linalg.det(eigvecs)
+    eigvecs = eigvecs.clone()
+    eigvecs[..., :, 0] = torch.where(det.unsqueeze(-1) < 0.0, -eigvecs[..., :, 0], eigvecs[..., :, 0])
+    I_new = eigvals.clamp_min(1e-9)
+    q_new = mat_to_quat(eigvecs)
+
+    active = kg_d > 0.0
+    m_out = torch.where(active, m_new, m0_d.expand(N, B))
+    c_out = torch.where(active.unsqueeze(-1), c_new, c0_d.expand(N, B, 3))
+    I_out = torch.where(active.unsqueeze(-1), I_new, I0_d.expand(N, B, 3))
+    q_out = torch.where(active.unsqueeze(-1), q_new, q0_d.expand(N, B, 4))
+    return (
+        m_out.to(orig_dtype),
+        c_out.to(orig_dtype),
+        I_out.to(orig_dtype),
+        q_out.to(orig_dtype),
+    )
 
 if TYPE_CHECKING:
     from .robot import RobotSpec
@@ -65,8 +129,10 @@ class DomainRandCfg:
     """Root velocity kick (x, y, z, roll, pitch, yaw half-ranges) every push_interval_s."""
     wrist_payload: float = 0.0
     payload_p0: float = 0.25
-    """--wrist_payload: point mass (kg) added at each wrist link's center of mass, once per env: none with probability
-    payload_p0, else uniform in [0, wrist_payload] per wrist."""
+    wrist_payload_offset: float = 0.0
+    """--wrist_payload: mass (kg) added at each wrist link, once per env: none with probability payload_p0,
+    else uniform in [0, wrist_payload] per wrist. When wrist_payload_offset > 0 (m along wrist +X), shifts
+    body_ipos and composes 3D Steiner parallel-axis inertia (matching mounted hand + object lever arm)."""
     reset_pos: tuple[float, float, float] = (0.05, 0.05, 0.01)
     reset_rot: tuple[float, float, float] = (0.1, 0.1, 0.2)
     reset_lin_vel: tuple[float, float, float] = (0.5, 0.5, 0.2)
@@ -110,7 +176,15 @@ class XiLayout:
         self.link_bodies: list[str] = []
         if c.link_mass_range is not None:
             m = mujoco.MjModel.from_xml_path(robot.mjcf_path)
-            excl = (robot.com_body, *c.link_mass_exclude)
+            wrist_excl: tuple[str, ...] = ()
+            if c.wrist_payload > 0 and c.wrist_payload_offset > 0:
+                wn = (
+                    list(robot.wrist_bodies)
+                    if robot.wrist_bodies is not None
+                    else [next(n for n in robot.tracked_bodies if "_wrist_" in n and n.startswith(s)) for s in ("left", "right")]
+                )
+                wrist_excl = tuple(wn)
+            excl = (robot.com_body, *c.link_mass_exclude, *wrist_excl)
             self.link_bodies = [m.body(b).name for b in range(1, m.nbody)
                                 if not any(re.fullmatch(p, m.body(b).name) for p in excl)]  # fmt: skip
             add("link_mass", [sum(c.link_mass_range) / 2] * len(self.link_bodies),
@@ -218,6 +292,8 @@ class DomainRandomizer:
                 wn = [next(n for n in wn if n.startswith(s)) for s in ("left", "right")]
             self.wrist_body_ids = ent.indexing.body_ids[[ent.body_names.index(n) for n in wn]]
             fields.add("body_mass")
+            if c.wrist_payload_offset > 0:
+                fields.update(("body_ipos", "body_inertia", "body_iquat"))
         if c.solref_geoms is not None:
             fields.add("geom_solref")
         for func, cfg, _ in self._terms:
@@ -254,16 +330,28 @@ class DomainRandomizer:
             xi[:, self.layout.slices["solref"]] = sim.get_default_field("geom_solref")[self.solref_geoms[0]]
         if "qd_tau_scale" in self.layout.slices:
             xi[:, self.layout.slices["qd_tau_scale"]] = 1.0
+        if c.static and not self.eval_mode:
+            self._params(xi, torch.arange(N, device=dev))
         if "payload" in self.layout.slices:
             kg = torch.zeros(N, 2, device=dev)
             if not self.eval_mode:
                 kg = torch.rand(N, 2, device=dev) * c.wrist_payload * (torch.rand(N, 1, device=dev) >= c.payload_p0)
             xi[:, self.layout.slices["payload"]] = kg
             b = self.wrist_body_ids
-            sim.model.body_mass[:, b] = sim.get_default_field("body_mass")[b] + kg
+            m0 = sim.get_default_field("body_mass")[b]
+            sim.model.body_mass[:, b] = m0 + kg
+            if c.wrist_payload_offset > 0:
+                c0 = sim.get_default_field("body_ipos")[b]
+                I0 = sim.get_default_field("body_inertia")[b]
+                q0 = sim.get_default_field("body_iquat")[b]
+                m_new, c_new, I_new, q_new = compose_distal_wrist_payload(
+                    m0, c0, I0, q0, kg, c.wrist_payload_offset
+                )
+                sim.model.body_mass[:, b] = m_new
+                sim.model.body_ipos[:, b] = c_new
+                sim.model.body_inertia[:, b] = I_new
+                sim.model.body_iquat[:, b] = q_new
             sim.recompute_constants(RecomputeLevel.set_const)
-        if c.static and not self.eval_mode:
-            self._params(xi, torch.arange(N, device=dev))
 
     # ------------------------------------------------------------------ per episode
     def reset_masked(self, xi: torch.Tensor, mask: torch.Tensor):

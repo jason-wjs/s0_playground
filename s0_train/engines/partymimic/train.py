@@ -74,6 +74,10 @@ parser.add_argument("--contact_floor", action="store_true",
 parser.add_argument("--wrist_payload", type=float, default=None,
                     help="hidden payload randomization: up to this many kg at each wrist, once per env (None = robot.yaml morphology default, 0 = off)")
 parser.add_argument("--payload_p0", type=float, default=0.25, help="--wrist_payload: share of envs without payload")
+parser.add_argument("--wrist_payload_offset", type=float, default=0.0,
+                    help="--wrist_payload: distal +X COM offset (m) in wrist frame for mounted-hand/object Steiner inertia DR (0 = legacy point mass)")
+parser.add_argument("--w_action_rate", type=float, default=-0.1,
+                    help="action-rate smoothness penalty weight (<= 0; RewardCfg.w_action_rate default -0.1)")
 parser.add_argument("--dr_kp", type=str, default="", help="lo,hi: per-joint PD stiffness scale, once per env ('' = off)")
 parser.add_argument("--dr_kd", type=str, default="", help="lo,hi: per-joint PD damping scale (with --dr_kp; '' = as --dr_kp)")
 parser.add_argument("--dr_solref", type=str, default="0.01,0.03", help="lo,hi: contact solref time constant of the robot geoms, once per env ('' = off)")
@@ -257,6 +261,10 @@ parser.add_argument("--future_pad_prob", type=float, default=0.0, help="Training
 parser.add_argument("--kp_perturb_pos", type=float, default=0.0, help="Stage-2 online keypoint pos perturb std (m)")
 parser.add_argument("--kp_perturb_ori", type=float, default=0.0, help="Stage-2 online keypoint ori perturb std (rad)")
 args = parser.parse_args()
+if not math.isfinite(args.w_action_rate) or args.w_action_rate > 0.0:
+    parser.error(f"--w_action_rate must be finite and <= 0, got {args.w_action_rate}")
+if not math.isfinite(args.wrist_payload_offset) or args.wrist_payload_offset < 0.0:
+    parser.error(f"--wrist_payload_offset must be finite and >= 0, got {args.wrist_payload_offset}")
 if args.kp_skip is None:
     args.kp_skip = args.interface == "sparse5"
 if args.kp_aux is None:
@@ -320,7 +328,8 @@ if args.wrist_payload is None:
     json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
 if args.wrist_payload > 0:
     robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, wrist_payload=args.wrist_payload,
-                                                              payload_p0=args.payload_p0))
+                                                              payload_p0=args.payload_p0,
+                                                              wrist_payload_offset=args.wrist_payload_offset))
 _rng = lambda s: tuple(float(x) for x in s.split(","))  # noqa: E731
 _dr = {}
 if args.dr_kp:
@@ -372,6 +381,7 @@ _rc, _s = RewardCfg(), args.std_scale
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
           RewardCfg(body_pos_std=_rc.body_pos_std * _s, body_ori_std=_rc.body_ori_std * _s,
                     root_pos_std=_rc.root_pos_std * _s, root_ori_std=_rc.root_ori_std * _s,
+                    w_action_rate=args.w_action_rate,
                     w_wrist=args.wrist_kernel,
                     wrist_std=args.wrist_std or _rc.body_pos_std * _s * args.wrist_std_mult,
                     wrist_frame=args.wrist_frame, w_wrist_ori=args.wrist_ori_kernel, wrist_ori_std=args.wrist_ori_std,
