@@ -380,7 +380,10 @@ def _resolve_clip_path(raw_path: str, data_root: Path | None, manifest_dir: Path
 
 
 _TRAIN_SPLIT_ALIASES = frozenset(("train", "training"))
-_EVAL_SPLIT_ALIASES = frozenset(("eval", "heldout", "held_out", "test", "val", "validation", "dev"))
+_DEV_SPLIT_ALIASES = frozenset(("dev", "val", "validation"))
+_HELDOUT_SPLIT_ALIASES = frozenset(("heldout", "held_out", "test"))
+_EVAL_SPLIT_ALIASES = frozenset(("eval",)) | _DEV_SPLIT_ALIASES | _HELDOUT_SPLIT_ALIASES
+_MANIFEST_META_KEYS = frozenset(("version", "robot", "split", "data_root", "root", "base_dir", "counts", "format"))
 
 
 def _canonical_split(name: str) -> str:
@@ -390,6 +393,18 @@ def _canonical_split(name: str) -> str:
     if s in _EVAL_SPLIT_ALIASES:
         return "eval"
     return s
+
+
+def _splits_compatible(declared: str, requested: str) -> bool:
+    d = declared.strip().lower()
+    r = requested.strip().lower()
+    if _canonical_split(d) != _canonical_split(r):
+        return False
+    if r in _DEV_SPLIT_ALIASES and d in _HELDOUT_SPLIT_ALIASES:
+        return False
+    if r in _HELDOUT_SPLIT_ALIASES and d in _DEV_SPLIT_ALIASES:
+        return False
+    return True
 
 
 def parse_manifest(
@@ -422,7 +437,7 @@ def parse_manifest(
     declared_split: str | None = None
     if isinstance(raw, dict) and raw.get("split") is not None and str(raw.get("split")).strip():
         declared_split = str(raw["split"]).strip()
-        if split is not None and _canonical_split(declared_split) != _canonical_split(split):
+        if split is not None and not _splits_compatible(declared_split, split):
             raise ValueError(
                 f"Manifest {mpath} declares split={declared_split!r}, cannot load requested split={split!r}"
             )
@@ -449,9 +464,18 @@ def parse_manifest(
         if not isinstance(obj, dict):
             raise ValueError(f"Unsupported manifest structure in {mpath}: {type(obj).__name__}")
         if split is not None:
+            req_l = split.strip().lower()
             req_canon = _canonical_split(split)
             cand_keys = [split]
-            if req_canon == "eval":
+            if req_l in _DEV_SPLIT_ALIASES:
+                cand_keys.extend(["dev", "val", "validation"])
+                if "train" not in obj or (declared_split is not None and _splits_compatible(declared_split, split)):
+                    cand_keys.append("clips")
+            elif req_l in _HELDOUT_SPLIT_ALIASES:
+                cand_keys.extend(["heldout", "held_out", "test"])
+                if "train" not in obj or (declared_split is not None and _splits_compatible(declared_split, split)):
+                    cand_keys.append("clips")
+            elif req_canon == "eval":
                 cand_keys.extend(["eval", "heldout", "held_out", "test", "val", "validation", "dev"])
                 # Only allow top-level "clips" fallback when this manifest is not a multi-split file with "train"
                 if "train" not in obj or (declared_split is not None and _canonical_split(declared_split) == "eval"):
@@ -472,7 +496,12 @@ def parse_manifest(
                             return list(sub["clips"]), None
                         if "subsets" in sub and isinstance(sub["subsets"], dict):
                             return [], {str(sk): list(sv) for sk, sv in sub["subsets"].items()}
-                        # mapping subset -> list of clips
+                        # mapping subset -> list of clips (forbid smuggling clips under reserved metadata keys)
+                        bad_meta = [str(sk) for sk, sv in sub.items() if sk in _MANIFEST_META_KEYS and isinstance(sv, list)]
+                        if bad_meta:
+                            raise ValueError(
+                                f"Reserved metadata key(s) {bad_meta} cannot hold clip lists in {mpath}"
+                            )
                         return [], {str(sk): list(sv) for sk, sv in sub.items() if isinstance(sv, list)}
                     if isinstance(sub, list):
                         return sub, None

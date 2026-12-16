@@ -809,3 +809,46 @@ def test_large_manifest_symlink_isolation_parent_fallback_and_int_bounds(tmp_pat
     flow_yaml.write_text("{job_id: bad_flow, robot: unitree_h2}")
     with pytest.raises(ValueError, match="Invalid job schema"):
         load_job(flow_yaml)
+
+
+def test_parse_manifest_dev_heldout_isolation_and_reserved_meta_keys(tmp_path):
+    from s0_dev.job import manifest_records
+    from s0_train.engines.partymimic.motion import parse_manifest
+
+    dev_clip = tmp_path / "dev_clip.npz"
+    ho_clip = tmp_path / "ho_clip.npz"
+    dev_clip.write_bytes(b"dev")
+    ho_clip.write_bytes(b"ho")
+
+    # 1. Explicit heldout request must reject a declared 'dev' manifest and vice versa,
+    #    while generic split='eval' accepts both.
+    dev_m = tmp_path / "dev_manifest.json"
+    ho_m = tmp_path / "ho_manifest.json"
+    dump(dev_m, {"split": "dev", "clips": [str(dev_clip)]})
+    dump(ho_m, {"split": "heldout", "clips": [str(ho_clip)]})
+
+    assert len(parse_manifest(dev_m, split="eval")) == 1
+    assert len(parse_manifest(dev_m, split="dev")) == 1
+    assert len(parse_manifest(ho_m, split="eval")) == 1
+    assert len(parse_manifest(ho_m, split="heldout")) == 1
+    with pytest.raises(ValueError, match="declares split='dev'"):
+        parse_manifest(dev_m, split="heldout")
+    with pytest.raises(ValueError, match="declares split='heldout'"):
+        parse_manifest(ho_m, split="dev")
+
+    # Multi-key manifest without top-level 'split': explicit dev vs heldout never cross-load.
+    both_m = tmp_path / "both_manifest.json"
+    dump(both_m, {"dev": [str(dev_clip)], "heldout": [str(ho_clip)]})
+    assert [e["path"] for e in parse_manifest(both_m, split="dev")] == [str(dev_clip.resolve())]
+    assert [e["path"] for e in parse_manifest(both_m, split="heldout")] == [str(ho_clip.resolve())]
+
+    # 2. Reserved metadata key holding a clip list inside a direct subset dict must fail closed in BOTH
+    #    s0_dev.job.manifest_records and motion.parse_manifest (preventing preflight bypass).
+    smuggle_m = tmp_path / "smuggle.json"
+    dump(smuggle_m, {"dev": {"lafan1": [str(dev_clip)], "counts": [str(ho_clip)]}})
+    with pytest.raises(ValueError, match="Reserved metadata key"):
+        manifest_records(smuggle_m, role="dev")
+    with pytest.raises(ValueError, match="Reserved metadata key"):
+        parse_manifest(smuggle_m, split="eval")
+    with pytest.raises(ValueError, match="Reserved metadata key"):
+        parse_manifest(smuggle_m, split="dev")

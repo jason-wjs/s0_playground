@@ -15,7 +15,7 @@ System-0 Playground: a unified, modular whole-body humanoid controller suite bui
 
 ## Cross-Embodiment 5D Held-Out Benchmark (Real ONNX · CPU MuJoCo Sim2Sim)
 
-Evaluated end-to-end with exported ONNX policies in headless CPU MuJoCo (`scripts/eval_benchmark.py --eval-5d`) across `481` held-out chunks (`258` zero-leakage source captures across 100STYLE, BONES-SEED, LAFAN1, and MotionDecode) plus `148–160` unseen `agent_synth_v3` (8-family / 29-stage) loco-manipulation tasks for Stage-2 v3 (and `91–102` v2 tasks for Stage-1 reference). AgiBot A3 open-chain policies are evaluated zero-shot on the full **Closed-Chain** (`eval_closed_chain.xml`) parallel-bar linkage model:
+Evaluated end-to-end with exported ONNX policies in headless CPU MuJoCo (`scripts/eval_benchmark.py --eval-5d`) across `481` held-out chunks (`258` zero-leakage source captures across 100STYLE, BONES-SEED, LAFAN1, and MotionDecode) plus `160` unseen `agent_synth_v3` tasks for Unitree G1 Stage-2 v3, `159` (A3) and `155` (H2) unseen `agent_synth_v4` tasks for paired Stage-2 v3 & v4 evaluations (and `91–102` v2 tasks for Stage-1 reference). AgiBot A3 open-chain policies are evaluated zero-shot on the full **Closed-Chain** (`eval_closed_chain.xml`) parallel-bar linkage model:
 
 | Robot & Policy | Physics Chain | Mean Err (mm / %H) | Comp (%) | LAFAN1 (%) | MotionDecode (%) | Still Slip (mm/s) | ActRate (rad/s) / HF>8Hz | 20 ms Lat / Disturb | Unseen Loco-Manip (Comp / Body / KP / Ori) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|

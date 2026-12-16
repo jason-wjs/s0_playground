@@ -284,7 +284,7 @@ def _nonempty_split(val) -> bool:
 def manifest_records(path: Path, train: bool = False, *, role: str | None = None) -> tuple[Path, list[dict]]:
     """Match the evaluator's root and split selection. Disallow implicit directory scans and ambiguous multi-split dicts."""
     effective_role = role or ("train" if train else "eval")
-    labels = _ROLE_LABELS.get(effective_role, ("eval", "heldout", "held_out", "test", "val", "validation"))
+    labels = _ROLE_LABELS.get(effective_role, ("eval", "heldout", "held_out", "test", "val", "validation", "dev"))
     data = json.loads(path.read_text())
     root = path.parent
     if isinstance(data, dict):
@@ -326,10 +326,12 @@ def manifest_records(path: Path, train: bool = False, *, role: str | None = None
             elif "clips" in data or "accepted" in data:
                 data = data.get("clips") if "clips" in data else data.get("accepted")
             else:
-                # Direct subset mapping {subset_name: [clip, ...]} used by motion.py:451.
+                # Direct subset mapping {subset_name: [clip, ...]} used by motion.py.
                 merged = []
                 for sub_name, sub_items in data.items():
-                    if sub_name in ("version", "robot", "split", "data_root", "root", "base_dir", "counts"):
+                    if sub_name in ("version", "robot", "split", "data_root", "root", "base_dir", "counts", "format"):
+                        if isinstance(sub_items, list):
+                            raise ValueError(f"Reserved metadata key {sub_name!r} cannot hold clip list in {path}")
                         continue
                     if not isinstance(sub_items, list):
                         raise ValueError(f"Unsupported manifest structure for key {sub_name!r} in {path}")
