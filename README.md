@@ -22,11 +22,13 @@ Evaluated end-to-end with exported ONNX policies in headless CPU MuJoCo (`script
 | **Unitree G1** `Stage-1` | MuJoCo-Open | **19.6** / `1.52%` | **98.3%** | **95.0%** | `99.2%` | 27.09 | **1.78** / `0.41%` | **100%** / **100%** | `100%` / `18.2 mm` / `18.7 mm` / `3.91°` |
 | **Unitree G1** `Stage-2 v3` | MuJoCo-Open | **20.0** / `1.55%` | **98.7%** | **95.0%** | **99.6%** | **1.52** | **1.96** / `0.56%` | **100%** / **100%** | **`100%` (160) / `5.8 mm` / `4.9 mm` / `1.75°`** |
 | **AgiBot A3** `Stage-1` | **MuJoCo-Closed** | **23.3** / `1.34%` | **95.2%** | **83.8%** | `98.8%` | **0.53** | **1.67** / `0.35%` | **100%** / **100%** | `100%` / `17.5 mm` / — / `2.45°` |
-| **AgiBot A3** `Stage-2 v3` | **MuJoCo-Closed** | **25.2** / `1.45%` | **94.1%** | **81.2%** | **98.8%** | **0.74** | **1.96** / `0.62%` | `87.5%` / **100%** | **`100%` (158) / `7.8 mm` / `5.8 mm` / `1.37°`** |
+| **AgiBot A3** `Stage-2 v3` | **MuJoCo-Closed** | **25.2** / `1.45%` | **94.1%** | **81.2%** | **98.8%** | **0.74** | **1.96** / `0.62%` | `87.5%` / **100%** | **`100%` (159) / `7.8 mm` / `5.7 mm` / `1.50°`** |
+| **AgiBot A3** `Stage-2 v4` *(RC)* | **MuJoCo-Closed** | **24.4** / `1.40%` | `93.9%` | `80.0%` | `98.4%` | **0.56** | `2.41` / `0.90%` | **100%** / **100%** | **`100%` (159) / `6.8 mm` / `4.6 mm` / `1.27°`** |
 | **Unitree H2** `Stage-1` | MuJoCo-Open | 27.7 / `1.51%` | 94.8% | 80.0% | `99.2%` | 1.00 | **2.71** / `1.12%` | **100%** / **100%** | `100%` / `18.3 mm` / `15.2 mm` / `2.06°` |
-| **Unitree H2** `Stage-2 v3` | MuJoCo-Open | **26.5** / `1.45%` | **96.2%** | **88.8%** | `98.8%` | **0.82** | **3.38** / `1.88%` | `87.5%` / **100%** | **`100%` (148) / `9.1 mm` / `6.8 mm` / `1.55°`** |
+| **Unitree H2** `Stage-2 v3` | MuJoCo-Open | `26.5` / `1.45%` | **96.2%** | **88.8%** | **98.8%** | **0.82** | `3.38` / `1.88%` | `87.5%` / **100%** | **`100%` (155) / `11.3 mm` / `7.7 mm` / `2.08°`** |
+| **Unitree H2** `Stage-2 v4` *(RC)* | MuJoCo-Open | **25.5** / `1.39%` | **96.1%** | `87.5%` | **98.8%** | `1.09` | **2.25** / **`0.99%`** | **100%** / **100%** | **`100%` (155) / `8.8 mm` / `6.0 mm` / `1.56°`** |
 
-*(All six deployed ONNX policies achieve `<= 0.49%` torque saturation, `<= 0.17%` self-collision, `100%` disturbance recovery under morphology-scaled wrist payload + lateral push, `100%` Stage-2 v3 synthetic reference-tracking completion across all `466/466` held-out 8-family clips—distinct from closed-loop object-task or autonomous LLM success—and `<= 1.6e-5` PyTorch-to-ONNX numerical parity.)*
+*(All deployed ONNX policies achieve `<= 0.50%` torque saturation, `<= 0.15%` self-collision, `100%` disturbance recovery under morphology-scaled wrist payload + lateral push, `0.00%` palm-envelope self-collision across `agent_synth_v4` held-out clips, and `<= 1.6e-5` PyTorch-to-ONNX numerical parity. `Stage-2 v4 (RC)` bundles are archived separately alongside retained `v3` defaults after one-shot `s0-dev` L2 paired evaluation: A3 `v4` cut mounted-hand + 1 kg arrival deficit from `-10.70 pp` to `-0.63 pp` (`+15.1 pp` loaded `@25mm` to `71.7%`), and H2 `v4` flipped 5D HardGates `6/7 -> 7/7` while cutting `ActRate` `-33.4%` and `HF>8Hz` `-47.3%`; see [docs/development/v4_case_study.md](docs/development/v4_case_study.md) for full `s0-dev` verdicts and remaining Dex gates.)*
 
 ---
 
@@ -35,7 +37,7 @@ Evaluated end-to-end with exported ONNX policies in headless CPU MuJoCo (`script
 ### `s0_data` — Physically Feasible Retargeting & Loco-Manipulation Synthesis
 
 - **`s0_data/retarget`**: Whole-trajectory SQP retargeting via [`third_party/roto`](third_party/roto) (`bind_g1_to_robot.py` exterior visual-mesh 426-slot binding + `g1_to_roto.py` sharded cluster pipeline + `splits.py` zero-leakage capture/SHA-256 stratified splitting), enforcing hard joint-range, joint-velocity, ground-clearance (`z ≥ 0`), and self-collision constraints with Froude $\sqrt{s}$ time scaling.
-- **`s0_data/agent_synth` (v3)**: Data-driven Object-Centric Loco-Manipulation synthesizer sharing a unified continuous-gait & arm-intent core (`core/`) between offline synthesis (`dsl.py`) and real-time LLM/agent compilation (`online.py`), parameterized by per-robot `s0_assets/<robot>/motion_prior.json` mined from retargeted MoCap (`mining/`). Covers **8 task families / 29 stages** (`loco_stop`, `crouch_reach`, `bimanual_carry`, `articulated_interact`, `dexterous_bimanual`, `push_loco`, `static_balance`, `composite_task`) compiled via `roto`'s 18-slot 6D SQP solver (`4,662 / 4,800` clips solved across G1/A3/H2 with `0.00 mm` max self-collision and floor penetration) and disjoint train/held-out manifests.
+- **`s0_data/agent_synth` (v4)**: Data-driven Object-Centric Loco-Manipulation synthesizer sharing a unified continuous-gait & arm-intent core (`core/`) between offline synthesis (`dsl.py`) and real-time LLM/agent compilation (`online.py`), parameterized by per-robot `s0_assets/<robot>/motion_prior.json` mined from retargeted MoCap (`mining/`). Covers **8 task families / 29 stages** (`loco_stop`, `crouch_reach`, `bimanual_carry`, `articulated_interact`, `dexterous_bimanual`, `push_loco`, `static_balance`, `composite_task`) compiled via `roto`'s 18-slot 6D SQP solver with $C^2$-smooth free-wrist palm-envelope clearance (`4,706 / 4,800 = 98.04%` solved across G1/A3/H2 with `0.00%` hand-envelope collision and `0.00 mm` floor penetration) and deterministic disjoint train / dev / held-out manifests.
 
 See **[s0_data/README.md](s0_data/README.md)** for full dataset preparation, cluster sharding, synthesis, and visualization commands.
 
@@ -75,19 +77,31 @@ See **[s0_bridge/README.md](s0_bridge/README.md)** for export, Sim2Sim, and hard
 - Internal `relaxed` Dex3 idle/walking hand posture (`relaxed_idle_hands=True` by default, legacy `open` selectable via `relaxed_idle_hands=False`) with compiler arm-intent gating, smooth pre-grasp auto-opening, ramp cancellation on interruption, and strict protection of active grasps and explicit `grip` commands.
 - Layered offline/native episode verifier & Fast-RUA SFT exporter (`harness/verifier.py`, `harness/cli.py`). Simulator imports remain lazy so the package imports cleanly without LocoManiLab installed; pass `S0_POLICY_YAML=/path/to/policy_s2.yaml` (e.g. Stage-2 v3) and `S0_LOCOMANILAB_ROOT` when running native simulation tasks.
 
+### `s0_dev` — Development Harness V1
+
+- Controlled, ledger-backed policy development CLI (`s0-dev preflight / run / status / compare`) enforcing strict train/dev/held-out split isolation (canonical capture ancestry, SHA-256, and symlink resolution), bounded training overrides (including 3D Steiner distal wrist-payload DR `--wrist_payload_offset` and `--w_action_rate`), GPU/wall-clock budgeting with PGID orphan recovery, and fail-closed paired L2 acceptance gates.
+- See **[docs/development/workflow.md](docs/development/workflow.md)**, **[docs/development/skills/](docs/development/skills/)** (`robot_motion_data.md`, `motion_diagnosis.md`, `policy_development.md`), and **[docs/development/v4_case_study.md](docs/development/v4_case_study.md)**.
+
+### `web` — Interactive Viser Playground & Real Vendor Hands
+
+- Interactive browser simulator (`s0-web`) pairing `OnlineSparse5Compiler` + `Sparse5RuntimePolicy` + 4 real vendor dexterous hand MJCFs (`dex3_1`, `brainco_revo2`, `inspire_rh56`, `omnihand_std`) across 8 physical MuJoCo tabletop/loco-manipulation scenes (`8/8` physical Oracles passing, `0/92` false positives) and multi-driver agent execution (`llm_api`, `cli_agent`, `scripted`).
+
 ---
 
 ## Repository Layout & Quick Start
 
 ```text
 s0_playground/
-├── s0_assets/    # SSOT robot.yaml + motion_prior.json + hands.yaml + MJCFs + roto bindings (G1, A3, H2)
-├── s0_data/      # retarget (roto SQP + zero-leakage splits) + agent_synth v3 (prior mining, core/, dsl.py, online.py)
-├── s0_train/     # sparse5 interface + two-stage curricula + lossless compact-float32 PartyMimic engine
-├── s0_bridge/    # ONNX export + zero-PyTorch runtime + ZMQ agent_api + Sim2Sim + Sim2Real runners
+├── s0_assets/    # SSOT robot.yaml + motion_prior.json + hands.yaml + 4 vendor hand MJCFs + roto bindings (G1, A3, H2)
+├── s0_data/      # retarget (roto SQP + zero-leakage splits) + agent_synth v4 (palm-envelope clearance, core/, dsl.py, online.py)
+├── s0_train/     # sparse5 interface + two-stage curricula + 3D Steiner wrist DR + compact-float32 PartyMimic engine
+├── s0_bridge/    # ONNX export + zero-PyTorch runtime + ZMQ agent_api + Sim2Sim + Dex suite + Sim2Real runners
+├── s0_dev/       # Development Harness V1 (preflight, serial ledger runner, fail-closed paired compare, CLI)
+├── web/          # Interactive Viser playground, 8 MuJoCo scenes, B-Web-1/2 benchmarks, multi-driver agent layer
 ├── harness/      # Dual-clock LocoManiLab execution session, zero-leakage MCP broker, opt-in streaming, verifier
+├── docs/         # Development Harness V1 workflow, domain skills, job templates, and v4 case study
 ├── scripts/      # eval_benchmark.py (5D evaluator) + render_teaser.py (multi-cell WebP renderer)
-├── tests/        # Asset, compact MotionLib, bridge safety, retarget, agent_synth, harness, and renderer tests
+├── tests/        # Asset, compact MotionLib, bridge safety, s0_dev, agent_synth, web, harness, and renderer tests
 └── third_party/
     └── roto/     # git submodule (isolated Python 3.14 + C++ BLASFEO/HPIPM SQP retargeter)
 ```
@@ -101,7 +115,7 @@ git submodule update --init third_party/roto && (cd third_party/roto && uv sync)
 uv run s0-validate-assets --robot all
 
 # 3. Run unit & integration test suites
-uv run pytest tests/test_compact_motion.py tests/test_bridge_safety.py tests/test_agent_synth_v2.py tests/test_motion_prior.py tests/test_hand_spec_and_dex_eval.py tests/test_harness_online_dsl.py
+MUJOCO_GL=egl uv run pytest tests/test_s0_dev.py tests/test_distal_payload_dr.py tests/test_agent_synth_clearance.py tests/test_compact_motion.py tests/test_bridge_safety.py tests/test_agent_synth_v2.py tests/test_motion_prior.py tests/test_hand_spec_and_dex_eval.py tests/test_harness_online_dsl.py tests/test_web_core.py tests/test_web_hands.py tests/test_web_scenes.py tests/test_web_drivers.py tests/test_web_integration.py
 MUJOCO_GL=egl uv run pytest tests/test_render_teaser.py
 
 # 4. (Optional, inside a LocoManiLab Python 3.11 env) Run native harness & streaming contract tests
