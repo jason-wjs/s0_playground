@@ -661,8 +661,10 @@ def render_rgbd(renderer, data, camera):
 
 
 def _run_b1_scenarios(s, hold_s):
+    spec = s.world.robot_spec
+    scale = 1.0 if spec.name == "unitree_g1" else float(spec.morphology.height_m) / 1.29
     scenarios = {}
-    for name, commands in b1_commands().items():
+    for name, commands in b1_commands(scale=scale).items():
         s.set_paused(True)
         s.reset()
         unpaused = name.startswith("4_")

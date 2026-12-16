@@ -23,8 +23,15 @@ class EmptySandbox(BaseScene):
         }
 
 
-def b1_commands():
-    """The four harness.cli.run_b1_empty command sequences, in observation frame O."""
+def b1_commands(scale: float = 1.0):
+    """The four harness.cli.run_b1_empty command sequences, in observation frame O.
+
+    ``scale`` defaults to 1.0 (exact G1 parity); taller robots (A3/H2) pass
+    ``height_m / 1.29`` so crouch height and arm reach targets stay in-workspace.
+    """
+
+    def pt(x, y, z):
+        return [round(x * scale, 4), round(y * scale, 4), round(z * scale, 4)]
 
     def reach(xyz, duration, wait):
         return {
@@ -45,17 +52,17 @@ def b1_commands():
         "2_crouch_bimanual_reach": [
             {
                 "duration_s": 2.2,
-                "pelvis_z": 0.58,
+                "pelvis_z": round(0.58 * scale, 4),
                 "torso_rpy_deg": [0, 15, 0],
                 "wait_s": 0.4,
                 "hands": {
-                    side: {"frame": "O", "waypoints": [{"pos": [0.36, y, 0.72], "orientation": orientation}]}
+                    side: {"frame": "O", "waypoints": [{"pos": pt(0.36, y, 0.72), "orientation": orientation}]}
                     for side, y, orientation in [("left", 0.18, "inward"), ("right", -0.18, "down")]
                 },
             }
         ],
         "3_stepback_arc_pull_dex3": [
-            reach([0.35, -0.14, 0.88], 1.4, 0.3),
+            reach(pt(0.35, -0.14, 0.88), 1.4, 0.3),
             {
                 "duration_s": 2.5,
                 "base_move": {"target_xy": [-0.30, 0], "turn_deg": 0},
@@ -66,12 +73,12 @@ def b1_commands():
                         "grip": "closed",
                         "grip_at": "start",
                         "waypoints": [
-                            {"pos": [0.22, -0.10, 0.88], "t_frac": 0.5, "orientation": "inward"},
-                            {"pos": [0.06, -0.06, 0.88], "t_frac": 1.0, "orientation": "inward"},
+                            {"pos": pt(0.22, -0.10, 0.88), "t_frac": 0.5, "orientation": "inward"},
+                            {"pos": pt(0.06, -0.06, 0.88), "t_frac": 1.0, "orientation": "inward"},
                         ],
                     }
                 },
             },
         ],
-        "4_unpaused_standing_raised_hold": [reach([0.30, -0.18, 0.96], 1.4, 0.4)],
+        "4_unpaused_standing_raised_hold": [reach(pt(0.30, -0.18, 0.96), 1.4, 0.4)],
     }
