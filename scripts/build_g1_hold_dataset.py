@@ -215,13 +215,43 @@ def append_tail(entry, rng, args):
     return dst, meta_out
 
 
+def _sample_orientation(rng, side):
+    choice = int(rng.integers(0, 6))
+    if choice == 0:
+        return "inward"
+    if choice == 1:
+        return "palm_down"
+    if choice == 2:
+        return "forward"
+    if choice == 3:
+        # Pitched/drawer-handle grasp orientation (matches realistic tabletop/drawer interactions).
+        pitch = np.deg2rad(rng.uniform(10.0, 35.0))
+        normal = np.array([-np.cos(pitch), rng.uniform(-0.15, 0.15), -np.sin(pitch)])
+        normal /= np.linalg.norm(normal)
+        fingers = np.array([np.sin(pitch), rng.uniform(-0.15, 0.15), -np.cos(pitch)])
+        fingers = fingers - np.dot(fingers, normal) * normal
+        fingers /= np.linalg.norm(fingers)
+        return {"normal": normal.tolist(), "fingers": fingers.tolist()}
+    if choice == 4:
+        # Sideways/tilted shelf-grasp orientation.
+        sgn = -1.0 if side == "left" else 1.0
+        roll = np.deg2rad(rng.uniform(-25.0, 25.0))
+        normal = np.array([rng.uniform(-0.25, 0.15), sgn * np.cos(roll), np.sin(roll)])
+        normal /= np.linalg.norm(normal)
+        fingers = np.array([1.0, 0.0, rng.uniform(-0.35, 0.35)])
+        fingers = fingers - np.dot(fingers, normal) * normal
+        fingers /= np.linalg.norm(fingers)
+        return {"normal": normal.tolist(), "fingers": fingers.tolist()}
+    return "inward"
+
+
 def sample_commands(family, rng):
     u = rng.uniform
     side = rng.choice(["left", "right"]).item()
     sign = 1 if side == "left" else -1
 
-    def hand(x, y, z):
-        return {"waypoints": [{"pos": [x, y, z], "orientation": "inward"}]}
+    def hand(x, y, z, s=side, ori=None):
+        return {"waypoints": [{"pos": [x, y, z], "orientation": _sample_orientation(rng, s) if ori is None else ori}]}
 
     if family == "standing":
         return [{"wait_s": u(0.4, 1.2)}]
@@ -238,7 +268,7 @@ def sample_commands(family, rng):
             "duration_s": u(1.2, 2.1),
             "torso_rpy_deg": [0, u(10, 28), u(-6, 6)],
             "hands": {
-                s: hand(u(0.37, 0.50), k * u(0.15, 0.26), z + u(0.01, 0.20))
+                s: hand(u(0.32, 0.50), k * u(0.15, 0.27), z + u(0.02, 0.22), s=s)
                 for s, k in (("left", 1), ("right", -1))
             },
         }
@@ -246,17 +276,23 @@ def sample_commands(family, rng):
             cmd["pelvis_z"] = z
         return [cmd]
     y, z = sign * u(0.13, 0.27), u(0.77, 1.05)
-    commands = [{"duration_s": u(1.0, 1.7), "hands": {side: hand(u(0.35, 0.49), y, z)}}]
+    ori = _sample_orientation(rng, side)
+    commands = [{"duration_s": u(1.0, 1.7), "hands": {side: hand(u(0.33, 0.49), y, z, s=side, ori=ori)}}]
     if family == "pull":
         commands.append(
             {
                 "duration_s": u(1.4, 2.0),
                 "base_move": {"target_xy": [-u(0.09, 0.19), 0.0]},
-                "hands": {side: dict(hand(u(0.12, 0.20), y + sign * u(0, 0.09), z), grip="power")},
+                "hands": {side: dict(hand(u(0.12, 0.22), y + sign * u(0, 0.09), z, s=side, ori=ori), grip="power")},
             }
         )
     elif family == "resume":
-        commands.append({"duration_s": u(1, 1.6), "hands": {side: hand(u(0.24, 0.38), y, u(0.72, 0.93))}})
+        commands.append(
+            {
+                "duration_s": u(1, 1.6),
+                "hands": {side: hand(u(0.24, 0.42), y, u(0.72, 1.02), s=side)},
+            }
+        )
     return commands
 
 
@@ -287,7 +323,7 @@ def solve(task):
     jac = np.zeros((39, m.nv))
     error = np.zeros(39)
     # Position and orientation scales for pelvis, torso, wrists, feet, then horizontal COM.
-    weights = np.repeat([1, 0.25, 0.4, 0.35, 2, 0.10, 2, 0.10, 6, 1.2, 6, 1.2, 0.65], 3)
+    weights = np.repeat([1, 0.25, 0.4, 0.35, 3.0, 0.60, 3.0, 0.60, 6, 1.2, 6, 1.2, 0.65], 3)
     damping = np.eye(m.nv) * 0.035**2
     geoms = np.flatnonzero((m.geom_contype != 0) | (m.geom_conaffinity != 0))
     assert np.isin(m.geom_type[geoms], (mj.mjtGeom.mjGEOM_CAPSULE, mj.mjtGeom.mjGEOM_SPHERE)).all()
