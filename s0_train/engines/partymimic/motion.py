@@ -380,7 +380,7 @@ def _resolve_clip_path(raw_path: str, data_root: Path | None, manifest_dir: Path
 
 
 _TRAIN_SPLIT_ALIASES = frozenset(("train", "training"))
-_EVAL_SPLIT_ALIASES = frozenset(("eval", "heldout", "held_out", "test", "val", "validation"))
+_EVAL_SPLIT_ALIASES = frozenset(("eval", "heldout", "held_out", "test", "val", "validation", "dev"))
 
 
 def _canonical_split(name: str) -> str:
@@ -452,7 +452,7 @@ def parse_manifest(
             req_canon = _canonical_split(split)
             cand_keys = [split]
             if req_canon == "eval":
-                cand_keys.extend(["eval", "heldout", "held_out", "test", "val", "validation"])
+                cand_keys.extend(["eval", "heldout", "held_out", "test", "val", "validation", "dev"])
                 # Only allow top-level "clips" fallback when this manifest is not a multi-split file with "train"
                 if "train" not in obj or (declared_split is not None and _canonical_split(declared_split) == "eval"):
                     cand_keys.append("clips")
