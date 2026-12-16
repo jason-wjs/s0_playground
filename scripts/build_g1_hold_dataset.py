@@ -421,8 +421,26 @@ def solve(task):
     qpos = np.empty((len(task), m.nq))
     jac = np.zeros((39, m.nv))
     error = np.zeros(39)
-    # Position and orientation scales for pelvis, torso, wrists, feet, then horizontal COM.
-    weights = np.repeat([1.0, 0.3, 0.4, 1.3, 3.5, 2.2, 3.5, 2.2, 7.0, 1.4, 7.0, 1.4, 0.65], 3)
+    # Position and orientation scales for pelvis (strong Z height tracking, free XY for COM balance),
+    # torso, wrists, feet, then horizontal COM.
+    weights = np.array(
+        [
+            1.0, 1.0, 4.0,  # pelvis pos (x, y, z)
+            0.3, 0.3, 0.3,  # pelvis ori
+            0.4, 0.4, 0.4,  # torso pos
+            1.3, 1.3, 1.3,  # torso ori
+            3.5, 3.5, 3.5,  # left wrist pos
+            2.2, 2.2, 2.2,  # left wrist ori
+            3.5, 3.5, 3.5,  # right wrist pos
+            2.2, 2.2, 2.2,  # right wrist ori
+            7.0, 7.0, 7.0,  # left foot pos
+            1.4, 1.4, 1.4,  # left foot ori
+            7.0, 7.0, 7.0,  # right foot pos
+            1.4, 1.4, 1.4,  # right foot ori
+            0.75, 0.75, 0.0,  # horizontal COM
+        ],
+        dtype=float,
+    )
     damping = np.eye(m.nv) * 0.03**2
     wrist_j_idx = [i for i, n in enumerate(spec.joint_names) if "wrist" in n]
     posture_w = np.zeros(m.nv)
@@ -473,6 +491,8 @@ def solve(task):
         wrist_ori_deg = float(np.degrees(quat_angle_rad(target[2:4, 3:], d.xquat[kp[2:4]])).max())
         if wrist_ori_deg > 6.0:
             raise Reject("wrist ori residual")
+        if abs(float(d.xpos[kp[0], 2] - target[0, 2])) > 0.025:
+            raise Reject("pelvis_z residual")
         qpos[t] = d.qpos
     v = velocities(qpos, FPS)
     v[-1] = 0
