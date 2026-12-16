@@ -287,12 +287,33 @@ def sample_commands(family, rng):
             }
         )
     elif family == "resume":
-        commands.append(
-            {
-                "duration_s": u(1, 1.6),
-                "hands": {side: hand(u(0.24, 0.42), y, u(0.72, 1.02), s=side)},
-            }
-        )
+        if rng.random() < 0.5:
+            # Crouch + lean bimanual hold -> stand up & step back (trains fast post-hold recovery).
+            z = u(0.62, 0.74)
+            commands = [
+                {
+                    "duration_s": u(1.2, 1.8),
+                    "pelvis_z": z,
+                    "torso_rpy_deg": [0, u(12, 26), u(-5, 5)],
+                    "hands": {
+                        s: hand(u(0.32, 0.48), k * u(0.16, 0.26), z + u(0.06, 0.20), s=s)
+                        for s, k in (("left", 1), ("right", -1))
+                    },
+                },
+                {
+                    "duration_s": u(0.8, 1.3),
+                    "pelvis_z": 0.7585,
+                    "torso_rpy_deg": [0, u(0, 8), 0],
+                    "base_move": {"target_xy": [-u(0.08, 0.20), u(-0.05, 0.05)], "turn_deg": u(-15, 15)},
+                },
+            ]
+        else:
+            commands.append(
+                {
+                    "duration_s": u(0.8, 1.4),
+                    "hands": {side: hand(u(0.24, 0.42), y, u(0.72, 1.02), s=side)},
+                }
+            )
     return commands
 
 
@@ -323,7 +344,7 @@ def solve(task):
     jac = np.zeros((39, m.nv))
     error = np.zeros(39)
     # Position and orientation scales for pelvis, torso, wrists, feet, then horizontal COM.
-    weights = np.repeat([1, 0.25, 0.4, 0.35, 3.0, 0.60, 3.0, 0.60, 6, 1.2, 6, 1.2, 0.65], 3)
+    weights = np.repeat([1, 0.25, 0.4, 1.0, 3.0, 1.5, 3.0, 1.5, 6, 1.2, 6, 1.2, 0.65], 3)
     damping = np.eye(m.nv) * 0.035**2
     geoms = np.flatnonzero((m.geom_contype != 0) | (m.geom_conaffinity != 0))
     assert np.isin(m.geom_type[geoms], (mj.mjtGeom.mjGEOM_CAPSULE, mj.mjtGeom.mjGEOM_SPHERE)).all()

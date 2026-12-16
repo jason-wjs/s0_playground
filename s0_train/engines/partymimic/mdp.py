@@ -85,6 +85,8 @@ class RewardCfg:
     ankle_std: float = 0.04
     w_ankle_ori: float = 0.0
     ankle_ori_std: float = 0.25
+    w_torso_ori: float = 0.0
+    torso_ori_std: float = 0.20
     w_foot_slip: float = 0.0
     """Explicit stance-foot horizontal slip penalty: -w_foot_slip * c_ref * ||v_xy||^2."""
     w_stillness: float = 0.0
@@ -140,6 +142,9 @@ class MDP:
         self.num_j = J
         if not math.isfinite(cfg.stillness_gate_m) or cfg.stillness_gate_m <= 0.0:
             raise ValueError(f"stillness_gate_m must be finite and > 0, got {cfg.stillness_gate_m}")
+        if not math.isfinite(cfg.torso_ori_std) or cfg.torso_ori_std <= 0.0:
+            raise ValueError(f"torso_ori_std must be finite and > 0, got {cfg.torso_ori_std}")
+        self._torso_idx: int | None = int(motion.kp[1]) if (motion.kp is not None and len(motion.kp) >= 2) else None
         if cfg.stillness_mode == "v2" and cfg.w_stillness > 0:
             # Kinematics in older engines exposes joint order through the motion library.
             names = getattr(kin, "joint_names", None) or getattr(motion, "joint_names", None) or ()
@@ -332,6 +337,15 @@ class MDP:
             if c.w_ankle_ori > 0:
                 e_ao = rot_angle_sq(a_ref_R, bR.index_select(-3, F)).mean(-1)
                 r_track = r_track + c.w_ankle_ori * torch.exp(-e_ao / c.ankle_ori_std**2)
+        if c.w_torso_ori > 0 and self._torso_idx is not None:
+            t_ref_R = ref_bR[..., self._torso_idx, :, :]
+            if m.dual_ref:
+                t_task_R = mm3(task_dR.squeeze(-3), quat_to_mat(t_quat[..., 1, :]))
+                t_ref_R = torch.where(has_t[..., None, None], t_task_R, t_ref_R)
+            if kp_dR is not None:
+                t_ref_R = mm3(t_ref_R, kp_dR[..., 0, :, :])
+            e_to = rot_angle_sq(t_ref_R, bR[..., self._torso_idx, :, :])
+            r_track = r_track + c.w_torso_ori * torch.exp(-e_to / c.torso_ori_std**2)
         r_rate = ((a - a_prev) ** 2).sum(-1)
         r_lim = (torch.relu(q - self.soft_hi) + torch.relu(self.soft_lo - q)).sum(-1)
         r = (r_track + c.w_action_rate * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
@@ -414,6 +428,8 @@ class MDP:
             total += c.w_wrist
         if c.w_wrist_ori > 0:
             total += c.w_wrist_ori
+        if c.w_torso_ori > 0 and self._torso_idx is not None:
+            total += c.w_torso_ori
         if self.feet:
             if c.w_ankle > 0:
                 total += c.w_ankle

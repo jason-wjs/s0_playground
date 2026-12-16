@@ -256,6 +256,8 @@ parser.add_argument("--w_ankle", type=float, default=0.0, help="Stage-2 fine ank
 parser.add_argument("--ankle_std", type=float, default=0.04, help="Stage-2 ankle position kernel std (m)")
 parser.add_argument("--w_ankle_ori", type=float, default=0.0, help="Stage-2 fine ankle orientation kernel weight")
 parser.add_argument("--ankle_ori_std", type=float, default=0.25, help="Stage-2 ankle orientation kernel std (rad)")
+parser.add_argument("--w_torso_ori", type=float, default=0.0, help="Stage-2 fine torso orientation kernel weight (0 = off)")
+parser.add_argument("--torso_ori_std", type=float, default=0.20, help="Stage-2 torso orientation kernel std (rad)")
 parser.add_argument("--w_foot_slip", type=float, default=0.0, help="Stage-2 stance-foot anti-slip penalty weight")
 parser.add_argument("--w_stillness", type=float, default=0.0, help="Stage-2 tracking-gated stillness damping weight")
 parser.add_argument("--stillness_mode", choices=("legacy", "v2"), default="legacy")
@@ -270,6 +272,8 @@ if args.max_episode_steps < 1:
     parser.error("--max_episode_steps must be positive")
 if not math.isfinite(args.stillness_gate_m) or args.stillness_gate_m <= 0.0:
     parser.error("--stillness_gate_m must be finite and positive")
+if not math.isfinite(args.torso_ori_std) or args.torso_ori_std <= 0.0:
+    parser.error("--torso_ori_std must be finite and positive")
 if args.stillness_mode == "v2":
     if not 0 <= args.stillness_floor <= 1:
         parser.error("--stillness_floor must be in [0, 1]")
@@ -405,6 +409,7 @@ mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev),
                     w_body_scale=args.w_body_scale, w_root_xy_scale=args.w_root_xy_scale,
                     w_ankle=args.w_ankle, ankle_std=args.ankle_std,
                     w_ankle_ori=args.w_ankle_ori, ankle_ori_std=args.ankle_ori_std,
+                    w_torso_ori=args.w_torso_ori, torso_ori_std=args.torso_ori_std,
                     w_foot_slip=args.w_foot_slip, w_stillness=args.w_stillness,
                     stillness_gate_m=args.stillness_gate_m, stillness_mode=args.stillness_mode,
                     stillness_floor=args.stillness_floor, stillness_world_w=args.stillness_world_w))
