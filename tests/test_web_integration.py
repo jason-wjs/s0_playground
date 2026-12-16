@@ -164,7 +164,11 @@ def test_viser_live_agent_and_recording(tracker, api):
         assert result.leakage_violations == 0
         assert result.turns_path.parent.name.startswith("agent_")
         assert api.requests[0]["model"] == "student-vlm"
-        assert app.goal.value in api.requests[0]["messages"][0]["content"]
+        prompt = api.requests[0]["messages"][0]["content"]
+        assert app.goal.value in prompt and "unitree_g1" in prompt
+        assert "hand=none" in prompt and "Dex3" not in prompt and '"power"' not in prompt
+        assert "web_head_cam" in prompt and "35 deg" in prompt and "sim_time_budget_s" not in prompt
+        assert "cannot grasp" in app.agent_hand_note.content
         observe = json.loads(result.turns_path.read_text().splitlines()[0])
         assert observe["response"]["task_prompt"] == app.goal.value
         assert app.session.task_prompt == app.session.world.scene.default_prompt

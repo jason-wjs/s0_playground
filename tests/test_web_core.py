@@ -9,7 +9,7 @@ import mujoco as mj
 import numpy as np
 import pytest
 
-from harness.broker import RobotBroker
+from harness.broker import RobotBroker, build_codex_system_prompt
 from s0_bridge.sim2sim.runner import _build_eval_model
 from web.composer import compose_world
 from web.recording import FIELDS, replay_episode_headless
@@ -69,6 +69,39 @@ def test_composed_physics_and_pd_stance(robot):
         obs = s.observe()
         assert obs["rgb"].shape == (360, 480, 3)
         assert s.perceive([[500, 500]])["points"][0]["valid"]
+
+
+@pytest.mark.parametrize("robot", ROBOTS)
+def test_live_waist_limit_matches_loaded_model(robot):
+    with WebSimSession(robot=robot) as s:
+        upper = float(np.degrees(s.model.joint("waist_pitch_joint").range[1]))
+        assert s.agent_prompt_options["pitch_bounds_deg"] == pytest.approx((-15, upper))
+        assert s.preview_command({"torso_rpy_deg": [0, upper, 0]})["status"] == "ok"
+        cmd = {"torso_rpy_deg": [0, 31, 0]}
+        assert s.preview_command(cmd)["reason"] == "OUT_OF_RANGE"
+        result = s.execute(cmd, source="agent", observe=False)
+        assert result["reason"] == "OUT_OF_RANGE"
+        assert result["details"]["bounds"][1] == pytest.approx(upper)
+        assert not s.frames
+
+
+def test_live_grip_matches_finger_actuation():
+    grasp = {"hands": {"left": {"grip": "power"}}}
+    with WebSimSession() as s:
+        oid = s.observe()["observation_id"]
+        assert s.preview_command(grasp, oid)["reason"] == "INVALID_GRIP"
+        assert s.execute(grasp, oid, observe=False)["reason"] == "INVALID_GRIP"
+        assert not s.frames and s.grip["left"] == "open"
+        assert s.preview_command(grasp)["status"] == "ok"  # manual logical-grip benchmark
+
+    if available_hands("unitree_g1")["dex3_1"]:
+        with WebSimSession(hand_id="dex3_1") as s:
+            prompt = build_codex_system_prompt("Reach.", 10, **s.agent_prompt_options)
+            assert "dex3_1" in prompt and '"power"' in prompt and "lateral" not in prompt
+            assert s.execute(grasp, source="agent", observe=False)["status"] == "ok"
+            assert s.grip["left"] == "power"
+            invalid = {"hands": {"left": {"grip": "lateral"}}}
+            assert s.execute(invalid, source="agent", observe=False)["reason"] == "INVALID_GRIP"
 
 
 def test_hand_mass_and_availability(monkeypatch, tmp_path):

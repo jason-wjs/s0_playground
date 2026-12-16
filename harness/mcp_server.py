@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
+MCP_PELVIS_Z_MAX_M = 0.85
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "s0_robot", "version": "0.1.0"}
 
@@ -263,7 +264,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "name": "robot_execute",
         "description": (
             "Compile and execute a unified parallel whole-body Sparse5 command (base_move, "
-            "pelvis_z, torso_rpy_deg, left/right hands with Dex3 grip, or direct ankles override) "
+            "pelvis_z, torso_rpy_deg, left/right hands with grip if supported, or direct ankles override) "
             "in frame O, returning a cmd-vs-measured receipt and a fresh head-camera observation."
         ),
         "inputSchema": {
@@ -316,7 +317,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                                 },
                             },
                         },
-                        "pelvis_z": {"type": "number", "minimum": 0.45, "maximum": 0.85},
+                        "pelvis_z": {"type": "number", "minimum": 0.45, "maximum": MCP_PELVIS_Z_MAX_M},
                         "torso_rpy_deg": {
                             "type": "array",
                             "items": {"type": "number"},

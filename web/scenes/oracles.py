@@ -116,9 +116,9 @@ def _commands(scene_id):
         case "home_floor_crouch_pick":
             return [
                 _motion(
-                    1.6, right=[[0.32, -0.29, 0.59], [0.36, -0.22, 0.36]], pelvis=0.55, lean=42, pitch=30
+                    1.6, right=[[0.32, -0.29, 0.59], [0.34, -0.21, 0.36]], pelvis=0.55, lean=29, pitch=30
                 ),
-                _motion(0.4, right=[0.36, -0.22, 0.36], closed=True, pelvis=0.55, lean=42, pitch=30),
+                _motion(0.4, right=[0.34, -0.21, 0.36], closed=True, pelvis=0.55, lean=29, pitch=30),
                 _motion(1.5, right=[0.41, -0.25, 1.0], closed=True, pelvis=0.76),
                 _motion(1.0, right=[0.45, 0.2, 0.99], closed=True),
                 _motion(0.6, right=[0.45, 0.2 - 0.07, 1.1], wait=1.5),

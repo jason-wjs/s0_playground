@@ -207,6 +207,7 @@ class ViserWebApp:
 
     def _driver_panel(self):
         g = self.server.gui
+        self.agent_hand_note = g.add_markdown("")
         self.drivers = {info.driver_id: info for info in list_available_drivers()}
         self.driver = g.add_dropdown("Driver", tuple(self.drivers))
         self.driver_note = g.add_markdown("")
@@ -415,6 +416,10 @@ class ViserWebApp:
             self.paths = []
             if self._replay is None:
                 self._align()
+                self.agent_hand_note.content = (
+                    "**Bare wrists cannot grasp.** Select a hand in Session Setup and reset."
+                    if world.hand_id == "none" else f"Active hand · {world.hand_id}"
+                )
                 self._message(
                     f"{self.session.robot} · {self.session.policy_yaml.stem if self.session.policy else PD}"
                 )

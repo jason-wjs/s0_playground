@@ -331,7 +331,7 @@ class _Run:
         self.key = _resolve_api_key(config)
         self.broker = _LiveBroker(session, config, self.emit, self.key, self.cancel_event)
         safe_task = self.broker._sanitize_str(str(config.task_prompt or session.task_prompt))
-        self.prompt = build_codex_system_prompt(safe_task, config.max_calls)
+        self.prompt = build_codex_system_prompt(safe_task, config.max_calls, **session.agent_prompt_options)
 
     def check_stop(self) -> None:
         if self.cancel_event.is_set():

@@ -22,11 +22,12 @@ from s0_data.agent_synth.online import (
     OnlineSparse5Compiler,
     OnlineStartState,
     palm_axes_from_quat,
+    pelvis_z_bounds,
     wrist_to_palm_pose,
     yaw_from_quat_wxyz,
 )
 
-from .composer import BodyControl, ComposedWorld, compose_world
+from .composer import HEAD_TILT_DEG, BodyControl, ComposedWorld, compose_world
 from .recording import digest
 from .registry import HANDS, ROOT, discover_trackers
 from .scenes.empty_sandbox import b1_commands
@@ -115,7 +116,11 @@ class WebSimSession:
             self.window = self.policy.W
             self.body.kp = self.policy.target_kp
             self.body.kd = self.policy.target_kd
-        self.compiler = OnlineSparse5Compiler()
+        low, high = np.degrees(self.model.joint("waist_pitch_joint").range)
+        self.compiler = OnlineSparse5Compiler(
+            waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high)))
+        )
+        self.grip_modes = () if self.world.hand_id == "none" else ("open", "closed", "power", "pinch")
         self.governor = AgentCommandGovernor(
             GovernorConfig(
                 window_steps=self.window,
@@ -145,6 +150,28 @@ class WebSimSession:
         self._reset(self.seed)
         self._thread = threading.Thread(target=self._owner, daemon=True, name="web-sim")
         self._thread.start()
+
+    @property
+    def agent_prompt_options(self):
+        timing = (
+            "Physics pauses between calls."
+            if self.paused
+            else "Physics continues at 50 Hz while you think. Observe again before acting on old coordinates."
+        )
+        return dict(
+            robot=self.robot,
+            hand_id=self.world.hand_id,
+            grip_modes=self.grip_modes,
+            camera=self.world.head_cam_name,
+            camera_tilt_deg=HEAD_TILT_DEG,
+            pitch_bounds_deg=self.compiler.waist_pitch_bounds_deg,
+            pelvis_bounds_m=pelvis_z_bounds(self.spec.morphology.height_m),
+            timing=(
+                f"{timing} Omitted arm and torso targets can persist. For a stationary reach, "
+                "step closer first, keep the unused arm at home and avoid holding both arms "
+                "extended while crouched or leaning. Return upright before a long hold."
+            ),
+        )
 
     def _owner(self):
         deadline = time.monotonic() + DT
@@ -378,22 +405,28 @@ class WebSimSession:
             "fell": self.fell,
         }
 
-    def _compile(self, command, observation_id=None, frame=None):
+    def _compile(self, command, observation_id=None, frame=None, *, agent=False):
         if observation_id is not None:
             if observation_id not in self._obs:
                 raise CommandRejectedError("OBSERVATION_STALE", "Unknown observation. Observe again.")
             frame = self._obs[observation_id][2]["obs_frame"]
         start = self._start(frame)
         traj = self.compiler.compile(start, command)
-        if self.world.hand_id != "none" and any(mode == "lateral" for _, _, mode in traj.finger_schedule):
-            raise CommandRejectedError("INVALID_GRIP", "This hand has no lateral preset.")
+        for _, _, mode in traj.finger_schedule:
+            if self.grip_modes and mode not in self.grip_modes:
+                raise CommandRejectedError("INVALID_GRIP", f"This hand has no {mode} preset.")
+            # Manual bare-wrist benchmarks record logical intent without actuation.
+            if not self.grip_modes and agent and mode != "open":
+                raise CommandRejectedError(
+                    "INVALID_GRIP", "Bare wrists cannot grasp. Select a hand in Session Setup and reset."
+                )
         return start.obs_frame, traj
 
     def preview_command(self, command_dict, observation_id=None):
         def preview():
             t = time.perf_counter()
             try:
-                _, traj = self._compile(command_dict, observation_id)
+                _, traj = self._compile(command_dict, observation_id, agent=observation_id is not None)
             except (ValueError, TypeError, KeyError) as exc:
                 return _reject(exc)
             pos = traj.sparse5_pos_W
@@ -440,7 +473,7 @@ class WebSimSession:
         try:
             if self.fell:
                 raise CommandRejectedError("FELL", "Reset before executing another command.")
-            frame, traj = self._compile(command, observation_id, frame)
+            frame, traj = self._compile(command, observation_id, frame, agent=source == "agent")
         except (ValueError, TypeError, KeyError) as exc:
             rejected = _reject(exc)
             entry.update(status="rejected", error=rejected)

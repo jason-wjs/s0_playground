@@ -20,6 +20,7 @@ from typing import Any, Sequence
 import numpy as np
 from PIL import Image
 
+from harness.mcp_server import MCP_PELVIS_Z_MAX_M
 from harness.verifier import FORBIDDEN_PATH_RE, FORBIDDEN_PRIVATE_TOKENS
 
 ALLOWED_BROKER_OPS: frozenset[str] = frozenset(
@@ -522,9 +523,48 @@ class RobotBroker:
 # ---------------------------------------------------------------------------
 
 
-def build_codex_system_prompt(task_prompt: str, max_calls: int) -> str:
-    """Build concise, zero-leakage system instructions for native G1FloatingBody MCP evaluation."""
-    return f"""You are controlling a Unitree G1 humanoid robot with native 7-DoF Dex3 hands in a physics simulator.
+def build_codex_system_prompt(
+    task_prompt: str,
+    max_calls: int,
+    *,
+    robot: str = "Unitree G1",
+    hand_id: str = "native 7-DoF Dex3",
+    grip_modes: tuple[str, ...] = ("open", "closed", "power", "pinch", "lateral"),
+    camera: str = "robot0_head_camera",
+    camera_tilt_deg: float = 44,
+    pitch_bounds_deg: tuple[float, float] = (-15, 29),
+    pelvis_bounds_m: tuple[float, float] = (0.55, 0.80),
+    timing: str | None = None,
+) -> str:
+    """Describe the active simulator. Defaults are for the native G1 MCP runner."""
+    max_z = min(pelvis_bounds_m[1], MCP_PELVIS_Z_MAX_M)
+    # Round inward so a model copying the displayed limit will pass validation.
+    max_pitch = np.floor(pitch_bounds_deg[1] * 100) / 100
+    if grip_modes:
+        hardware = f"with {hand_id} hands"
+        grip = f'`grip`: {"|".join(json.dumps(mode) for mode in grip_modes)}, `grip_at`: "start"|"end".'
+        orientation_tips = """- Palm orientation guidance:
+  - `orientation="down"` is most natural for horizontal bars/handles and top-down grasps;
+  - `orientation="inward"` is best for vertical handles, cans, bottles, and side grasps (note hand geometry: `left` hand `"inward"` palm faces right/`-Y`, `right` hand `"inward"` palm faces left/`+Y` — choose the hand whose fingers enter the open gap behind a vertical handle or approach an object from its clear side);
+  - Avoid `forward` or extreme `up` supination at chest height (wrist joint limits and awkward torque)."""
+        grasp_tips = """
+- After closing fingers on an object (`grip: "power"` or `"pinch"`, `grip_at: "end"`, `wait_s: 0.25`), check the fresh image before lifting or transporting.
+- When placing an object, open the gripper, withdraw the hand cleanly away (`home: true` or lift >= 15 cm), and settle briefly (`wait_s >= 0.8`) so the object rests completely untouched."""
+    else:
+        hardware = "with bare wrists (hand=none, no actuated fingers)"
+        grip = (
+            "Omit `grip` and `grip_at`. You cannot close fingers or grasp. "
+            'If the task requires grasping, finish with status="failed" and explain the missing hand.'
+        )
+        orientation_tips = ""
+        grasp_tips = ""
+    if timing is None:
+        timing = (
+            "Every observation and execute receipt reports `sim_time_remaining_s` "
+            "(out of `sim_time_budget_s`) and `steps_remaining`. Use brisk `duration_s` "
+            "(`0.8-1.5 s` for reaches/pulls, `0.2-0.3 s` `wait_s` for grip close)."
+        )
+    return f"""You are controlling a {robot} humanoid robot {hardware} in a physics simulator.
 
 TASK GOAL:
 {task_prompt}
@@ -537,33 +577,26 @@ AVAILABLE MCP TOOLS (budget: {max_calls} calls; robot_finish is always allowed):
 5. `robot_finish(status, summary)`: End the episode. Set `status="success"` ONLY if you have visually confirmed the task goal is genuinely completed; otherwise set `status="failed"`.
 
 HARDWARE & CAMERA FACTS:
-- The head camera (`robot0_head_camera`) is FIXED to the torso and pitched ~44 deg downward (there is NO neck pan/tilt). To look up/down/sideways, lean/twist the torso via `torso_rpy_deg` (`[roll, pitch, yaw]`, pitch in `[-15, 45]` deg, yaw in `[-45, 45]` deg) or turn the base via `base_move.turn_deg`.
+- The head camera (`{camera}`) is FIXED to the torso and pitched ~{camera_tilt_deg:g} deg downward (there is NO neck pan/tilt). To look up/down/sideways, lean/twist the torso via `torso_rpy_deg` (`[roll, pitch, yaw]`, pitch in `[{pitch_bounds_deg[0]:g}, {max_pitch:g}]` deg, yaw in `[-45, 45]` deg) or turn the base via `base_move.turn_deg`.
 - Always call `robot_observe` first, then `robot_perceive` / `robot_perceive_region` on visible targets before reaching so your 3D coordinates in frame `O` are exact.
-- Native Dex3 hands support `grip`: `"open"`, `"closed"`, `"power"`, `"pinch"`, `"lateral"` with `grip_at`: `"start"` or `"end"`.
 - Palm orientation presets: `"inward"`, `"down"`, `"up"`, `"forward"`, or custom `{{"normal": [nx,ny,nz], "fingers": [fx,fy,fz]}}`.
-- Dex3 grasp orientation guidance:
-  - `orientation="down"` is most natural for horizontal bars/handles and top-down grasps;
-  - `orientation="inward"` is best for vertical handles, cans, bottles, and side grasps (note hand geometry: `left` hand `"inward"` palm faces right/`-Y`, `right` hand `"inward"` palm faces left/`+Y` — choose the hand whose fingers enter the open gap behind a vertical handle or approach an object from its clear side);
-  - Avoid `forward` or extreme `up` supination at chest height (wrist joint limits and awkward torque).
+{orientation_tips}
 
 COMMAND SCHEMA (`command` dict in `robot_execute`):
 - `duration_s` (optional float in [0.4, 8.0]), `wait_s` (optional float in [0.0, 4.0]), `auto_slow` (default true).
 - `base_move`: `{{"target_xy": [dx, dy], "turn_deg": deg}}` in frame `O` (can run simultaneously with `hands`, `pelvis_z`, `torso_rpy_deg`!).
-- `pelvis_z`: float in [0.55, 0.80] m (crouch lower for low drawers/tables).
+- `pelvis_z`: float in [{pelvis_bounds_m[0]:g}, {max_z:g}] m if specified. Omit to retain the current height.
 - `torso_rpy_deg`: `[roll, pitch, yaw]` in degrees.
 - `hands`: `{{"left": ..., "right": ...}}` where each hand takes:
   - `frame`: `"O"` (world-fixed in current observation frame) or `"pelvis"` (moves with pelvis while walking/carrying),
   - `waypoints`: list of `{{"pos": [x, y, z], "t_frac": 0.5, "orientation": "inward"|"down"|"up"|"forward"}}`,
   - `home`: true (return arm to neutral stance),
-  - `grip`: `"open"|"closed"|"power"|"pinch"|"lateral"`, `grip_at`: `"start"|"end"`.
+  - {grip}
 
 STRATEGY & TIMING TIPS:
-- Every observation and execute receipt reports `sim_time_remaining_s` (out of `sim_time_budget_s`) and `steps_remaining`. Use brisk `duration_s` (`0.8-1.5 s` for reaches/pulls, `0.2-0.3 s` `wait_s` for grip close) and combine parallel motions (`base_move` + `hands` + `pelvis_z`) so episodes finish comfortably inside `sim_time_budget_s`.
-- Combine motions cleanly: e.g., walk closer (`base_move`) before reaching, or pull a door/drawer while stepping back or rotating the torso simultaneously (`base_move` + `torso_rpy_deg` + `hands` in `frame="O"`).
-- After closing fingers on an object (`grip: "power"` or `"pinch"`, `grip_at: "end"`, `wait_s: 0.25`), check the fresh image before lifting or transporting.
-- Completion hygiene before calling `robot_finish`:
-  - When placing an object into a container, open the gripper, withdraw the hand cleanly away (`home: true` or lift >= 15 cm), and settle briefly (`wait_s >= 0.8`) so the object rests completely untouched.
-  - When opening a drawer or hinged door, pull it generously open (at least halfway / clearly wide open along its slide or hinge arc, not just slightly ajar) and hold briefly (`wait_s >= 0.5`) so it does not rebound.
+- {timing}
+- Combine motions cleanly: e.g., walk closer (`base_move`) before reaching, or pull a door/drawer while stepping back or rotating the torso simultaneously (`base_move` + `torso_rpy_deg` + `hands` in `frame="O"`).{grasp_tips}
+- When opening a drawer or hinged door, pull it generously open (at least halfway / clearly wide open along its slide or hinge arc, not just slightly ajar) and hold briefly (`wait_s >= 0.5`) so it does not rebound.
 - Be honest with `robot_finish`: never claim `"success"` unless the final image clearly shows the goal satisfied.
 """
 

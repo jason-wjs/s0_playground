@@ -2018,6 +2018,10 @@ def _measure_peak_speeds(
 # ---------------------------------------------------------------------------
 
 
+def pelvis_z_bounds(height_m: float) -> tuple[float, float]:
+    return 0.42 * height_m, 0.65 * height_m
+
+
 def compile_command(
     start: OnlineStartState,
     command: Sparse5Command | dict[str, Any],
@@ -2030,6 +2034,7 @@ def compile_command(
     max_ankle_speed_mps: float = 3.2,
     max_duration_s: float = 10.0,
     auto_slow: bool | None = None,
+    waist_pitch_bounds_deg: tuple[float, float] | None = None,
 ) -> CompiledTrajectory:
     """Compile a high-level ``Sparse5Command`` from live ``OnlineStartState`` into a 50 Hz trajectory."""
     t_start = time.perf_counter()
@@ -2056,10 +2061,21 @@ def compile_command(
         homes = {side: HandCommand(home=True) for side in ("left", "right")}
         cmd = replace(cmd, hands={**homes, **cmd.hands})
 
-    # Validate morphology-dependent bounds BEFORE synthesizing
+    # Explicit torso targets use a level pelvis. Reject unreachable pitch instead
+    # of changing the requested pose or silently saturating the waist.
+    if cmd.torso_rpy_deg is not None and waist_pitch_bounds_deg is not None:
+        pitch = cmd.torso_rpy_deg[1]
+        low, high = waist_pitch_bounds_deg
+        if not low - 1e-6 <= pitch <= high + 1e-6:
+            raise CommandRejectedError(
+                "OUT_OF_RANGE",
+                f"Torso pitch {pitch:g} deg exceeds {prof.name} waist range "
+                f"[{low:.3f}, {high:.3f}] deg. Reduce lean or move closer.",
+                {"pitch_deg": pitch, "bounds": [low, high]},
+            )
+
     if cmd.pelvis_z is not None:
-        z_min = 0.42 * prof.height_m
-        z_max = 0.65 * prof.height_m
+        z_min, z_max = pelvis_z_bounds(prof.height_m)
         if not (z_min - 1e-6 <= cmd.pelvis_z <= z_max + 1e-6):
             raise CommandRejectedError(
                 "OUT_OF_RANGE",
@@ -2431,6 +2447,7 @@ class OnlineSparse5Compiler:
     max_ankle_speed_mps: float = 3.2
     max_duration_s: float = 10.0
     auto_slow: bool = True
+    waist_pitch_bounds_deg: tuple[float, float] | None = None
 
     def compile(
         self,
@@ -2458,6 +2475,7 @@ class OnlineSparse5Compiler:
             max_ankle_speed_mps=self.max_ankle_speed_mps,
             max_duration_s=self.max_duration_s,
             auto_slow=eff_auto,
+            waist_pitch_bounds_deg=self.waist_pitch_bounds_deg,
         )
 
 

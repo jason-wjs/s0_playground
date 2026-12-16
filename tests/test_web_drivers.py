@@ -29,6 +29,7 @@ from web.drivers import (
 
 
 class Session:
+    agent_prompt_options = {"robot": "unitree_h2", "hand_id": "none", "grip_modes": (), "timing": "Paused."}
     task_prompt = "Look at the box."
 
     def observe(self):
@@ -438,7 +439,7 @@ def test_openai_multimodal(api, tmp_path, monkeypatch, from_env):
             for t in MCP_TOOLS
         ]
         messages = body["messages"]
-        assert messages[0]["content"] == build_codex_system_prompt("My task", 20)
+        assert messages[0]["content"] == build_codex_system_prompt("My task", 20, **Session.agent_prompt_options)
         assert "benchmark_result" not in json.dumps(messages)
         assert secret not in json.dumps(messages)
         if index:

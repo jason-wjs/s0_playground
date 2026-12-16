@@ -18,7 +18,7 @@ Expand **Session Setup**, select **Robot**, **Hand**, **Tracker**, **Scene**, **
 | `agibot_a3` | `omnihand_std` with closed-chain body |
 | `unitree_h2` | `inspire_rh56` |
 
-Every robot also supports `none` for bare wrists. Grip commands then record intent only. **PD standing only** balances the robot and drives the fingers. Select an ONNX tracker for walking and reaching.
+Every robot also supports `none` for bare wrists. With bare wrists, manual grip commands record intent only. Live Agent rejects requests to close the fingers. Select a physical hand and reload the world before running a grasping task. **PD standing only** balances the robot and drives the fingers. Select an ONNX tracker for walking and reaching.
 
 The launcher searches `outputs/deploy` for policy YAML files and their ONNX models. Select a specific bundle by its relative path or use **Custom YAML**. Use `--deploy-root` or `S0_DEPLOY_ROOT` for another directory.
 
@@ -37,7 +37,7 @@ S0_DEPLOY_ROOT=/data_sjy/sjy/s0_playground/runs/deploy MUJOCO_GL=egl uv run s0-w
 2. Edit the generated **Sparse5Command** JSON if needed. **Preview agent_synth** compiles the path without moving the robot. **Execute on Tracker** runs it. Green markers show targets and blue markers show measurements.
 3. Try **Push Perturbation** in **Session Setup**. Inspect **Head RGB**, tracking errors and **Check verifier** in **Replay & Inspector**.
 
-**Paused** freezes simulation between commands. **Unpaused 50Hz** keeps balancing during editing and model inference, so observations can become stale. Observe again after drift.
+**Paused** freezes simulation between commands. **Unpaused 50Hz** keeps balancing during editing and model inference, so observations can become stale. Observe again after drift. Web preview and execution reject explicit torso pitches outside the loaded waist limits. A reachable angle alone does not guarantee a stable hold. Step closer before reaching and bring the unused arm home when possible.
 
 ## Live Agent
 

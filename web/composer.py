@@ -19,6 +19,9 @@ from .registry import SCENES, available_hands, robot_spec
 from .scenes.base import BaseScene
 
 
+HEAD_TILT_DEG = 35
+
+
 class BareWrists:
     """Grip requests are recorded as intent only. There are no finger motors."""
 
@@ -75,9 +78,9 @@ def _physics(mspec, spec, closed):
 
 
 def _cameras(mspec, spec):
-    # MuJoCo uses camera -Z forward. Aim 35 degrees down from torso +X.
+    # MuJoCo uses camera -Z forward. Aim down from torso +X.
     h = spec.morphology.height_m
-    tilt = np.deg2rad(35)
+    tilt = np.deg2rad(HEAD_TILT_DEG)
     if mspec.camera("web_head_cam") is None:
         mspec.body(spec.sparse5_bodies[1]).add_camera(
             name="web_head_cam",
