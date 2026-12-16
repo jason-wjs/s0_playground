@@ -108,7 +108,8 @@ def _commands(scene_id):
             return [
                 *_pick(0.43, -0.205, 0.8),
                 _motion(0.6, right=[0.43, -0.205, 0.98], closed=True),
-                _motion(2.0, step=0.95),
+                _motion(1.5, step=0.55),
+                _motion(1.5, step=0.55),
                 _motion(0.75, right=[0.41, 0.13, 1.02], closed=True),
                 _motion(0.6, right=[0.41, 0.1, 1.1], wait=1.5),
             ]
