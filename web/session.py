@@ -1,0 +1,861 @@
+"""One writer for MuJoCo state. Preview, rendering and Viser read snapshots."""
+
+from __future__ import annotations
+
+import json
+import math
+import queue
+import threading
+import time
+from concurrent.futures import Future
+from copy import deepcopy
+from pathlib import Path
+
+import mujoco as mj
+import numpy as np
+
+from s0_bridge.agent_api.governor import AgentCommandGovernor, GovernorConfig
+from s0_bridge.agent_api.schema import Sparse5Frame
+from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig, Sparse5RuntimePolicy
+from s0_data.agent_synth.online import (
+    CommandRejectedError,
+    OnlineSparse5Compiler,
+    OnlineStartState,
+    palm_axes_from_quat,
+    wrist_to_palm_pose,
+    yaw_from_quat_wxyz,
+)
+
+from .composer import BodyControl, ComposedWorld, compose_world
+from .recording import digest
+from .registry import HANDS, ROOT, discover_trackers
+from .scenes.empty_sandbox import b1_commands
+
+DT = 0.02
+SIDES = ("left", "right")
+
+
+def _reject(exc):
+    return {
+        "status": "rejected",
+        "reason": getattr(exc, "reason", "INVALID_SCHEMA"),
+        "message": getattr(exc, "message", str(exc)),
+        "details": getattr(exc, "details", {}),
+    }
+
+
+def _yaw(pose):
+    return math.degrees(yaw_from_quat_wxyz(pose[0, 3:]))
+
+
+def _errors(ref, meas, grip, frame=None):
+    yaw = _yaw(ref)
+    actual = _yaw(meas)
+    if frame is not None:
+        yaw -= math.degrees(frame.yaw_w)
+        actual -= math.degrees(frame.yaw_w)
+    errors = {
+        "pelvis_yaw_cmd_deg": (yaw + 180) % 360 - 180,
+        "pelvis_yaw_meas_deg": (actual + 180) % 360 - 180,
+        "pelvis_yaw_err_deg": abs((actual - yaw + 180) % 360 - 180),
+        "grip": grip.copy(),
+    }
+    for idx, name in [(0, "pelvis"), (2, "left_palm"), (3, "right_palm")]:
+        cmd, real = ref[idx, :3], meas[idx, :3]
+        field = "pelvis_pos" if idx == 0 else name
+        errors[field + "_err_m"] = float(np.linalg.norm(cmd - real))
+        if frame is not None:
+            errors[name + "_cmd_O"] = frame.world_to_O_point(cmd).tolist()
+            errors[name + "_meas_O"] = frame.world_to_O_point(real).tolist()
+    return errors
+
+
+class WebSimSession:
+    def __init__(
+        self,
+        world: ComposedWorld | None = None,
+        *,
+        robot="unitree_g1",
+        scene="empty_sandbox",
+        hand_id="none",
+        closed_chain=None,
+        seed=None,
+        policy_yaml=None,
+        paused=True,
+    ):
+        self.world = world or compose_world(robot, hand_id, scene, seed or 0, closed_chain)
+        self.model = self.world.model
+        self.data = mj.MjData(self.model)
+        self.spec = self.world.robot_spec
+        self.robot = self.spec.name
+        self.task_prompt = self.world.scene.default_prompt
+        self.seed = self.world.seed if seed is None else seed
+        self.paused = paused
+        self.body = BodyControl(self.world)
+        self.bids = [self.model.body(b).id for b in self.spec.sparse5_bodies]
+        self.robot_geoms = self.model.body_rootid[self.model.geom_bodyid] == self.bids[0]
+        self._same_hand_sets = tuple(getattr(self.world.hand_controller, "_fingers", {}).values())
+        self.policy_yaml = Path(policy_yaml).expanduser().resolve() if policy_yaml else None
+        self.policy = None
+
+        self.tracker_sha256 = None
+        self.yaml_sha256 = digest(self.policy_yaml)
+        self.window = 10
+        if self.policy_yaml:
+            cfg = Sparse5PolicyConfig.from_yaml(self.policy_yaml)
+            self.tracker_sha256 = digest(cfg.model_path)
+            if cfg.control_freq_hz != 50 or tuple(cfg.sparse5_bodies) != self.spec.sparse5_bodies:
+                raise ValueError("Expected 50 Hz tracker with matching Sparse5 bodies")
+            self.policy = Sparse5RuntimePolicy(
+                cfg,
+                expected_robot=self.robot,
+                target_joint_names=self.spec.joint_names,
+                intra_op_num_threads=1,
+            )
+            self.window = self.policy.W
+            self.body.kp = self.policy.target_kp
+            self.body.kd = self.policy.target_kd
+        self.compiler = OnlineSparse5Compiler()
+        self.governor = AgentCommandGovernor(
+            GovernorConfig(
+                window_steps=self.window,
+                drift_kp=0.5,
+                drift_vmax=0.25,
+                arm_reach_m=0.72 * self.spec.morphology.height_m / 1.29,
+                max_lin_vel_mps=2.5,
+                max_ang_vel_radps=8.0,
+            )
+        )
+        # Use the same virtual grasp centers as the G1 B1 command set. No added mass.
+        self.hand_spec = None
+        if self.world.hand_id != "none":
+            mount = self.world.hand_controller.hand.supported_robots[self.robot]
+            self.hand_spec = {
+                "palm_offset_m": mount["palm_offset_left"],
+                "palm_quat_wxyz": mount["palm_quat_wxyz"],
+            }
+        elif self.robot == "unitree_g1":
+            self.hand_spec = {"palm_offset_m": [0.115, -0.047, 0]}
+        self._renderer = None
+        self._requests = queue.Queue()
+        self._lock = threading.Lock()
+        self._closed = threading.Event()
+        self._cancel = threading.Event()
+        self._obs_count = 0
+        self._reset(self.seed)
+        self._thread = threading.Thread(target=self._owner, daemon=True, name="web-sim")
+        self._thread.start()
+
+    def _owner(self):
+        deadline = time.monotonic() + DT
+        try:
+            while True:
+                now = time.monotonic()
+                overdue = not self.paused and not self.fell and now >= deadline
+                if overdue:
+                    self._idle()
+                    deadline = max(deadline + DT, time.monotonic())
+                timeout = (
+                    0.0
+                    if overdue
+                    else (None if self.paused or self.fell else max(0.0, deadline - now))
+                )
+                try:
+                    request = self._requests.get(timeout=timeout)
+                except queue.Empty:
+                    if not overdue and not self.paused and not self.fell:
+                        self._idle()
+                        deadline = max(deadline + DT, time.monotonic())
+                    continue
+                if request is None:
+                    return
+                fn, result = request
+                try:
+                    before = len(self.history)
+                    was_paused = self.paused
+                    value = fn()
+                    if before != len(self.history) or (was_paused and not self.paused):
+                        deadline = time.monotonic() + DT
+                    result.set_result(value)
+                except Exception as exc:  # noqa: BLE001 - propagate the original exception to the caller
+                    result.set_exception(exc)
+        finally:
+            # A failed idle tick must never leave an RPC blocked on an orphaned Future.
+            with self._lock:
+                self._closed.set()
+                while not self._requests.empty():
+                    pending = self._requests.get_nowait()
+                    if pending is not None:
+                        pending[1].set_exception(RuntimeError("Simulation owner stopped"))
+            if self._renderer is not None:
+                self._renderer.close()
+
+    def _call(self, fn):
+        result = Future()
+        with self._lock:
+            if self._closed.is_set() or not self._thread.is_alive():
+                raise RuntimeError("Session closed")
+            self._requests.put((fn, result))
+        return result.result()
+
+    def close(self):
+        with self._lock:
+            self._closed.set()
+            self._requests.put(None)
+        self._thread.join()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def cancel(self) -> None:
+        """Interrupt the owner directly, even while execute is blocking its queue."""
+        self._cancel.set()
+
+    def clear_cancel(self) -> None:
+        self._cancel.clear()
+
+    def set_paused(self, paused: bool) -> None:
+        """Transition simulation clock on the owner thread so blocked waits wake cleanly."""
+
+        def _apply() -> None:
+            self.paused = bool(paused)
+
+        self._call(_apply)
+
+    def reset(self, seed=None):
+        return self._call(lambda: self._reset(self.seed if seed is None else seed))
+
+    def _measure(self):
+        return np.column_stack((self.data.xpos[self.bids], self.data.xquat[self.bids]))
+
+    def _reset(self, seed):
+        # Clear prior cancellation only once the owner actually begins resetting.
+        self._cancel.clear()
+        self.seed = seed
+        self.body.reset(self.data, seed)
+        self.history = []
+        self.commands = []
+        self.frames = []
+        self._obs = {}
+        self.latest_observation_id = None
+        self.fell = False
+        self.idle_ticks = 0
+        self.idle_pelvis_drift_m = self.idle_palm_drift_m = 0.0
+        self._idle_start = None
+        self.idle_grip_drop = False
+        self.drift_windows = {}
+        self.grip = dict.fromkeys(SIDES, "open")
+        self._grip_change = dict.fromkeys(SIDES, 0)
+        self._seq = 0
+        if self.policy:
+            self.policy.reset()
+            self.policy.activate()
+        self.sparse5_meas = self._measure()
+        self.sparse5_ref = self.sparse5_meas.astype(np.float32)
+        self.governor.reset(self.sparse5_ref, now_s=self.data.time)
+        for _ in range(25):
+            if self._closed.is_set():
+                break
+            self._tick(self._hold(), settle=True)
+        self.sparse5_ref = self.sparse5_meas.astype(np.float32)
+        self.governor.reset(self.sparse5_ref, now_s=self.data.time)
+        start = self._start()
+        self._offsets = [start.palm_offset_for_side(s) for s in SIDES]
+        self._publish(0.0, False)
+
+    def _start(self, frame=None):
+        pos, quat = self.sparse5_meas[:, :3], self.sparse5_meas[:, 3:]
+        start = OnlineStartState.from_world(self.robot, pos, quat, hand_spec=self.hand_spec)
+        if frame is not None:
+            if (
+                np.linalg.norm(frame.origin_w - start.obs_frame.origin_w) > 0.1
+                or abs((math.degrees(frame.yaw_w - start.obs_frame.yaw_w) + 180) % 360 - 180) > 10
+            ):
+                raise CommandRejectedError("OBSERVATION_STALE", "Pelvis moved. Observe again.")
+            start.obs_frame = frame
+            start.sparse5_pos_O, start.sparse5_quat_O = frame.world_to_O_pose(pos, quat)
+        return start
+
+    def _palms(self, pose):
+        result = pose.astype(float, copy=True)
+        for i, offset in enumerate(self._offsets, 2):
+            result[i, :3], result[i, 3:] = wrist_to_palm_pose(pose[i, :3], pose[i, 3:], *offset)
+        return result
+
+    def _hold(self):
+        return np.repeat(self.sparse5_ref[None], self.window + 1, axis=0)
+
+    def _idle(self):
+        if self._idle_start is None:
+            self._idle_start = self._palms(self.sparse5_meas)
+        self.idle_ticks += 1
+        self._tick(self._hold())
+        drift = np.linalg.norm((self._palms(self.sparse5_meas) - self._idle_start)[:, :3], axis=1)
+        self.idle_pelvis_drift_m = max(self.idle_pelvis_drift_m, float(drift[0]))
+        self.idle_palm_drift_m = max(self.idle_palm_drift_m, float(max(drift[2:4])))
+
+        # Project measured finger closure onto the requested preset, as in the B1 hold gate.
+        for side, mode in self.grip.items():
+            if self.world.hand_id == "none" or mode != "closed" or self._seq - self._grip_change[side] < 25:
+                continue
+            target = self.world.hand_controller.hand.presets["close"][side]
+            angles = np.array([self.data.joint(name).qpos[0] for name in target])
+            desired = np.array(list(target.values()))
+            if angles @ desired < 0.35 * (desired @ desired):
+                self.idle_grip_drop = True
+        if self.idle_ticks in (1500, 3000):
+            self.drift_windows[self.idle_ticks // 50] = (
+                self.idle_pelvis_drift_m,
+                self.idle_palm_drift_m,
+            )
+
+    def _tick(self, window, settle=False):
+        d, b = self.data, self.body
+        self.sparse5_ref = window[0].copy()
+        self._seq += 1
+        self.governor.ingest(
+            Sparse5Frame(self.sparse5_ref, d.time, self._seq, future_keypoints=window),
+            now_s=d.time,
+        )
+        governed = self.governor.step(self.sparse5_meas[0, :2], now_s=d.time)
+        if self.policy:
+            target, _ = self.policy.step(
+                d.qpos[b.q],
+                d.qvel[b.v],
+                self.sparse5_meas[0, 3:],
+                d.qvel[3:6],
+                governed,
+                input_in_target_order=True,
+            )
+        else:
+            target = b.standing_target(d)
+        sat = b.step(d, target, self.grip)
+        self.sparse5_meas = self._measure()
+        self.fell |= bool(
+            self.sparse5_meas[0, 2] < 0.45 * self.spec.morphology.standing_pelvis_z_m
+            or d.xmat[self.bids[0], 8] < 0.5
+            or not np.isfinite(d.qpos).all()
+            or d.warning.number[mj.mjtWarning.mjWARN_BADQACC]
+        )
+        if settle:
+            return
+        collision = False
+        for c in d.contact:
+            if c.dist >= -0.005 or not self.robot_geoms[c.geom].all():
+                continue
+            b1, b2 = int(self.model.geom_bodyid[c.geom1]), int(self.model.geom_bodyid[c.geom2])
+            # Exclude empty-fist contacts between fingers of the same hand; keep hand-to-body & cross-hand.
+            if any(b1 in hand_set and b2 in hand_set for hand_set in self._same_hand_sets):
+                continue
+            collision = True
+            break
+        self.history.append({**self.world.scene.sample(self.model, d), "fell": self.fell})
+        self._publish(sat, collision)
+        self.frames.append(self.snapshot)
+
+    def _publish(self, sat, collision):
+        d = self.data
+        self.snapshot = {
+            "sim_time_s": float(d.time),
+            "qpos": d.qpos.copy(),
+            "qvel": d.qvel.copy(),
+            "sparse5_ref_pos": self.sparse5_ref[:, :3],
+            "sparse5_ref_quat": self.sparse5_ref[:, 3:],
+            "sparse5_meas_pos": self.sparse5_meas[:, :3],
+            "sparse5_meas_quat": self.sparse5_meas[:, 3:],
+            "ctrl": d.ctrl.copy(),
+            "torque_sat": sat,
+            "self_coll": collision,
+            "torque_sat_pct": float(sat * 100),
+            "self_coll_pct": float(collision * 100),
+            "cmd_vs_measured": _errors(
+                self._palms(self.sparse5_ref), self._palms(self.sparse5_meas), self.grip
+            ),
+            "idle_ticks": self.idle_ticks,
+            "fell": self.fell,
+        }
+
+    def _compile(self, command, observation_id=None, frame=None):
+        if observation_id is not None:
+            if observation_id not in self._obs:
+                raise CommandRejectedError("OBSERVATION_STALE", "Unknown observation. Observe again.")
+            frame = self._obs[observation_id][2]["obs_frame"]
+        start = self._start(frame)
+        traj = self.compiler.compile(start, command)
+        if self.world.hand_id != "none" and any(mode == "lateral" for _, _, mode in traj.finger_schedule):
+            raise CommandRejectedError("INVALID_GRIP", "This hand has no lateral preset.")
+        return start.obs_frame, traj
+
+    def preview_command(self, command_dict, observation_id=None):
+        def preview():
+            t = time.perf_counter()
+            try:
+                _, traj = self._compile(command_dict, observation_id)
+            except (ValueError, TypeError, KeyError) as exc:
+                return _reject(exc)
+            pos = traj.sparse5_pos_W
+            return {
+                "status": "ok",
+                "compile_ms": (time.perf_counter() - t) * 1000,
+                "duration_s": len(pos) * DT,
+                "positions": pos,
+                "quaternions": traj.sparse5_quat_W,
+                "pelvis": pos[:, 0],
+                "wrists": pos[:, 2:4],
+                "palms": traj.palm_target_pos_W,
+            }
+
+        return self._call(preview)
+
+    def execute(
+        self,
+        command_dict,
+        observation_id=None,
+        *,
+        source=None,
+        observe=True,
+        realtime=False,
+    ):
+        source = source or ("agent" if observation_id else "manual")
+        if source not in ("agent", "manual"):
+            raise ValueError("Unknown command source")
+        return self._call(lambda: self._execute(command_dict, observation_id, source, observe, realtime))
+
+    def _execute(
+        self, command, observation_id, source, observe, realtime, frame=None, max_steps=None
+    ):
+        start_tick = len(self.frames)
+        entry = {
+            "source": source,
+            "command": deepcopy(command),
+            "start_tick": start_tick,
+            "sim_time_s": self.data.time,
+            "cmd_vs_measured": {},
+            "error": None,
+        }
+        self.commands.append(entry)
+        try:
+            if self.fell:
+                raise CommandRejectedError("FELL", "Reset before executing another command.")
+            frame, traj = self._compile(command, observation_id, frame)
+        except (ValueError, TypeError, KeyError) as exc:
+            rejected = _reject(exc)
+            entry.update(status="rejected", error=rejected)
+            return rejected
+        entry["frame"] = [frame.origin_w.tolist(), frame.yaw_w]
+        self._idle_start = None
+        poses = np.concatenate([traj.sparse5_pos_W, traj.sparse5_quat_W], axis=-1)
+        limit = len(poses) if max_steps is None else min(len(poses), int(max_steps))
+        deadline = time.monotonic()
+        for t in range(limit):
+            if self._cancel.is_set() or self._closed.is_set():
+                break
+            for idx, side, mode in traj.finger_schedule:
+                if t == idx:
+                    self.grip[side] = mode
+                    self._grip_change[side] = self._seq
+            self._tick(poses[np.minimum(t + np.arange(self.window + 1), len(poses) - 1)])
+            if self.fell or self._closed.is_set():
+                break
+            if not self.paused or realtime:
+                deadline += DT
+                self._cancel.wait(max(0, deadline - time.monotonic()))
+        count = len(self.frames) - start_tick
+        errors = _errors(
+            self._palms(self.sparse5_ref),
+            self._palms(self.sparse5_meas),
+            self.grip,
+            frame,
+        )
+        if (self._cancel.is_set() or max_steps is not None) and count < len(poses) and not self.fell:
+            status = "cancelled"
+        else:
+            status = "stopped" if self.fell or count != len(poses) else "ok"
+        entry.update(status=status, cmd_vs_measured=errors, steps_executed=count)
+        result = {
+            **self._metrics(start_tick),
+            "status": status,
+            "steps_executed": count,
+            "duration_s": count * DT,
+            "cmd_vs_measured": errors,
+            "stop_reason": "fell" if self.fell else "completed" if status == "ok" else status,
+        }
+        if observe and status != "cancelled" and not self._closed.is_set():
+            result["observation"] = self._observe()
+        return result
+
+    def _metrics(self, start=0):
+        steps = self.frames[start:]
+        return {
+            "fell": self.fell,
+            "idle_ticks": self.idle_ticks,
+            "idle_grip_drop": self.idle_grip_drop,
+            "sim_time_s": float(self.data.time),
+            "idle_pelvis_drift_m": self.idle_pelvis_drift_m,
+            "idle_palm_drift_m": self.idle_palm_drift_m,
+            "torque_sat_pct": 100 * sum(row["torque_sat"] for row in steps) / max(1, len(steps)),
+            "self_coll_pct": 100 * sum(row["self_coll"] for row in steps) / max(1, len(steps)),
+            "total_ticks": len(steps),
+            "min_pelvis_z_m": float(
+                min(
+                    (r["sparse5_meas_pos"][0, 2] for r in steps),
+                    default=self.sparse5_meas[0, 2],
+                )
+            ),
+            "cmd_vs_measured": self.snapshot["cmd_vs_measured"],
+        }
+
+    def apply_push(self, force_xyz, duration_s=0.2):
+        force = np.asarray(force_xyz, dtype=float).reshape(3)
+        if not np.all(np.isfinite(force)) or not math.isfinite(duration_s) or duration_s <= 0:
+            raise ValueError("Expected finite force and positive duration")
+
+        def push():
+            entry = {
+                "source": "manual",
+                "operation": "push",
+                "start_tick": len(self.frames),
+                "sim_time_s": self.data.time,
+                "command": {"force_xyz": force.tolist(), "duration_s": duration_s},
+                "status": "ok",
+                "error": None,
+            }
+            self.commands.append(entry)
+            deadline = time.monotonic()
+            self._idle_start = None
+            self.data.xfrc_applied[self.bids[1], :3] = force
+            try:
+                for _ in range(max(1, round(duration_s / DT))):
+                    self._tick(self._hold())
+                    if self.fell or self._closed.is_set():
+                        break
+                    if not self.paused:
+                        deadline += DT
+                        self._closed.wait(max(0, deadline - time.monotonic()))
+            finally:
+                self.data.xfrc_applied[:] = 0
+            entry["cmd_vs_measured"] = self.snapshot["cmd_vs_measured"]
+            return self._metrics(entry["start_tick"])
+
+        return self._call(push)
+
+    def finish(self, status=None, summary=""):
+        return self._call(
+            lambda: {
+                **self._metrics(),
+                "reported_status": status,
+                "summary": summary,
+                "verifier": self.world.scene.verify(self.model, self.data, self.history),
+            }
+        )
+
+    def save_episode(self, episode_dir=None):
+        from .recording import save_episode
+
+        return save_episode(self, episode_dir)
+
+    def _observe(self):
+        from scipy.spatial.transform import Rotation
+
+        from harness.env_adapter import add_axis_ticks, camera_intrinsics
+
+        if self._renderer is None:
+            self._renderer = mj.Renderer(self.model, height=360, width=480)
+        rgb, depth = render_rgbd(self._renderer, self.data, self.world.head_cam_name)
+        cam = self.data.camera(self.world.head_cam_name)
+        fovy = float(self.model.cam_fovy[cam.id])
+        start = self._start()
+        params = {
+            "fovy_deg": fovy,
+            "cam_pos_w": cam.xpos.copy(),
+            "cam_rot_w": cam.xmat.reshape(3, 3).copy(),
+            "obs_frame": start.obs_frame,
+        }
+        self._obs_count += 1
+        oid = f"obs_{self._obs_count:06d}"
+        self.latest_observation_id = oid
+        self._obs[oid] = (rgb, depth, params)
+        if len(self._obs) > 16:
+            self._obs.pop(next(iter(self._obs)))
+        hands = {}
+        for side in SIDES:
+            pos, quat = start.palm_pose_O(side)
+            normal, fingers, thumb = palm_axes_from_quat(quat, side)
+            hands[side] = {
+                "palm_pos_O": pos.tolist(),
+                "palm_normal_O": normal.tolist(),
+                "fingers_dir_O": fingers.tolist(),
+                "thumb_dir_O": thumb.tolist(),
+                "grip": self.grip[side],
+            }
+        torso = Rotation.from_quat(np.roll(start.sparse5_quat_O[1], -1))
+        return {
+            "observation_id": oid,
+            "task_prompt": self.task_prompt,
+            "rgb": add_axis_ticks(rgb),
+            "sim_time_s": self.data.time,
+            "fell": self.fell,
+            "hands": hands,
+            "upright": bool(not self.fell and self.data.xmat[self.bids[0], 8] >= 0.75),
+            "pelvis_z_m": float(self.sparse5_meas[0, 2]),
+            "torso_rpy_deg": torso.as_euler("xyz", degrees=True).tolist(),
+            "camera": {
+                "width": 480,
+                "height": 360,
+                "fovy_deg": fovy,
+                "coord_range": [0, 1000],
+                "intrinsics": camera_intrinsics(480, 360, fovy),
+            },
+        }
+
+    def observe(self):
+        return self._call(self._observe)
+
+    def _perceive(self, values, observation_id, regions):
+        from harness.env_adapter import (
+            perceive_points_in_O,
+            perceive_regions_in_O,
+            render_marked_rgb,
+        )
+
+        oid = observation_id or self.latest_observation_id
+        if oid not in self._obs:
+            return {
+                "status": "rejected",
+                "reason": "STALE_OBSERVATION_ID",
+                "message": "Observe again.",
+            }
+        rgb, depth, params = self._obs[oid]
+        if regions:
+            result = {
+                "regions": perceive_regions_in_O(depth, values, **params),
+                "rgb": render_marked_rgb(rgb, [], boxes_0_1000=values),
+            }
+        else:
+            result = {
+                "points": perceive_points_in_O(depth, values, **params),
+                "rgb": render_marked_rgb(rgb, values),
+            }
+        return {"status": "ok", "observation_id": oid, **result}
+
+    def perceive(self, points_px, observation_id=None):
+        """Broker coordinates are normalized to [0,1000] along each image axis."""
+        return self._call(lambda: self._perceive(points_px, observation_id, False))
+
+    def perceive_region(self, boxes, observation_id=None):
+        return self._call(lambda: self._perceive(boxes, observation_id, True))
+
+
+def render_rgbd(renderer, data, camera):
+    renderer.disable_depth_rendering()
+    renderer.update_scene(data, camera=camera)
+    rgb = renderer.render()
+    renderer.enable_depth_rendering()
+    renderer.update_scene(data, camera=camera)
+    depth = renderer.render()
+    renderer.disable_depth_rendering()
+    return rgb, depth
+
+
+def _run_b1_scenarios(s, hold_s):
+    scenarios = {}
+    for name, commands in b1_commands().items():
+        s.set_paused(True)
+        s.reset()
+        unpaused = name.startswith("4_")
+        if unpaused:
+            s.set_paused(False)
+        for command in commands:
+            receipt = s.execute(command, observe=False)
+            if receipt["status"] != "ok":
+                break
+        if unpaused:
+            time.sleep(hold_s)
+        # These scenarios use the harness tracking gates, with command waits as short as 0.3 s.
+        # The separate sandbox verifier requires a full 0.5 s of stationary ground contact.
+        result = s._call(s._metrics)
+        result.update(
+            status=receipt["status"],
+            steps_executed=result["total_ticks"] - result["idle_ticks"],
+            cmd_vs_measured=receipt.get("cmd_vs_measured", {}),
+        )
+        if unpaused:
+            result.update(
+                hold_seconds_requested=hold_s,
+                idle_grip_drop=s.grip["right"] != "closed" or result["idle_grip_drop"],
+                idle_pelvis_drift_mm=result["idle_pelvis_drift_m"] * 1000,
+                idle_palm_drift_mm=result["idle_palm_drift_m"] * 1000,
+            )
+            for seconds, (pelvis, palm) in s.drift_windows.items():
+                result[f"idle_pelvis_drift_{seconds}s_mm"] = pelvis * 1000
+                result[f"idle_palm_drift_{seconds}s_mm"] = palm * 1000
+        scenarios[name] = result
+    return scenarios
+
+
+def run_b1_parity_benchmark(
+    policy_yaml,
+    robot="unitree_g1",
+    hold_s=5.0,
+    output_json=None,
+    *,
+    hand_id: str = "none",
+):
+    """Run the original harness commands and evaluate the unchanged B1 gates."""
+    from harness.cli import evaluate_b1_empty_gates
+
+    if not policy_yaml or not math.isfinite(hold_s) or hold_s <= 0:
+        raise ValueError("Parity requires a tracker and a positive, finite hold duration")
+    with WebSimSession(robot=robot, policy_yaml=policy_yaml, hand_id=hand_id) as s:
+        scenarios = _run_b1_scenarios(s, hold_s)
+    gates_passed = evaluate_b1_empty_gates(scenarios)
+    baseline = ROOT / "outputs/harness_eval/empty_env_baseline.json"
+    baseline_compared = bool(baseline.is_file() and robot == "unitree_g1")
+    report = {
+        "suite": "B-Web-0",
+        "robot": robot,
+        "hand": hand_id,
+        "grip_measurement": "command intent only" if hand_id == "none" else "measured finger closure",
+        "policy_yaml": str(Path(policy_yaml).resolve()),
+        "gates_passed": gates_passed,
+        "baseline_status": "compared" if baseline_compared else "unavailable",
+        "baseline_path": str(baseline) if baseline_compared else None,
+        "all_passed": gates_passed,
+        "scenarios": scenarios,
+    }
+    if baseline_compared:
+        previous = json.loads(baseline.read_text())["scenarios"]
+        for name, row in scenarios.items():
+            old = previous[name]
+            if name.startswith("4_"):
+                keys = ["idle_pelvis_drift_mm", "idle_palm_drift_mm"]
+                delta = {k: row[k] - old[k] for k in keys}
+            else:
+                keys = ["pelvis_pos_err_m", "left_palm_err_m", "right_palm_err_m"]
+                a, b = row["cmd_vs_measured"], old["cmd_vs_measured"]
+                delta = {k: a[k] - b[k] for k in keys if k in a}
+                if "pelvis_yaw_err_deg" in a:
+                    delta["pelvis_yaw_err_deg"] = a["pelvis_yaw_err_deg"] - abs(
+                        b["pelvis_yaw_meas_deg"] - b["pelvis_yaw_cmd_deg"]
+                    )
+            row["delta_from_baseline"] = delta
+    return _write_report(report, output_json)
+
+
+def _write_report(report, output_json):
+    if output_json is not None:
+        path = Path(output_json)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def _standing_sweep(s):
+    """Exercise both hands while the body controller holds the initial stance."""
+
+    def errors(preset):
+        return np.array(
+            [
+                np.linalg.norm([s.data.joint(name).qpos[0] - angle for name, angle in preset[side].items()])
+                for side in SIDES
+            ]
+        )
+
+    for mode in ("open", "close", "pinch", "power_grasp", "relaxed", "open"):
+        preset = s.world.hand_controller.hand.presets[mode]
+        initial = errors(preset)
+        s.grip = dict.fromkeys(SIDES, mode)
+        for _ in range(20):
+            s._tick(s._hold())
+            if s.fell:
+                return False
+        # Match the attached-hand test's joint-space convergence criterion on both sides.
+        if not np.all(errors(preset) <= np.maximum(0.1, 0.5 * initial)):
+            return False
+    return True
+
+
+def _hand_benchmark_row(robot, hand_id, policy):
+    from harness.cli import evaluate_b1_empty_gates
+
+    closed = robot == "agibot_a3"
+    with WebSimSession(robot=robot, hand_id=hand_id, policy_yaml=policy, closed_chain=closed) as s:
+        # compose_world already audited both distal subtrees and wrist-relative palm sites.
+        audit = s.world.audit_info
+        if closed and (s.model.neq < 6 or np.count_nonzero(s.model.eq_type == mj.mjtEq.mjEQ_CONNECT) < 6):
+            raise AssertionError("Missing A3 closed-chain constraints")
+        row = {
+            "robot": robot,
+            "hand": hand_id,
+            "closed_chain": closed,
+            "mode": "onnx_tracker" if policy else "pd_standing_no_local_onnx",
+            "policy_yaml": str(policy) if policy else None,
+            **{
+                k: audit[k]
+                for k in (
+                    "mass_err_pct",
+                    "active_collision_geoms",
+                    "palm_pos_err_mm",
+                    "palm_ori_err_deg",
+                    "neq",
+                )
+            },
+        }
+        if policy:
+            scenarios = _run_b1_scenarios(s, hold_s=5.0)
+            passed = evaluate_b1_empty_gates(scenarios)
+            row["b1_all_passed"] = passed
+            row["scenarios"] = scenarios
+            metrics = scenarios.values()
+        else:
+            row["presets_verified"] = s._call(lambda: _standing_sweep(s))
+            result = s.finish()
+            row["standing_verified"] = result["verifier"]["passed"]
+            passed = row["standing_verified"] and row["presets_verified"]
+            metrics = [result]
+        row["fell"] = any(m["fell"] for m in metrics)
+        for key in ("self_coll_pct", "torque_sat_pct"):
+            row[key] = max(m[key] for m in metrics)
+        row["functional_passed"] = bool(passed and not row["fell"])
+        row["physical_passed"] = bool(
+            row["functional_passed"]
+            and row["self_coll_pct"] <= 1.0
+            and row["torque_sat_pct"] <= 5.0
+        )
+        row["passed"] = row["physical_passed"]
+        return row
+
+
+def run_b1_hands_benchmark(deploy_root=None, *, policy_yaml=None, output_json=None) -> dict:
+    """Evaluate every physical robot/hand pair, reporting unavailable trackers explicitly."""
+    policies = {t.robot: t.yaml_path for t in discover_trackers(deploy_root)}
+    if policy_yaml:
+        custom = discover_trackers(policy_yaml)
+        if not custom or not Path(policy_yaml).expanduser().is_file():
+            raise ValueError(f"Expected a policy YAML and matching ONNX model at {policy_yaml}")
+        policies[custom[0].robot] = custom[0].yaml_path
+
+    pairs = []
+    for robot, hands in HANDS.items():
+        for hand_id in hands:
+            if hand_id == "none":
+                continue
+            try:
+                row = _hand_benchmark_row(robot, hand_id, policies.get(robot))
+            except (AssertionError, KeyError, ValueError, OSError) as exc:
+                row = {
+                    "robot": robot,
+                    "hand": hand_id,
+                    "passed": False,
+                    "error": str(exc),
+                }
+            pairs.append(row)
+    report = {
+        "suite": "B-Web-1",
+        "pairs": pairs,
+        "all_passed": all(r["passed"] for r in pairs),
+    }
+    return _write_report(report, output_json)

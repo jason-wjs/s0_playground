@@ -1,0 +1,149 @@
+"""Frozen 50 Hz episode snapshots and command-level cold replay."""
+
+import json
+from datetime import UTC, datetime
+from functools import partial
+from hashlib import sha256
+from pathlib import Path
+from uuid import uuid4
+
+import numpy as np
+
+from s0_data.agent_synth.online import ObsFrameO
+
+from .registry import ROOT
+
+FIELDS = (
+    "sim_time_s",
+    "qpos",
+    "qvel",
+    "sparse5_ref_pos",
+    "sparse5_ref_quat",
+    "sparse5_meas_pos",
+    "sparse5_meas_quat",
+    "ctrl",
+    "torque_sat",
+    "self_coll",
+    "idle_ticks",
+    "fell",
+)
+ERRORS = ("pelvis_pos_err_m", "pelvis_yaw_err_deg", "left_palm_err_m", "right_palm_err_m")
+
+
+def digest(path):
+    if path is None:
+        return None
+    with Path(path).open("rb") as stream:
+        h = sha256()
+        for block in iter(lambda: stream.read(1024**2), b""):
+            h.update(block)
+        return h.hexdigest()
+
+
+def _snapshot(session):
+    world = session.world
+    onnx = session.policy.cfg.model_path if session.policy else None
+    manifest = {
+        "schema_version": 1,
+        "created_at": datetime.now(UTC).isoformat(),
+        "robot": session.robot,
+        "hand": world.hand_id,
+        "scene_id": world.scene.scene_id,
+        "scene_role": world.scene.role,
+        "closed_chain": world.closed_chain,
+        "seed": session.seed,
+        "paused": session.paused,
+        "tracker_yaml": str(session.policy_yaml) if session.policy_yaml else None,
+        "tracker_onnx": str(onnx) if onnx else None,
+        "tracker_sha256": session.tracker_sha256,
+        "tracker_yaml_sha256": session.yaml_sha256,
+    }
+    metrics = {
+        **session._metrics(),
+        "verifier": world.scene.verify(session.model, session.data, session.history),
+    }
+    return manifest, session.commands.copy(), session.frames.copy(), session.snapshot, metrics
+
+
+def save_episode(session, episode_dir=None):
+    manifest, commands, frames, sample, metrics = session._call(lambda: _snapshot(session))
+    folder = Path(episode_dir) if episode_dir else ROOT / "runs/web" / uuid4().hex
+    folder.mkdir(parents=True, exist_ok=True)
+    if any(folder.iterdir()):
+        raise FileExistsError(f"Episode directory must be empty: {folder}")
+    arrays = {
+        key: np.array([f[key] for f in frames]) if frames else np.empty((0, *np.shape(sample[key])))
+        for key in FIELDS
+    }
+    for key in ERRORS:
+        arrays[key] = np.array([f["cmd_vs_measured"][key] for f in frames])
+    np.savez_compressed(folder / "trajectory.npz", **arrays)
+    (folder / "commands.jsonl").write_text("".join(json.dumps(cmd) + "\n" for cmd in commands))
+    (folder / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
+    (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return folder
+
+
+def replay_episode_headless(episode_dir):
+    from .session import WebSimSession
+
+    folder = Path(episode_dir)
+    manifest = json.loads((folder / "manifest.json").read_text())
+    if manifest["schema_version"] != 1:
+        raise ValueError("Unsupported episode schema")
+    with np.load(folder / "trajectory.npz", allow_pickle=False) as z:
+        recorded = z["qpos"]
+    commands = [json.loads(line) for line in (folder / "commands.jsonl").read_text().splitlines()]
+    with WebSimSession(
+        robot=manifest["robot"],
+        hand_id=manifest["hand"],
+        scene=manifest["scene_id"],
+        closed_chain=manifest["closed_chain"],
+        policy_yaml=manifest["tracker_yaml"],
+        seed=manifest["seed"],
+        paused=True,
+    ) as s:
+        if s.tracker_sha256 != manifest["tracker_sha256"] or s.yaml_sha256 != manifest.get(
+            "tracker_yaml_sha256", s.yaml_sha256
+        ):
+            raise ValueError("Tracker checksum mismatch")
+
+        def advance(tick):
+            missing = tick - len(s.frames)
+            if missing < 0 or (manifest["paused"] and missing):
+                raise ValueError("Command timing does not match the recorded trajectory")
+            for _ in range(missing):
+                s._idle()
+
+        for entry in commands:
+            if entry["status"] not in ("ok", "stopped", "cancelled"):
+                continue
+            steps_executed = entry.get("steps_executed")
+            if entry["status"] == "cancelled" and not steps_executed:
+                continue
+            s._call(partial(advance, entry["start_tick"]))
+            if entry.get("operation") == "push":
+                s.apply_push(**entry["command"])
+            else:
+                frame = ObsFrameO(*entry["frame"])
+                max_steps = int(steps_executed) if entry["status"] == "cancelled" else None
+                result = s._call(
+                    partial(
+                        s._execute,
+                        entry["command"],
+                        None,
+                        entry["source"],
+                        False,
+                        False,
+                        frame,
+                        max_steps,
+                    )
+                )
+                if result["status"] != entry["status"]:
+                    raise ValueError("Command replay status mismatch")
+        s._call(lambda: advance(len(recorded)))
+        diff = max(
+            (float(np.max(abs(f["qpos"] - row))) for f, row in zip(s.frames, recorded, strict=True)),
+            default=0.0,
+        )
+        return {**s.finish(), "max_qpos_diff": diff, "frames": len(s.frames)}

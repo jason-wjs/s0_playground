@@ -1,0 +1,205 @@
+hand_id: inspire_rh56
+display_name: Inspire RH56
+source_repo: https://github.com/unitreerobotics/unitree_ros
+source_commit: 42af0795621533717003885bdcbe1c88266a1ce4
+license: BSD-3-Clause
+left_xml: left.xml
+right_xml: right.xml
+supported_robots:
+  unitree_g1:
+    attach_mode: replace_distal
+    target_body_left: left_wrist_yaw_link
+    target_body_right: right_wrist_yaw_link
+    mount_pos_left: [0, 0, 0]
+    mount_quat_left: [1, 0, 0, 0]
+    mount_pos_right: [0, 0, 0]
+    mount_quat_right: [1, 0, 0, 0]
+    flange_mass_kg: 0.085
+    flange_com_m: [0.02, 0.0, 0.0]
+    flange_diag_inertia: [4.5e-05, 4.5e-05, 4.5e-05]
+    palm_offset_left: [0.12, -0.01, 0.003]
+    palm_offset_right: [0.12, 0.01, 0.003]
+    palm_quat_wxyz: [1, 0, 0, 0]
+    expected_hand_mass_kg: 0.58
+  unitree_h2:
+    attach_mode: replace_distal
+    target_body_left: left_wrist_yaw_link
+    target_body_right: right_wrist_yaw_link
+    mount_pos_left: [0, 0, 0]
+    mount_quat_left: [1, 0, 0, 0]
+    mount_pos_right: [0, 0, 0]
+    mount_quat_right: [1, 0, 0, 0]
+    flange_mass_kg: 0.18
+    flange_com_m: [0.025, 0.0, 0.0]
+    flange_diag_inertia: [0.00012, 0.00012, 0.00012]
+    palm_offset_left: [0.12, -0.01, 0.003]
+    palm_offset_right: [0.12, 0.01, 0.003]
+    palm_quat_wxyz: [1, 0, 0, 0]
+    expected_hand_mass_kg: 0.58
+root_body_left: L_hand_base_link
+joints_left:
+- L_thumb_proximal_yaw_joint
+- L_thumb_proximal_pitch_joint
+- L_thumb_intermediate_joint
+- L_thumb_distal_joint
+- L_index_proximal_joint
+- L_index_intermediate_joint
+- L_middle_proximal_joint
+- L_middle_intermediate_joint
+- L_ring_proximal_joint
+- L_ring_intermediate_joint
+- L_pinky_proximal_joint
+- L_pinky_intermediate_joint
+root_body_right: R_hand_base_link
+joints_right:
+- R_thumb_proximal_yaw_joint
+- R_thumb_proximal_pitch_joint
+- R_thumb_intermediate_joint
+- R_thumb_distal_joint
+- R_index_proximal_joint
+- R_index_intermediate_joint
+- R_middle_proximal_joint
+- R_middle_intermediate_joint
+- R_ring_proximal_joint
+- R_ring_intermediate_joint
+- R_pinky_proximal_joint
+- R_pinky_intermediate_joint
+pd_kp: 2.0
+pd_kd: 0.055
+torque_limit: 1.0
+presets:
+  open:
+    left:
+      L_thumb_proximal_yaw_joint: 0.0
+      L_thumb_proximal_pitch_joint: 0.0
+      L_thumb_intermediate_joint: 0.0
+      L_thumb_distal_joint: 0.0
+      L_index_proximal_joint: 0.0
+      L_index_intermediate_joint: 0.0
+      L_middle_proximal_joint: 0.0
+      L_middle_intermediate_joint: 0.0
+      L_ring_proximal_joint: 0.0
+      L_ring_intermediate_joint: 0.0
+      L_pinky_proximal_joint: 0.0
+      L_pinky_intermediate_joint: 0.0
+    right:
+      R_thumb_proximal_yaw_joint: 0.0
+      R_thumb_proximal_pitch_joint: 0.0
+      R_thumb_intermediate_joint: 0.0
+      R_thumb_distal_joint: 0.0
+      R_index_proximal_joint: 0.0
+      R_index_intermediate_joint: 0.0
+      R_middle_proximal_joint: 0.0
+      R_middle_intermediate_joint: 0.0
+      R_ring_proximal_joint: 0.0
+      R_ring_intermediate_joint: 0.0
+      R_pinky_proximal_joint: 0.0
+      R_pinky_intermediate_joint: 0.0
+  close:
+    left:
+      L_thumb_proximal_yaw_joint: 0.9
+      L_thumb_proximal_pitch_joint: 0.3
+      L_thumb_intermediate_joint: 0.48
+      L_thumb_distal_joint: 0.72
+      L_index_proximal_joint: 1.16
+      L_index_intermediate_joint: 1.16
+      L_middle_proximal_joint: 1.16
+      L_middle_intermediate_joint: 1.16
+      L_ring_proximal_joint: 1.16
+      L_ring_intermediate_joint: 1.16
+      L_pinky_proximal_joint: 1.16
+      L_pinky_intermediate_joint: 1.16
+    right:
+      R_thumb_proximal_yaw_joint: 0.9
+      R_thumb_proximal_pitch_joint: 0.3
+      R_thumb_intermediate_joint: 0.48
+      R_thumb_distal_joint: 0.72
+      R_index_proximal_joint: 1.16
+      R_index_intermediate_joint: 1.16
+      R_middle_proximal_joint: 1.16
+      R_middle_intermediate_joint: 1.16
+      R_ring_proximal_joint: 1.16
+      R_ring_intermediate_joint: 1.16
+      R_pinky_proximal_joint: 1.16
+      R_pinky_intermediate_joint: 1.16
+  pinch:
+    left:
+      L_thumb_proximal_yaw_joint: 1.12
+      L_thumb_proximal_pitch_joint: 0.42
+      L_thumb_intermediate_joint: 0.672
+      L_thumb_distal_joint: 1.008
+      L_index_proximal_joint: 0.85
+      L_index_intermediate_joint: 0.85
+      L_middle_proximal_joint: 0.14
+      L_middle_intermediate_joint: 0.14
+      L_ring_proximal_joint: 0.14
+      L_ring_intermediate_joint: 0.14
+      L_pinky_proximal_joint: 0.14
+      L_pinky_intermediate_joint: 0.14
+    right:
+      R_thumb_proximal_yaw_joint: 1.12
+      R_thumb_proximal_pitch_joint: 0.42
+      R_thumb_intermediate_joint: 0.672
+      R_thumb_distal_joint: 1.008
+      R_index_proximal_joint: 0.85
+      R_index_intermediate_joint: 0.85
+      R_middle_proximal_joint: 0.14
+      R_middle_intermediate_joint: 0.14
+      R_ring_proximal_joint: 0.14
+      R_ring_intermediate_joint: 0.14
+      R_pinky_proximal_joint: 0.14
+      R_pinky_intermediate_joint: 0.14
+  power_grasp:
+    left:
+      L_thumb_proximal_yaw_joint: 1.15
+      L_thumb_proximal_pitch_joint: 0.47
+      L_thumb_intermediate_joint: 0.752
+      L_thumb_distal_joint: 1.128
+      L_index_proximal_joint: 1.45
+      L_index_intermediate_joint: 1.45
+      L_middle_proximal_joint: 1.45
+      L_middle_intermediate_joint: 1.45
+      L_ring_proximal_joint: 1.45
+      L_ring_intermediate_joint: 1.45
+      L_pinky_proximal_joint: 1.45
+      L_pinky_intermediate_joint: 1.45
+    right:
+      R_thumb_proximal_yaw_joint: 1.15
+      R_thumb_proximal_pitch_joint: 0.47
+      R_thumb_intermediate_joint: 0.752
+      R_thumb_distal_joint: 1.128
+      R_index_proximal_joint: 1.45
+      R_index_intermediate_joint: 1.45
+      R_middle_proximal_joint: 1.45
+      R_middle_intermediate_joint: 1.45
+      R_ring_proximal_joint: 1.45
+      R_ring_intermediate_joint: 1.45
+      R_pinky_proximal_joint: 1.45
+      R_pinky_intermediate_joint: 1.45
+  relaxed:
+    left:
+      L_thumb_proximal_yaw_joint: 0.253
+      L_thumb_proximal_pitch_joint: 0.1034
+      L_thumb_intermediate_joint: 0.16544
+      L_thumb_distal_joint: 0.24816
+      L_index_proximal_joint: 0.319
+      L_index_intermediate_joint: 0.319
+      L_middle_proximal_joint: 0.319
+      L_middle_intermediate_joint: 0.319
+      L_ring_proximal_joint: 0.319
+      L_ring_intermediate_joint: 0.319
+      L_pinky_proximal_joint: 0.319
+      L_pinky_intermediate_joint: 0.319
+    right:
+      R_thumb_proximal_yaw_joint: 0.253
+      R_thumb_proximal_pitch_joint: 0.1034
+      R_thumb_intermediate_joint: 0.16544
+      R_thumb_distal_joint: 0.24816
+      R_index_proximal_joint: 0.319
+      R_index_intermediate_joint: 0.319
+      R_middle_proximal_joint: 0.319
+      R_middle_intermediate_joint: 0.319
+      R_ring_proximal_joint: 0.319
+      R_ring_intermediate_joint: 0.319
+      R_pinky_proximal_joint: 0.319
+      R_pinky_intermediate_joint: 0.319

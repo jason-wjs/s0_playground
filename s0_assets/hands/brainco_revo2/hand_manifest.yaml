@@ -1,0 +1,178 @@
+hand_id: brainco_revo2
+display_name: BrainCo Revo2
+source_repo: https://github.com/BrainCoTech/revo2_description
+source_commit: aaba62e6ffa528140332c00cb7a4c6520e1f8332
+license: Apache-2.0
+left_xml: left.xml
+right_xml: right.xml
+supported_robots:
+  unitree_g1:
+    attach_mode: replace_distal
+    target_body_left: left_wrist_yaw_link
+    target_body_right: right_wrist_yaw_link
+    mount_pos_left: [0, 0, 0]
+    mount_quat_left: [1, 0, 0, 0]
+    mount_pos_right: [0, 0, 0]
+    mount_quat_right: [1, 0, 0, 0]
+    flange_mass_kg: 0.085
+    flange_com_m: [0.02, 0.0, 0.0]
+    flange_diag_inertia: [4.5e-05, 4.5e-05, 4.5e-05]
+    palm_offset_left: [0.115, -0.01, 0]
+    palm_offset_right: [0.115, 0.01, 0]
+    palm_quat_wxyz: [1, 0, 0, 0]
+    expected_hand_mass_kg: 0.39
+root_body_left: left_hand_base_link
+joints_left:
+- left_thumb_metacarpal_joint
+- left_thumb_proximal_joint
+- left_thumb_distal_joint
+- left_index_proximal_joint
+- left_index_distal_joint
+- left_middle_proximal_joint
+- left_middle_distal_joint
+- left_ring_proximal_joint
+- left_ring_distal_joint
+- left_pinky_proximal_joint
+- left_pinky_distal_joint
+root_body_right: right_hand_base_link
+joints_right:
+- right_thumb_metacarpal_joint
+- right_thumb_proximal_joint
+- right_thumb_distal_joint
+- right_index_proximal_joint
+- right_index_distal_joint
+- right_middle_proximal_joint
+- right_middle_distal_joint
+- right_ring_proximal_joint
+- right_ring_distal_joint
+- right_pinky_proximal_joint
+- right_pinky_distal_joint
+pd_kp: 2.0
+pd_kd: 0.055
+torque_limit: 0.5
+presets:
+  open:
+    left:
+      left_thumb_metacarpal_joint: 0.0
+      left_thumb_proximal_joint: 0.0
+      left_thumb_distal_joint: 0.0
+      left_index_proximal_joint: 0.0
+      left_index_distal_joint: 0.0
+      left_middle_proximal_joint: 0.0
+      left_middle_distal_joint: 0.0
+      left_ring_proximal_joint: 0.0
+      left_ring_distal_joint: 0.0
+      left_pinky_proximal_joint: 0.0
+      left_pinky_distal_joint: 0.0
+    right:
+      right_thumb_metacarpal_joint: 0.0
+      right_thumb_proximal_joint: 0.0
+      right_thumb_distal_joint: 0.0
+      right_index_proximal_joint: 0.0
+      right_index_distal_joint: 0.0
+      right_middle_proximal_joint: 0.0
+      right_middle_distal_joint: 0.0
+      right_ring_proximal_joint: 0.0
+      right_ring_distal_joint: 0.0
+      right_pinky_proximal_joint: 0.0
+      right_pinky_distal_joint: 0.0
+  close:
+    left:
+      left_thumb_metacarpal_joint: 1.18
+      left_thumb_proximal_joint: 0.65
+      left_thumb_distal_joint: 0.65
+      left_index_proximal_joint: 0.94
+      left_index_distal_joint: 1.0857
+      left_middle_proximal_joint: 0.94
+      left_middle_distal_joint: 1.0857
+      left_ring_proximal_joint: 0.94
+      left_ring_distal_joint: 1.0857
+      left_pinky_proximal_joint: 0.94
+      left_pinky_distal_joint: 1.0857
+    right:
+      right_thumb_metacarpal_joint: 1.18
+      right_thumb_proximal_joint: 0.65
+      right_thumb_distal_joint: 0.65
+      right_index_proximal_joint: 0.94
+      right_index_distal_joint: 1.0857
+      right_middle_proximal_joint: 0.94
+      right_middle_distal_joint: 1.0857
+      right_ring_proximal_joint: 0.94
+      right_ring_distal_joint: 1.0857
+      right_pinky_proximal_joint: 0.94
+      right_pinky_distal_joint: 1.0857
+  pinch:
+    left:
+      left_thumb_metacarpal_joint: 1.31
+      left_thumb_proximal_joint: 0.555
+      left_thumb_distal_joint: 0.555
+      left_index_proximal_joint: 0.735
+      left_index_distal_joint: 0.848925
+      left_middle_proximal_joint: 0.14
+      left_middle_distal_joint: 0.1617
+      left_ring_proximal_joint: 0.14
+      left_ring_distal_joint: 0.1617
+      left_pinky_proximal_joint: 0.14
+      left_pinky_distal_joint: 0.1617
+    right:
+      right_thumb_metacarpal_joint: 1.31
+      right_thumb_proximal_joint: 0.555
+      right_thumb_distal_joint: 0.555
+      right_index_proximal_joint: 0.735
+      right_index_distal_joint: 0.848925
+      right_middle_proximal_joint: 0.14
+      right_middle_distal_joint: 0.1617
+      right_ring_proximal_joint: 0.14
+      right_ring_distal_joint: 0.1617
+      right_pinky_proximal_joint: 0.14
+      right_pinky_distal_joint: 0.1617
+  power_grasp:
+    left:
+      left_thumb_metacarpal_joint: 1.35
+      left_thumb_proximal_joint: 0.92
+      left_thumb_distal_joint: 0.92
+      left_index_proximal_joint: 1.22
+      left_index_distal_joint: 1.4091
+      left_middle_proximal_joint: 1.22
+      left_middle_distal_joint: 1.4091
+      left_ring_proximal_joint: 1.22
+      left_ring_distal_joint: 1.4091
+      left_pinky_proximal_joint: 1.22
+      left_pinky_distal_joint: 1.4091
+    right:
+      right_thumb_metacarpal_joint: 1.35
+      right_thumb_proximal_joint: 0.92
+      right_thumb_distal_joint: 0.92
+      right_index_proximal_joint: 1.22
+      right_index_distal_joint: 1.4091
+      right_middle_proximal_joint: 1.22
+      right_middle_distal_joint: 1.4091
+      right_ring_proximal_joint: 1.22
+      right_ring_distal_joint: 1.4091
+      right_pinky_proximal_joint: 1.22
+      right_pinky_distal_joint: 1.4091
+  relaxed:
+    left:
+      left_thumb_metacarpal_joint: 0.297
+      left_thumb_proximal_joint: 0.2024
+      left_thumb_distal_joint: 0.2024
+      left_index_proximal_joint: 0.2684
+      left_index_distal_joint: 0.310002
+      left_middle_proximal_joint: 0.2684
+      left_middle_distal_joint: 0.310002
+      left_ring_proximal_joint: 0.2684
+      left_ring_distal_joint: 0.310002
+      left_pinky_proximal_joint: 0.2684
+      left_pinky_distal_joint: 0.310002
+    right:
+      right_thumb_metacarpal_joint: 0.297
+      right_thumb_proximal_joint: 0.2024
+      right_thumb_distal_joint: 0.2024
+      right_index_proximal_joint: 0.2684
+      right_index_distal_joint: 0.310002
+      right_middle_proximal_joint: 0.2684
+      right_middle_distal_joint: 0.310002
+      right_ring_proximal_joint: 0.2684
+      right_ring_distal_joint: 0.310002
+      right_pinky_proximal_joint: 0.2684
+      right_pinky_distal_joint: 0.310002
