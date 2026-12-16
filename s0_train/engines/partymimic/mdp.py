@@ -344,7 +344,16 @@ class MDP:
         if c.w_stillness > 0:
             # Tracking-gated stillness damping (SparseToBody Sec. III-A)
             ref_speed = (m.root_v[f] ** 2).sum(-1) + 0.05 * (m.qd[f] ** 2).mean(-1)
-            quiet_ref = torch.exp(-ref_speed / 0.05)
+            if c.stillness_mode == "v2":
+                # Include end-effector reference speed so active standing-base arm reaches are NOT misclassified as quiet.
+                ref_ee_sq = (
+                    mbv.index_select(-2, self._ee_t).square().sum(-1).max(-1).values
+                    if self._ee_t.numel() > 0
+                    else 0.0
+                )
+                quiet_ref = torch.exp(-(ref_speed / 0.05 + ref_ee_sq / 0.0025))
+            else:
+                quiet_ref = torch.exp(-ref_speed / 0.05)
             if self._ee_t.numel() > 0:
                 ee_err = ((ref_bp.index_select(-2, self._ee_t) - bp.index_select(-2, self._ee_t)) ** 2).sum(-1).mean(-1)
             else:
@@ -354,11 +363,13 @@ class MDP:
                                     * torch.exp(-ee_err.detach() / (c.stillness_gate_m**2)))
                 energy = qd.square() + (a - a_prev).square()
                 jitter = (energy.index_select(-1, self._still_idx) * self._still_weights).sum(-1)
-                bv_ee_sq = 0.0
+                pelvis_damp = torch.tanh((v[..., :2] ** 2).sum(-1) / 0.04)
                 if self._ee_t.numel() > 0:
                     bv_ee_sq = bv.index_select(-2, self._ee_t).square().sum(-1).mean(-1)
-                world_damp = torch.tanh(((v[..., :2] ** 2).sum(-1) + bv_ee_sq) / 0.04)
-                r = r - c.stillness_world_w * quiet_ref * world_damp * CONTROL_DT
+                    ee_damp = torch.tanh(bv_ee_sq / 0.04)
+                else:
+                    ee_damp = 0.0
+                r = r - c.stillness_world_w * (quiet_ref * pelvis_damp + gate * ee_damp) * CONTROL_DT
             else:
                 gate = quiet_ref * torch.exp(-ee_err / (c.stillness_gate_m**2))
                 jitter = (qd**2).mean(-1) + r_rate / max(self.num_j, 1)

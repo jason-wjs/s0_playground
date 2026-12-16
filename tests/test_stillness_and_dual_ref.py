@@ -74,7 +74,30 @@ def test_legacy_and_v2(setup):
     base = make(m).reward(S, f, prev, prev)
     v2.cfg = replace(v2.cfg, stillness_world_w=0.5)
     damp = base - v2.reward(S, f, prev, prev)
-    torch.testing.assert_close(damp, 0.5 * CONTROL_DT * torch.tanh(2 * S[2][:, 0].square() / 0.04))
+    # At zero EE tracking error and stationary reference (quiet_ref=1, gate=1), pelvis_damp + ee_damp = 2 * tanh(v^2 / 0.04).
+    torch.testing.assert_close(damp, 0.5 * CONTROL_DT * 2.0 * torch.tanh(S[2][:, 0].square() / 0.04))
+
+    # Active standing-base arm reach (root_v == 0, arm moving in reference) must NOT trigger stillness v2 drag!
+    import tempfile
+    from pathlib import Path
+
+    robot = get_robot("unitree_g1")
+    src_reach = dict(setup[0])
+    q_reach = src_reach["joint_pos"].copy()
+    arm_idx = next(i for i, n in enumerate(robot.joint_names) if "right_shoulder_pitch" in n)
+    q_reach[:, arm_idx] += np.arange(8, dtype=np.float32) * 0.05  # 2.5 rad/s arm reach -> wrist > 0.4 m/s
+    with tempfile.TemporaryDirectory() as td:
+        np.savez(Path(td) / "reach.npz", **{**src_reach, "joint_pos": q_reach})
+        kin = Kinematics(robot, "cpu")
+        m_reach = MotionLib.from_dir(td, robot, kin, "cpu")
+        m_reach.set_interface("sparse5", robot.tracked_bodies, explicit_sparse5=robot.sparse5_bodies)
+        f_r = torch.tensor([3])
+        S_r = list(m_reach.ref_state(f_r))
+        S_r[5] = torch.ones_like(S_r[5])
+        prev_r = torch.zeros_like(S_r[4])
+        r_base = make(m_reach).reward(S_r, f_r, prev_r, prev_r)
+        r_v2 = make(m_reach, w_stillness=1.0, stillness_mode="v2", stillness_world_w=0.5).reward(S_r, f_r, prev_r, prev_r)
+        torch.testing.assert_close(r_v2, r_base, atol=1e-5, rtol=0)
 
 
 @pytest.mark.parametrize("compact", [False, True])
