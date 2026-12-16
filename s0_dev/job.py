@@ -316,6 +316,8 @@ def manifest_records(path: Path, train: bool = False, *, role: str | None = None
             if isinstance(data.get("subsets"), dict):
                 merged = []
                 for sub_name, sub_items in data["subsets"].items():
+                    if sub_name in ("version", "robot", "split", "data_root", "root", "base_dir", "counts", "format"):
+                        raise ValueError(f"Reserved metadata key {sub_name!r} cannot be used as subset name in {path}")
                     if not isinstance(sub_items, list):
                         raise ValueError(f"Invalid subset container {sub_name!r} in {path}")
                     for item in sub_items:

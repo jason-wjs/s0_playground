@@ -842,13 +842,26 @@ def test_parse_manifest_dev_heldout_isolation_and_reserved_meta_keys(tmp_path):
     assert [e["path"] for e in parse_manifest(both_m, split="dev")] == [str(dev_clip.resolve())]
     assert [e["path"] for e in parse_manifest(both_m, split="heldout")] == [str(ho_clip.resolve())]
 
-    # 2. Reserved metadata key holding a clip list inside a direct subset dict must fail closed in BOTH
-    #    s0_dev.job.manifest_records and motion.parse_manifest (preventing preflight bypass).
-    smuggle_m = tmp_path / "smuggle.json"
-    dump(smuggle_m, {"dev": {"lafan1": [str(dev_clip)], "counts": [str(ho_clip)]}})
-    with pytest.raises(ValueError, match="Reserved metadata key"):
-        manifest_records(smuggle_m, role="dev")
-    with pytest.raises(ValueError, match="Reserved metadata key"):
-        parse_manifest(smuggle_m, split="eval")
-    with pytest.raises(ValueError, match="Reserved metadata key"):
-        parse_manifest(smuggle_m, split="dev")
+    # 2. Reserved metadata key holding a clip list inside direct OR explicit subsets dicts must fail closed
+    #    in BOTH s0_dev.job.manifest_records and motion.parse_manifest (preventing preflight bypass).
+    for payload in (
+        {"dev": {"lafan1": [str(dev_clip)], "counts": [str(ho_clip)]}},
+        {"dev": {"subsets": {"lafan1": [str(dev_clip)], "counts": [str(ho_clip)]}}},
+    ):
+        smuggle_m = tmp_path / "smuggle.json"
+        dump(smuggle_m, payload)
+        with pytest.raises(ValueError, match="Reserved metadata key"):
+            manifest_records(smuggle_m, role="dev")
+        with pytest.raises(ValueError, match="Reserved metadata key"):
+            parse_manifest(smuggle_m, split="eval")
+        with pytest.raises(ValueError, match="Reserved metadata key"):
+            parse_manifest(smuggle_m, split="dev")
+
+    # 3. Explicit split='dev' must NOT load heldout_extra_dirs (zero heldout leakage).
+    ho_extra_dir = tmp_path / "ho_extra"
+    ho_extra_dir.mkdir()
+    (ho_extra_dir / "secret_heldout.npz").write_bytes(b"secret")
+    ed_m = tmp_path / "extra_dirs_dev.json"
+    dump(ed_m, {"dev": [str(dev_clip)], "heldout_extra_dirs": [str(ho_extra_dir)]})
+    dev_entries = parse_manifest(ed_m, split="dev")
+    assert [e["path"] for e in dev_entries] == [str(dev_clip.resolve())]

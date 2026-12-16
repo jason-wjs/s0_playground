@@ -458,6 +458,14 @@ def parse_manifest(
 
     split_local_extra_dirs: list[str | Path] = []
 
+    def _checked_subsets(mapping: dict[Any, Any], *, require_all_lists: bool) -> dict[str, list[Any]]:
+        bad_meta = [str(sk) for sk, sv in mapping.items() if sk in _MANIFEST_META_KEYS and (require_all_lists or isinstance(sv, list))]
+        if bad_meta:
+            raise ValueError(f"Reserved metadata key(s) {bad_meta} cannot hold clip lists in {mpath}")
+        if require_all_lists:
+            return {str(sk): list(sv) for sk, sv in mapping.items()}
+        return {str(sk): list(sv) for sk, sv in mapping.items() if isinstance(sv, list)}
+
     def _select_container(obj: Any) -> tuple[list[Any], dict[str, list[Any]] | None]:
         if isinstance(obj, list):
             return obj, None
@@ -495,14 +503,9 @@ def parse_manifest(
                         if "clips" in sub:
                             return list(sub["clips"]), None
                         if "subsets" in sub and isinstance(sub["subsets"], dict):
-                            return [], {str(sk): list(sv) for sk, sv in sub["subsets"].items()}
+                            return [], _checked_subsets(sub["subsets"], require_all_lists=True)
                         # mapping subset -> list of clips (forbid smuggling clips under reserved metadata keys)
-                        bad_meta = [str(sk) for sk, sv in sub.items() if sk in _MANIFEST_META_KEYS and isinstance(sv, list)]
-                        if bad_meta:
-                            raise ValueError(
-                                f"Reserved metadata key(s) {bad_meta} cannot hold clip lists in {mpath}"
-                            )
-                        return [], {str(sk): list(sv) for sk, sv in sub.items() if isinstance(sv, list)}
+                        return [], _checked_subsets(sub, require_all_lists=False)
                     if isinstance(sub, list):
                         return sub, None
             raise KeyError(f"Split {split!r} not found in manifest {mpath} (keys={list(obj.keys())})")
@@ -520,9 +523,9 @@ def parse_manifest(
                 if "clips" in sub:
                     return list(sub["clips"]), None
                 if "subsets" in sub:
-                    return [], {str(sk): list(sv) for sk, sv in sub["subsets"].items()}
+                    return [], _checked_subsets(sub["subsets"], require_all_lists=True)
         if "subsets" in obj and isinstance(obj["subsets"], dict):
-            return [], {str(sk): list(sv) for sk, sv in obj["subsets"].items()}
+            return [], _checked_subsets(obj["subsets"], require_all_lists=True)
         raise KeyError(f"Manifest {mpath} missing 'clips', 'accepted', 'train', or 'subsets' key.")
 
     items, subset_map = _select_container(raw)
@@ -544,7 +547,21 @@ def parse_manifest(
                 if raw.get(ek):
                     raw_extra_dirs.extend(list(raw[ek]))
         elif eff_split == "eval":
-            for ek in ("eval_extra_dirs", "extra_dirs_eval", "heldout_extra_dirs", "extra_dirs_heldout"):
+            req_l = (split or declared_split or "eval").strip().lower()
+            if req_l in _DEV_SPLIT_ALIASES:
+                eval_extra_keys = (
+                    "dev_extra_dirs",
+                    "extra_dirs_dev",
+                    "val_extra_dirs",
+                    "extra_dirs_val",
+                    "eval_extra_dirs",
+                    "extra_dirs_eval",
+                )
+            elif req_l in _HELDOUT_SPLIT_ALIASES:
+                eval_extra_keys = ("heldout_extra_dirs", "extra_dirs_heldout", "eval_extra_dirs", "extra_dirs_eval")
+            else:
+                eval_extra_keys = ("eval_extra_dirs", "extra_dirs_eval", "heldout_extra_dirs", "extra_dirs_heldout")
+            for ek in eval_extra_keys:
                 if raw.get(ek):
                     raw_extra_dirs.extend(list(raw[ek]))
         else:
