@@ -251,6 +251,7 @@ parser.add_argument("--grip_w", type=str, default="3,1,2,0.5,1,1",
 parser.add_argument("--grip_est", type=float, default=1.0, help="--grip: weight of the load estimator's regression loss")
 # ---- SparseToBody Sec. III-A Stage-2 Agentic-Editing Post-Training & Future-Pad ----
 parser.add_argument("--w_body_scale", type=float, default=1.0, help="Stage-2 scale on full-body tracking kernels")
+parser.add_argument("--w_root_pos", type=float, default=0.5, help="Weight on root position tracking kernel")
 parser.add_argument("--w_root_xy_scale", type=float, default=1.0, help="Stage-2 scale on horizontal pelvis error")
 parser.add_argument("--w_ankle", type=float, default=0.0, help="Stage-2 fine ankle position kernel weight")
 parser.add_argument("--ankle_std", type=float, default=0.04, help="Stage-2 ankle position kernel std (m)")
@@ -274,6 +275,8 @@ if not math.isfinite(args.stillness_gate_m) or args.stillness_gate_m <= 0.0:
     parser.error("--stillness_gate_m must be finite and positive")
 if not math.isfinite(args.torso_ori_std) or args.torso_ori_std <= 0.0:
     parser.error("--torso_ori_std must be finite and positive")
+if not math.isfinite(args.w_root_pos) or args.w_root_pos < 0.0:
+    parser.error("--w_root_pos must be finite and nonnegative")
 if args.stillness_mode == "v2":
     if not 0 <= args.stillness_floor <= 1:
         parser.error("--stillness_floor must be in [0, 1]")
@@ -406,7 +409,7 @@ mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev),
                     wrist_std=args.wrist_std or _rc.body_pos_std * _s * args.wrist_std_mult,
                     wrist_frame=args.wrist_frame, w_wrist_ori=args.wrist_ori_kernel, wrist_ori_std=args.wrist_ori_std,
                     w_rate_ref=-args.rate_ref, w_foot=args.foot_stance, contact_floor=args.contact_floor,
-                    w_body_scale=args.w_body_scale, w_root_xy_scale=args.w_root_xy_scale,
+                    w_body_scale=args.w_body_scale, w_root_pos=args.w_root_pos, w_root_xy_scale=args.w_root_xy_scale,
                     w_ankle=args.w_ankle, ankle_std=args.ankle_std,
                     w_ankle_ori=args.w_ankle_ori, ankle_ori_std=args.ankle_ori_std,
                     w_torso_ori=args.w_torso_ori, torso_ori_std=args.torso_ori_std,

@@ -22,6 +22,7 @@ if __name__ == "__main__":
 
 import mujoco as mj
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from s0_assets.hands import get_hand_spec
 from s0_assets.registry import get_robot_spec
@@ -29,11 +30,12 @@ from s0_data.agent_synth.online import (
     CommandRejectedError,
     OnlineSparse5Compiler,
     OnlineStartState,
+    quat_angle_rad,
 )
 
 ROBOT = "unitree_g1"
 FPS = 50
-FAMILIES = ("standing", "reach", "lean", "crouch", "pull", "walk_turn", "resume")
+FAMILIES = ("standing", "reach", "lean", "crouch", "pull", "walk_turn", "resume", "floor_crouch", "sidestep")
 
 
 class Reject(ValueError):
@@ -216,33 +218,37 @@ def append_tail(entry, rng, args):
 
 
 def _sample_orientation(rng, side):
-    choice = int(rng.integers(0, 6))
-    if choice == 0:
-        return "inward"
-    if choice == 1:
-        return "palm_down"
-    if choice == 2:
-        return "forward"
-    if choice == 3:
-        # Pitched/drawer-handle grasp orientation (matches realistic tabletop/drawer interactions).
-        pitch = np.deg2rad(rng.uniform(10.0, 35.0))
+    choice = int(rng.integers(0, 8))
+    if choice in (0, 1):
+        # Pitched/downward drawer-handle grasp orientation (normal pointing back+down, fingers down+forward).
+        pitch = np.deg2rad(rng.uniform(10.0, 42.0))
         normal = np.array([-np.cos(pitch), rng.uniform(-0.15, 0.15), -np.sin(pitch)])
         normal /= np.linalg.norm(normal)
         fingers = np.array([np.sin(pitch), rng.uniform(-0.15, 0.15), -np.cos(pitch)])
         fingers = fingers - np.dot(fingers, normal) * normal
         fingers /= np.linalg.norm(fingers)
         return {"normal": normal.tolist(), "fingers": fingers.tolist()}
+    if choice in (2, 3):
+        # Euler-pitched grasp orientation (covers 15-65 deg pitched handles, floor picks, and fridge/drawer arcs).
+        roll = float(rng.uniform(-15.0, 15.0))
+        pitch = float(rng.uniform(15.0, 65.0))
+        yaw = float(rng.uniform(-15.0, 15.0))
+        return Rotation.from_euler("xyz", [roll, pitch, yaw], degrees=True).as_quat(scalar_first=True).tolist()
     if choice == 4:
-        # Sideways/tilted shelf-grasp orientation.
-        sgn = -1.0 if side == "left" else 1.0
-        roll = np.deg2rad(rng.uniform(-25.0, 25.0))
-        normal = np.array([rng.uniform(-0.25, 0.15), sgn * np.cos(roll), np.sin(roll)])
-        normal /= np.linalg.norm(normal)
-        fingers = np.array([1.0, 0.0, rng.uniform(-0.35, 0.35)])
-        fingers = fingers - np.dot(fingers, normal) * normal
-        fingers /= np.linalg.norm(fingers)
-        return {"normal": normal.tolist(), "fingers": fingers.tolist()}
-    return "inward"
+        return "inward"
+    if choice == 5:
+        return "down"
+    if choice == 6:
+        return "forward"
+    # Sideways/tilted shelf-grasp orientation.
+    sgn = -1.0 if side == "left" else 1.0
+    roll = np.deg2rad(rng.uniform(-30.0, 30.0))
+    normal = np.array([rng.uniform(-0.25, 0.15), sgn * np.cos(roll), np.sin(roll)])
+    normal /= np.linalg.norm(normal)
+    fingers = np.array([1.0, 0.0, rng.uniform(-0.35, 0.35)])
+    fingers = fingers - np.dot(fingers, normal) * normal
+    fingers /= np.linalg.norm(fingers)
+    return {"normal": normal.tolist(), "fingers": fingers.tolist()}
 
 
 def sample_commands(family, rng):
@@ -250,8 +256,11 @@ def sample_commands(family, rng):
     side = rng.choice(["left", "right"]).item()
     sign = 1 if side == "left" else -1
 
-    def hand(x, y, z, s=side, ori=None):
-        return {"waypoints": [{"pos": [x, y, z], "orientation": _sample_orientation(rng, s) if ori is None else ori}]}
+    def hand(x, y, z, s=side, ori=None, frame="O"):
+        return {
+            "frame": frame,
+            "waypoints": [{"pos": [x, y, z], "orientation": _sample_orientation(rng, s) if ori is None else ori}],
+        }
 
     if family == "standing":
         return [{"wait_s": u(0.4, 1.2)}]
@@ -262,6 +271,55 @@ def sample_commands(family, rng):
                 "base_move": {"target_xy": [u(0.05, 0.45), u(-0.1, 0.1)], "turn_deg": u(-50, 50)},
             }
         ]
+    if family == "sidestep":
+        # Lateral sidestep carrying one or both hands in pelvis frame (covers shelf carry & bimanual crate transport).
+        step_y = sign * u(0.20, 0.55)
+        dur = u(1.6, 2.6)
+        if rng.random() < 0.5:
+            hy = u(0.18, 0.27)
+            hz = u(0.10, 0.22)
+            hx = u(0.32, 0.42)
+            return [
+                {
+                    "duration_s": dur,
+                    "base_move": {"target_xy": [u(-0.04, 0.04), step_y], "turn_deg": u(-10, 10)},
+                    "hands": {
+                        "left": hand(hx, hy, hz, s="left", ori="inward", frame="pelvis"),
+                        "right": hand(hx, -hy, hz, s="right", ori="inward", frame="pelvis"),
+                    },
+                }
+            ]
+        return [
+            {
+                "duration_s": dur,
+                "base_move": {"target_xy": [u(-0.05, 0.05), step_y], "turn_deg": u(-12, 12)},
+                "hands": {side: hand(u(0.30, 0.40), sign * u(0.18, 0.26), u(0.12, 0.24), s=side, ori="inward", frame="pelvis")},
+            }
+        ]
+    if family == "floor_crouch":
+        # Deep crouch + forward lean reaching down toward floor/low shelf, optionally rising back upright.
+        pz = u(0.54, 0.63)
+        lean = u(20.0, 30.0)
+        pitch_ori = Rotation.from_euler("xyz", [0.0, float(u(15.0, 42.0)), 0.0], degrees=True).as_quat(scalar_first=True).tolist()
+        hx, hy, hz = u(0.30, 0.40), sign * u(0.16, 0.25), u(0.36, 0.56)
+        cmds = [
+            {
+                "duration_s": u(1.3, 1.9),
+                "pelvis_z": pz,
+                "torso_rpy_deg": [0, lean, u(-4, 4)],
+                "hands": {side: hand(hx, hy, hz, s=side, ori=pitch_ori)},
+            }
+        ]
+        if rng.random() < 0.5:
+            cmds.append(
+                {
+                    "duration_s": u(1.2, 1.7),
+                    "pelvis_z": 0.7585,
+                    "torso_rpy_deg": [0, u(0, 6), 0],
+                    "hands": {side: hand(u(0.34, 0.44), sign * u(0.16, 0.26), u(0.88, 1.02), s=side, ori="inward")},
+                }
+            )
+        return cmds
     if family in ("lean", "crouch"):
         z = u(0.58, 0.74) if family == "crouch" else 0.7585
         cmd = {
@@ -275,42 +333,53 @@ def sample_commands(family, rng):
         if family == "crouch":
             cmd["pelvis_z"] = z
         return [cmd]
-    y, z = sign * u(0.13, 0.27), u(0.77, 1.05)
+    y, z = sign * u(0.13, 0.27), u(0.74, 1.05)
     ori = _sample_orientation(rng, side)
     commands = [{"duration_s": u(1.0, 1.7), "hands": {side: hand(u(0.33, 0.49), y, z, s=side, ori=ori)}}]
     if family == "pull":
-        commands.append(
-            {
-                "duration_s": u(1.4, 2.0),
-                "base_move": {"target_xy": [-u(0.09, 0.19), 0.0]},
-                "hands": {side: dict(hand(u(0.12, 0.22), y + sign * u(0, 0.09), z, s=side, ori=ori), grip="power")},
-            }
-        )
-    elif family == "resume":
         if rng.random() < 0.5:
-            # Crouch + lean bimanual hold -> stand up & step back (trains fast post-hold recovery).
+            # Standing horizontal pull-back (covers drawer & fridge door arcs without base step).
+            pull_ori = Rotation.from_euler("xyz", [0.0, float(u(18.0, 62.0)), 0.0], degrees=True).as_quat(scalar_first=True).tolist()
+            commands = [
+                {"duration_s": u(0.9, 1.4), "hands": {side: hand(u(0.36, 0.46), y, u(0.71, 0.94), s=side, ori=pull_ori)}},
+                {
+                    "duration_s": u(0.7, 1.2),
+                    "hands": {side: dict(hand(u(-0.04, 0.20), y + sign * u(-0.06, 0.08), u(0.71, 0.94), s=side, ori=pull_ori), grip="power")},
+                },
+            ]
+        else:
+            commands.append(
+                {
+                    "duration_s": u(1.4, 2.0),
+                    "base_move": {"target_xy": [-u(0.09, 0.19), 0.0]},
+                    "hands": {side: dict(hand(u(0.12, 0.22), y + sign * u(0, 0.09), z, s=side, ori=ori), grip="power")},
+                }
+            )
+    elif family == "resume":
+        if rng.random() < 0.65:
+            # Crouch + lean bimanual hold -> crisp stand up & step back/sideways (trains fast post-hold recovery).
             z = u(0.62, 0.74)
             commands = [
                 {
                     "duration_s": u(1.2, 1.8),
                     "pelvis_z": z,
-                    "torso_rpy_deg": [0, u(12, 26), u(-5, 5)],
+                    "torso_rpy_deg": [0, u(14, 28), u(-5, 5)],
                     "hands": {
                         s: hand(u(0.32, 0.48), k * u(0.16, 0.26), z + u(0.06, 0.20), s=s)
                         for s, k in (("left", 1), ("right", -1))
                     },
                 },
                 {
-                    "duration_s": u(0.8, 1.3),
+                    "duration_s": u(0.75, 1.05),
                     "pelvis_z": 0.7585,
-                    "torso_rpy_deg": [0, u(0, 8), 0],
-                    "base_move": {"target_xy": [-u(0.08, 0.20), u(-0.05, 0.05)], "turn_deg": u(-15, 15)},
+                    "torso_rpy_deg": [0, u(0, 6), 0],
+                    "base_move": {"target_xy": [-u(0.10, 0.22), u(-0.06, 0.06)], "turn_deg": u(-15, 15)},
                 },
             ]
         else:
             commands.append(
                 {
-                    "duration_s": u(0.8, 1.4),
+                    "duration_s": u(0.75, 1.2),
                     "hands": {side: hand(u(0.24, 0.42), y, u(0.72, 1.02), s=side)},
                 }
             )
@@ -335,17 +404,31 @@ def compile_task(family, commands, rng):
 
 
 def solve(task):
-    """Warm-started DLS. Each rotation residual and its Jacobian are in the world frame."""
+    """Warm-started soft-limit DLS. Each rotation residual and its Jacobian are in the world frame."""
     m, kp, spec = model()
     d = mj.MjData(m)
-    d.qpos[:] = np.r_[task[0, 0], spec.default_joint_pos_list()]
+    q_def = np.asarray(spec.default_joint_pos_list(), dtype=float)
+    d.qpos[:] = np.r_[task[0, 0], q_def]
     lo, hi = m.jnt_range[1:].T
+    mid = 0.5 * (lo + hi)
+    half_range = 0.5 * (hi - lo)
+    # Keep waist & arm joints strictly inside 88% soft limits (avoiding w_joint_limit=-2.0 penalty);
+    # keep leg joints within 94% so deep floor crouches don't clip ankle/knee range into ground penetration.
+    is_upper = np.array([any(tok in n for tok in ("waist", "shoulder", "elbow", "wrist")) for n in spec.joint_names])
+    margin = np.where(is_upper, 0.88, 0.94)
+    soft_lo = mid - margin * half_range
+    soft_hi = mid + margin * half_range
     qpos = np.empty((len(task), m.nq))
     jac = np.zeros((39, m.nv))
     error = np.zeros(39)
     # Position and orientation scales for pelvis, torso, wrists, feet, then horizontal COM.
-    weights = np.repeat([1, 0.25, 0.4, 1.0, 3.0, 1.5, 3.0, 1.5, 6, 1.2, 6, 1.2, 0.65], 3)
-    damping = np.eye(m.nv) * 0.035**2
+    weights = np.repeat([1.0, 0.3, 0.4, 1.3, 3.5, 2.2, 3.5, 2.2, 7.0, 1.4, 7.0, 1.4, 0.65], 3)
+    damping = np.eye(m.nv) * 0.03**2
+    wrist_j_idx = [i for i, n in enumerate(spec.joint_names) if "wrist" in n]
+    posture_w = np.zeros(m.nv)
+    for idx in wrist_j_idx:
+        posture_w[6 + idx] = 0.06
+    posture_diag = np.diag(posture_w)
     geoms = np.flatnonzero((m.geom_contype != 0) | (m.geom_conaffinity != 0))
     assert np.isin(m.geom_type[geoms], (mj.mjtGeom.mjGEOM_CAPSULE, mj.mjtGeom.mjGEOM_SPHERE)).all()
     radii, half = m.geom_size[geoms, :2].T
@@ -354,7 +437,7 @@ def solve(task):
         if t and np.array_equal(task[t], task[t - 1]):
             qpos[t] = qpos[t - 1]
             continue
-        for _ in range(3):
+        for _ in range(10):
             mj.mj_kinematics(m, d)
             mj.mj_comPos(m, d)
             for j, body in enumerate(kp):
@@ -368,9 +451,11 @@ def solve(task):
             error[-3:-1] = target[4:, :2].mean(0) - d.subtree_com[1, :2]
             jac[-1] = 0
             A = weights[:, None] * jac
-            delta = np.linalg.solve(A.T @ A + damping, A.T @ (weights * error))
+            rhs = A.T @ (weights * error)
+            rhs[6:] += posture_w[6:] * (q_def - d.qpos[7:])
+            delta = np.linalg.solve(A.T @ A + damping + posture_diag, rhs)
             mj.mj_integratePos(m, d.qpos, delta, min(1.0, 0.14 / max(1e-8, np.abs(delta).max())))
-            d.qpos[7:] = np.clip(d.qpos[7:], lo + 1e-6, hi - 1e-6)
+            d.qpos[7:] = np.clip(d.qpos[7:], soft_lo, soft_hi)
             if np.max(np.abs(delta)) < 1e-4:
                 break
         if not np.isfinite(d.qpos).all() or (d.qpos[7:] < lo).any() or (d.qpos[7:] > hi).any():
@@ -385,6 +470,9 @@ def solve(task):
         peak = np.maximum(peak, residual.reshape(2, 2).max(1))
         if peak[0] > 0.045 or peak[1] > 0.025:
             raise Reject("wrist residual" if peak[0] > 0.045 else "ankle residual")
+        wrist_ori_deg = float(np.degrees(quat_angle_rad(target[2:4, 3:], d.xquat[kp[2:4]])).max())
+        if wrist_ori_deg > 6.0:
+            raise Reject("wrist ori residual")
         qpos[t] = d.qpos
     v = velocities(qpos, FPS)
     v[-1] = 0

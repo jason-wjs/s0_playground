@@ -79,6 +79,8 @@ class RewardCfg:
     # ---- SparseToBody Sec. III-A Stage-2 Agentic-Editing Post-Training terms (0/1 = off in Stage 1) ----
     w_body_scale: float = 1.0
     """Scale on full-body tracking kernels (relaxed <1.0 in Stage 2 in favor of wrist/ankle tracking)."""
+    w_root_pos: float = 0.5
+    """Weight on root position tracking kernel (default 0.5 matches Stage 1/2 baseline)."""
     w_root_xy_scale: float = 1.0
     """Scale on horizontal pelvis position error in root_pos kernel (<1.0 relaxes horizontal balance tolerance)."""
     w_ankle: float = 0.0
@@ -274,7 +276,7 @@ class MDP:
                     + torch.exp(-e_lv / c.body_linvel_std**2)
                     + torch.exp(-e_av / c.body_angvel_std**2)
                 )
-                + 0.5 * torch.exp(-e_rp / c.root_pos_std**2)
+                + c.w_root_pos * torch.exp(-e_rp / c.root_pos_std**2)
                 + 0.5 * torch.exp(-e_ro / c.root_ori_std**2)
             )
 
