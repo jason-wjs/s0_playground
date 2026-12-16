@@ -599,16 +599,19 @@ def parse_manifest(
         weight = float(item.get("weight", 1.0))
         name = str(item.get("name") or os.path.splitext(os.path.basename(resolved))[0])
         sha = item.get("sha256")
-        entries.append(
-            {
-                "path": resolved,
-                "format": fmt,
-                "subset": subset,
-                "weight": weight,
-                "name": name,
-                "sha256": str(sha) if sha else None,
-            }
-        )
+        rec: dict[str, Any] = {
+            "path": resolved,
+            "format": fmt,
+            "subset": subset,
+            "weight": weight,
+            "name": name,
+            "sha256": str(sha) if sha else None,
+        }
+        for ancestry_key in ("source_capture", "capture_id", "source_group", "source_motion"):
+            val = item.get(ancestry_key)
+            if val is not None and str(val).strip():
+                rec[ancestry_key] = str(val)
+        entries.append(rec)
 
     if subset_map is not None:
         for sname, sclips in subset_map.items():
@@ -750,7 +753,7 @@ def _cache_fingerprint(
     return h.hexdigest()
 
 
-def _try_load_cache_meta(gen_dir: Path, fingerprint: str) -> dict[str, Any] | None:
+def _try_load_cache_meta(gen_dir: Path, fingerprint: str, *, load_task: bool = False) -> dict[str, Any] | None:
     """Return validated metadata dict if ``gen_dir`` holds a complete, uncorrupted generation matching ``fingerprint``."""
     meta_file = gen_dir / "meta.json"
     if not meta_file.exists():
@@ -772,15 +775,21 @@ def _try_load_cache_meta(gen_dir: Path, fingerprint: str) -> dict[str, Any] | No
             or j_f.stat().st_size != N * J * 4
         ):
             return None
+        if load_task and meta.get("task_clips"):
+            frames = sum(meta["lens"][i] for i in meta["task_clips"])
+            if (gen_dir / "r_task.f32").stat().st_size != frames * 6 * 7 * 4:
+                return None
         return meta
     except Exception:
         return None
 
 
-def _resolve_existing_cache_gen(cache_dir: Path, fingerprint: str) -> tuple[Path, dict[str, Any]] | None:
+def _resolve_existing_cache_gen(
+    cache_dir: Path, fingerprint: str, *, load_task: bool = False
+) -> tuple[Path, dict[str, Any]] | None:
     """Locate a valid fingerprint-addressed cache subdirectory under ``cache_dir``."""
     for subdir in (cache_dir / fingerprint[:16], cache_dir / fingerprint):
-        meta = _try_load_cache_meta(subdir, fingerprint)
+        meta = _try_load_cache_meta(subdir, fingerprint, load_task=load_task)
         if meta is not None:
             return subdir, meta
     return None
@@ -795,12 +804,65 @@ def _num_load_workers(n_files: int) -> int:
     return min(32, max(4, os.cpu_count() or 8))
 
 
+def _load_task(path: str, loader: Callable[[str], MotionArrays], source=None) -> np.ndarray | None:
+    if not path.endswith(".npz"):
+        return None
+    with np.load(path) as data:
+        if "r_task_sparse5" not in data.files:
+            return None
+        task = data["r_task_sparse5"]
+    p, _, _, fps = source if source is not None else loader(path)
+    if task.shape != (len(p), 6, 7) or task.dtype != np.float32 or not np.isfinite(task).all():
+        raise ValueError(f"{path}: expected finite float32 r_task_sparse5 ({len(p)}, 6, 7)")
+    if np.any(np.linalg.norm(task[..., 3:], axis=-1) < 1e-6):
+        raise ValueError(f"{path}: zero r_task_sparse5 quaternion")
+    if abs(fps - 1 / CONTROL_DT) < 1e-4:
+        return task
+    # Same timestamps and shortest-arc SLERP as the teacher, independently per body.
+    poses = [_resample_clip_np(x[:, :3], x[:, 3:], x[:, :0], fps) for x in task.transpose(1, 0, 2)]
+    return np.stack([np.concatenate((pos, rot), -1) for pos, rot, _ in poses], axis=1)
+
+
 def _load_one_resampled(
     path: str,
     loader: Callable[[str], MotionArrays],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    p, quat, j, src_fps = loader(path)
-    return _resample_clip_np(p, quat, j, src_fps)
+    load_task: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    source = loader(path)
+    task = _load_task(path, loader, source) if load_task else None
+    return (*_resample_clip_np(*source), task)
+
+
+def _resampled_clips(files, loaders, *, load_task: bool = False):
+    workers = _num_load_workers(len(files))
+    flags = [load_task] * len(files)
+    if workers == 1:
+        yield from map(_load_one_resampled, files, loaders, flags)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for start in range(0, len(files), LOAD_BATCH_CLIPS):
+                batch = slice(start, start + LOAD_BATCH_CLIPS)
+                yield from pool.map(_load_one_resampled, files[batch], loaders[batch], flags[batch])
+
+
+def _load_tasks_parallel(
+    files: Sequence[str],
+    loaders: Sequence[Callable[[str], MotionArrays]],
+) -> dict[int, np.ndarray]:
+    workers = _num_load_workers(len(files))
+    tasks: dict[int, np.ndarray] = {}
+    if workers == 1:
+        for i, task in enumerate(map(_load_task, files, loaders)):
+            if task is not None:
+                tasks[i] = task
+        return tasks
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for start in range(0, len(files), LOAD_BATCH_CLIPS):
+            batch = slice(start, start + LOAD_BATCH_CLIPS)
+            for offset, task in enumerate(pool.map(_load_task, files[batch], loaders[batch])):
+                if task is not None:
+                    tasks[start + offset] = task
+    return tasks
 
 
 def _stream_build_cache(
@@ -810,6 +872,8 @@ def _stream_build_cache(
     loaders: Sequence[Callable[[str], MotionArrays]],
     names: Sequence[str],
     subsets: Sequence[str],
+    *,
+    load_task: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     """Stream-load clips into a staging temp dir and atomically publish ``<cache_dir>/<fingerprint[:16]>/``."""
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -817,37 +881,26 @@ def _stream_build_cache(
 
     lens: list[int] = []
     num_joints: int | None = None
-    workers = _num_load_workers(len(files))
-
+    task_clips: list[int] = []
     try:
         with (
             open(tmp_dir / "root_p.f32", "wb") as fp_p,
             open(tmp_dir / "root_quat.f32", "wb") as fp_q,
             open(tmp_dir / "q.f32", "wb") as fp_j,
         ):
-            if workers > 1:
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    for b0 in range(0, len(files), LOAD_BATCH_CLIPS):
-                        b1 = min(b0 + LOAD_BATCH_CLIPS, len(files))
-                        results = list(pool.map(_load_one_resampled, files[b0:b1], loaders[b0:b1]))
-                        for p_arr, q_arr, j_arr in results:
-                            if num_joints is None:
-                                num_joints = int(j_arr.shape[1])
-                            lens.append(int(p_arr.shape[0]))
-                            fp_p.write(p_arr.tobytes())
-                            fp_q.write(q_arr.tobytes())
-                            fp_j.write(j_arr.tobytes())
-            else:
-                for path, loader in zip(files, loaders):
-                    p_arr, q_arr, j_arr = _load_one_resampled(path, loader)
-                    if num_joints is None:
-                        num_joints = int(j_arr.shape[1])
-                    lens.append(int(p_arr.shape[0]))
-                    fp_p.write(p_arr.tobytes())
-                    fp_q.write(q_arr.tobytes())
-                    fp_j.write(j_arr.tobytes())
+            for i, (p_arr, q_arr, j_arr, task) in enumerate(_resampled_clips(files, loaders, load_task=load_task)):
+                if num_joints is None:
+                    num_joints = int(j_arr.shape[1])
+                lens.append(int(p_arr.shape[0]))
+                fp_p.write(p_arr.tobytes())
+                fp_q.write(q_arr.tobytes())
+                fp_j.write(j_arr.tobytes())
+                if task is not None:
+                    task_clips.append(i)
+                    with open(tmp_dir / "r_task.f32", "ab") as stream:
+                        task.tofile(stream)
 
-        meta = {
+        meta: dict[str, Any] = {
             "version": CACHE_VERSION,
             "fingerprint": fingerprint,
             "num_frames": int(sum(lens)),
@@ -856,6 +909,8 @@ def _stream_build_cache(
             "names": list(names),
             "subsets": list(subsets),
         }
+        if load_task:
+            meta["task_clips"] = task_clips
         (tmp_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
 
         # Atomically publish the completed staging directory into <cache_dir>/<fingerprint[:16]>/
@@ -866,7 +921,7 @@ def _stream_build_cache(
             published_dir = gen_dir
         except OSError:
             # Concurrent builder may have published gen_dir first, or a stale/colliding dir exists
-            existing = _try_load_cache_meta(gen_dir, fingerprint)
+            existing = _try_load_cache_meta(gen_dir, fingerprint, load_task=load_task)
             if existing is not None:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 return gen_dir, existing
@@ -883,7 +938,7 @@ def _stream_build_cache(
                     os.rename(tmp_dir, full_dir)
                     published_dir = full_dir
                 except OSError:
-                    existing_full = _try_load_cache_meta(full_dir, fingerprint)
+                    existing_full = _try_load_cache_meta(full_dir, fingerprint, load_task=load_task)
                     if existing_full is not None:
                         shutil.rmtree(tmp_dir, ignore_errors=True)
                         return full_dir, existing_full
@@ -900,7 +955,7 @@ def _stream_build_cache(
                     os.rename(tmp_dir, gen_dir)
                     published_dir = gen_dir
                 except OSError:
-                    existing = _try_load_cache_meta(gen_dir, fingerprint)
+                    existing = _try_load_cache_meta(gen_dir, fingerprint, load_task=load_task)
                     if existing is not None:
                         shutil.rmtree(tmp_dir, ignore_errors=True)
                         return gen_dir, existing
@@ -953,19 +1008,12 @@ def _load_in_memory_to_device(
     files: Sequence[str],
     loaders: Sequence[Callable[[str], MotionArrays]],
     device: str,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+    *,
+    load_task: bool = False,
+):
     """Parallel load + resample into single pre-allocated device tensors without 2x cat spike."""
-    workers = _num_load_workers(len(files))
-    clips: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-    if workers > 1:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for b0 in range(0, len(files), LOAD_BATCH_CLIPS):
-                b1 = min(b0 + LOAD_BATCH_CLIPS, len(files))
-                clips.extend(pool.map(_load_one_resampled, files[b0:b1], loaders[b0:b1]))
-    else:
-        for path, loader in zip(files, loaders):
-            clips.append(_load_one_resampled(path, loader))
-
+    clips = list(_resampled_clips(files, loaders, load_task=load_task))
+    tasks = {i: clip[3] for i, clip in enumerate(clips) if clip[3] is not None} if load_task else {}
     lens = [int(c[0].shape[0]) for c in clips]
     N = int(sum(lens))
     J = int(clips[0][2].shape[1]) if clips else 0
@@ -976,7 +1024,7 @@ def _load_in_memory_to_device(
 
     offset = 0
     for idx in range(len(clips)):
-        p_arr, q_arr, j_arr = clips[idx]
+        p_arr, q_arr, j_arr, _ = clips[idx]
         clips[idx] = None  # type: ignore[assignment]  # release numpy memory immediately
         n = int(p_arr.shape[0])
         root_p[offset : offset + n].copy_(torch.from_numpy(p_arr), non_blocking=True)
@@ -984,7 +1032,7 @@ def _load_in_memory_to_device(
         q[offset : offset + n].copy_(torch.from_numpy(j_arr), non_blocking=True)
         offset += n
 
-    return root_p, root_quat, q, lens
+    return root_p, root_quat, q, lens, tasks
 
 
 # ---------------------------------------------------------------------------
@@ -1123,6 +1171,70 @@ class _LazyBodies:
         return x[..., self.sel, :] if self.k != 1 else x[..., self.sel, :, :]
 
 
+class _TaskSparseView:
+    """Zero-allocation indexed view over sparse dual-ref sidecar tensors (has_r_task / r_task_pos / r_task_quat)."""
+
+    def __init__(self, lib: MotionLib, kind: str):
+        self.lib = lib
+        self.kind = kind
+
+    @property
+    def device(self) -> torch.device:
+        return self.lib.root_p.device
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return torch.bool if self.kind == "mask" else torch.float32
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        N = self.lib.num_frames
+        if self.kind == "mask":
+            return (N,)
+        if self.kind == "pos":
+            return (N, 6, 3)
+        return (N, 6, 4)
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+    def __len__(self) -> int:
+        return self.lib.num_frames
+
+    def _eval_frames(self, f: torch.Tensor) -> torch.Tensor:
+        mask, pos, quat = self.lib.task_lookup(f)
+        if self.kind == "mask":
+            return mask
+        if self.kind == "pos":
+            return pos
+        return quat
+
+    def __getitem__(self, idx: Any) -> torch.Tensor:
+        if torch.is_tensor(idx):
+            return self._eval_frames(idx)
+        if isinstance(idx, int):
+            f = idx + self.lib.num_frames if idx < 0 else idx
+            return self._eval_frames(torch.tensor(f, dtype=torch.long, device=self.device))
+        if isinstance(idx, slice):
+            start, stop, step = idx.indices(self.lib.num_frames)
+            f = torch.arange(start, stop, step, dtype=torch.long, device=self.device)
+            return self._eval_frames(f)
+        if isinstance(idx, tuple):
+            first = idx[0]
+            rest = idx[1:]
+            if first is Ellipsis:
+                f = torch.arange(self.lib.num_frames, dtype=torch.long, device=self.device)
+                return self._eval_frames(f)[idx]
+            vals = self[first]
+            if not rest:
+                return vals
+            if isinstance(first, int):
+                return vals[rest]
+            return vals[(slice(None), *rest)]
+        raise TypeError(f"Unsupported index type for _TaskSparseView: {type(idx).__name__}")
+
+
 # ---------------------------------------------------------------------------
 # MotionLib
 # ---------------------------------------------------------------------------
@@ -1150,12 +1262,14 @@ class MotionLib:
         formats: Sequence[str | None] | None = None,
         file_hashes: Sequence[str | None] | None = None,
         cache_path: str | Path | None = None,
+        dual_ref: bool = False,
         robot_name: str | None = None,
         joint_names: Sequence[str] | None = None,
     ):
         assert len(files) > 0, "MotionLib requires at least one motion file"
         self.device = device
         self.kin = kin
+        self.joint_names = joint_names
         self.files = list(files)
         self.names = list(names) if names is not None else [os.path.splitext(os.path.basename(f))[0] for f in files]
         self.subsets = list(subsets) if subsets is not None else [Path(f).parent.name for f in files]
@@ -1175,7 +1289,7 @@ class MotionLib:
         loaded_from_cache = False
         if cache_dir is not None:
             fp = _cache_fingerprint(files, fmt_list, robot_name, joint_names, file_hashes=file_hashes)
-            found = _resolve_existing_cache_gen(cache_dir, fp)
+            found = _resolve_existing_cache_gen(cache_dir, fp, load_task=dual_ref)
             if found is not None:
                 gen_dir, meta = found
                 try:
@@ -1187,7 +1301,9 @@ class MotionLib:
                     loaded_from_cache = False
             if not loaded_from_cache:
                 try:
-                    gen_dir, meta = _stream_build_cache(cache_dir, fp, files, loaders, self.names, self.subsets)
+                    gen_dir, meta = _stream_build_cache(
+                        cache_dir, fp, files, loaders, self.names, self.subsets, load_task=dual_ref
+                    )
                     self.root_p, self.root_quat, self.q = _read_cache_to_device(gen_dir, meta, device)
                     lens = [int(x) for x in meta["lens"]]
                     self.cache_gen_dir = gen_dir
@@ -1197,9 +1313,70 @@ class MotionLib:
                     loaded_from_cache = False
 
         if not loaded_from_cache:
-            self.root_p, self.root_quat, self.q, lens = _load_in_memory_to_device(files, loaders, device)
+            self.root_p, self.root_quat, self.q, lens, tasks = _load_in_memory_to_device(
+                files, loaders, device, load_task=dual_ref
+            )
+        else:
+            tasks: dict[int, np.ndarray] = {}
+            if dual_ref:
+                if "task_clips" in meta:
+                    if meta["task_clips"]:
+                        raw = np.memmap(gen_dir / "r_task.f32", dtype=np.float32, mode="c").reshape(-1, 6, 7)
+                        offset = 0
+                        for i in meta["task_clips"]:
+                            tasks[i] = raw[offset : offset + lens[i]]
+                            offset += lens[i]
+                else:
+                    # Pre-sidecar cache or cache built with dual_ref=False: discover optional sidecars on demand
+                    # and persist r_task.f32 alongside the teacher cache when writable.
+                    tasks = _load_tasks_parallel(files, loaders)
+                    task_clips_sorted = sorted(tasks)
+                    try:
+                        if task_clips_sorted:
+                            tmp_task = gen_dir / f".r_task.f32.tmp.{os.getpid()}"
+                            with open(tmp_task, "wb") as stream:
+                                for i in task_clips_sorted:
+                                    np.asarray(tasks[i], dtype=np.float32).tofile(stream)
+                            os.replace(tmp_task, gen_dir / "r_task.f32")
+                        meta_updated = dict(meta)
+                        meta_updated["task_clips"] = task_clips_sorted
+                        tmp_meta = gen_dir / f".meta.json.tmp.{os.getpid()}"
+                        tmp_meta.write_text(json.dumps(meta_updated), encoding="utf-8")
+                        os.replace(tmp_meta, gen_dir / "meta.json")
+                    except OSError:
+                        pass
 
         self.num_frames = int(sum(lens))
+        self.dual_ref = dual_ref and bool(tasks)
+        self._clip_task_offset: torch.Tensor | None = None
+        self._r_task_pos_sparse: torch.Tensor | None = None
+        self._r_task_quat_sparse: torch.Tensor | None = None
+        self.has_r_task: _TaskSparseView | None = None
+        self.r_task_pos: _TaskSparseView | None = None
+        self.r_task_quat: _TaskSparseView | None = None
+        if self.dual_ref:
+            task_clip_ids = sorted(tasks)
+            total_task_frames = int(sum(lens[i] for i in task_clip_ids))
+            clip_off = np.full(len(lens), -1, dtype=np.int32)
+            pos_buf = np.zeros((total_task_frames + 1, 6, 3), dtype=np.float32)
+            quat_buf = np.zeros((total_task_frames + 1, 6, 4), dtype=np.float32)
+            quat_buf[0, :, 0] = 1.0
+            cursor = 1
+            for i in task_clip_ids:
+                n_i = lens[i]
+                arr = tasks[i]
+                clip_off[i] = cursor
+                pos_buf[cursor : cursor + n_i] = arr[..., :3]
+                quat_buf[cursor : cursor + n_i] = arr[..., 3:]
+                cursor += n_i
+            self._clip_task_offset = torch.from_numpy(clip_off).to(device)
+            self._r_task_pos_sparse = torch.from_numpy(pos_buf).to(device)
+            self._r_task_quat_sparse = torch.from_numpy(quat_buf).to(device)
+            self.has_r_task = _TaskSparseView(self, "mask")
+            self.r_task_pos = _TaskSparseView(self, "pos")
+            self.r_task_quat = _TaskSparseView(self, "quat")
+            del pos_buf, quat_buf, clip_off
+        del tasks
         compact_env = os.environ.get("PM_COMPACT_MOTION")
         self.compact = (self.num_frames > COMPACT_FRAMES) if compact_env is None else (compact_env == "1")
 
@@ -1516,6 +1693,7 @@ class MotionLib:
         device: str,
         *,
         cache_path: str | Path | None = None,
+        dual_ref: bool = False,
     ) -> MotionLib:
         files = sorted(glob.glob(os.path.join(path, robot.motion_glob)))
         if not files:  # humanoid_s0 motion library: npz clips of world body states, pelvis first
@@ -1528,6 +1706,7 @@ class MotionLib:
             device,
             loader,
             cache_path=resolved_cache,
+            dual_ref=dual_ref,
             robot_name=robot.name,
             joint_names=robot.joint_names,
         )
@@ -1540,6 +1719,7 @@ class MotionLib:
         device: str,
         *,
         cache_path: str | Path | None = None,
+        dual_ref: bool = False,
         split: str | None = None,
         data_root: str | Path | None = None,
         extra_dirs: Sequence[str | Path] | None = None,
@@ -1576,6 +1756,7 @@ class MotionLib:
             formats=formats,
             file_hashes=file_hashes,
             cache_path=resolved_cache,
+            dual_ref=dual_ref,
             robot_name=robot.name,
             joint_names=robot.joint_names,
         )
@@ -1697,6 +1878,43 @@ class MotionLib:
         fut = f.long().unsqueeze(-1) + torch.arange(1, K + 1, device=f.device, dtype=torch.long)
         return torch.minimum(fut, end.unsqueeze(-1))
 
+    def task_lookup(self, f: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """O(1) sparse dual-ref lookup: returns ``(has_task_mask, task_pos, task_quat)`` for arbitrary frame tensor ``f``."""
+        assert self._clip_task_offset is not None
+        assert self._r_task_pos_sparse is not None and self._r_task_quat_sparse is not None
+        f_l = f.long()
+        cid = self.clip_id[f_l].long()
+        off = self._clip_task_offset[cid]
+        mask = off >= 0
+        local = f_l - self.clip_start[cid]
+        idx = torch.where(mask, off.long() + local, torch.zeros_like(f_l))
+        return mask, self._r_task_pos_sparse[idx], self._r_task_quat_sparse[idx]
+
+    def task_root(self, f):
+        p, R = self.root_p[f], self.root_R[f]
+        if self.dual_ref:
+            mask, t_pos, t_quat = self.task_lookup(f)
+            m1 = mask.unsqueeze(-1)
+            p = torch.where(m1, t_pos[..., 0, :], p)
+            R = torch.where(m1.unsqueeze(-1), quat_to_mat(t_quat[..., 0, :]), R)
+        return p, R
+
+    def keypoints(self, f, *, teacher=False):
+        """Sidecars are already in clip coordinates. WM mirroring never consumes reference frames.
+        Offline mirrors must swap L/R pairs and negate y and quaternion x,z on both references.
+        """
+        if self.lazy_fk:
+            bp, bR, _, _ = self.bodies(f)
+            p, R = bp.index_select(-2, self._kp_idx), bR.index_select(-3, self._kp_idx)
+        else:
+            p, R = self.kp_p[f], self.kp_R[f]
+        if self.dual_ref and not teacher:
+            mask, t_pos, t_quat = self.task_lookup(f)
+            m2 = mask[..., None, None]
+            p = torch.where(m2, t_pos, p)
+            R = torch.where(m2.unsqueeze(-1), quat_to_mat(t_quat), R)
+        return p, R
+
     def goal(
         self,
         f: torch.Tensor,
@@ -1704,6 +1922,7 @@ class MotionLib:
         train_aug: bool = False,
         kp_dp: torch.Tensor | None = None,
         kp_dR: torch.Tensor | None = None,
+        teacher: bool = False,
     ) -> torch.Tensor:
         """Goal features from the reference only: K future frames relative to the current reference frame.
 
@@ -1718,13 +1937,17 @@ class MotionLib:
         if train_aug and self.future_pad_prob > 0.0:
             pad_mask = torch.rand(f_l.shape[0], 1, device=f_l.device) < self.future_pad_prob
             fut = torch.where(pad_mask, f_l.unsqueeze(-1).expand_as(fut), fut)
-        root_R_f = self._compact_root_R(f_l) if self.compact else self._root_R[f_l]
+        if self.dual_ref and not teacher and self.interface == "sparse5":
+            root_p_f, root_R_f = self.task_root(f_l)
+        else:
+            root_p_f, root_R_f = self.root_p[f_l], self.root_R[f_l]
         H = yaw_mat(root_R_f)  # (B, 3, 3)
         Ht = H.transpose(-1, -2).unsqueeze(1)
         if self.interface == "sparse5":
             Hk = Ht.unsqueeze(2)
-            p = mv3(Hk, self.kp_p[fut] - self.root_p[f_l][:, None, None])  # (B, K, 6, 3)
-            r_mat = mm3(Hk, self.kp_R[fut])  # (B, K, 6, 3, 3)
+            kp_p, kp_R = self.keypoints(fut, teacher=teacher)
+            p = mv3(Hk, kp_p - root_p_f[:, None, None])  # (B, K, 6, 3)
+            r_mat = mm3(Hk, kp_R)  # (B, K, 6, 3, 3)
             if kp_dp is not None:
                 p = p.clone()
                 p[:, :, 2:] = p[:, :, 2:] + kp_dp.unsqueeze(1)
@@ -1737,7 +1960,7 @@ class MotionLib:
             )
             return feats.reshape(f_l.shape[0], -1)
 
-        dp = mv3(Ht, self.root_p[fut] - self.root_p[f_l].unsqueeze(1))
+        dp = mv3(Ht, self.root_p[fut] - root_p_f.unsqueeze(1))
         if self.compact:
             R_fut = self._compact_root_R(fut)
             Rt_fut = R_fut.transpose(-1, -2)

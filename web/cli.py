@@ -20,6 +20,10 @@ def main(argv=None):
     modes.add_argument("--headless-parity", action="store_true", help="B-Web-0 tracking parity")
     modes.add_argument("--headless-hands", action="store_true", help="B-Web-1 robot/hand matrix")
     modes.add_argument("--headless-scenes", action="store_true", help="B-Web-2 scene solvability")
+    parser.add_argument(
+        "--unpaused-idle-ticks", type=int, default=0, help="B-Web-2 idle ticks after each command"
+    )
+    parser.add_argument("--scenes", help="Comma-separated B-Web-2 scene IDs (default: all)")
     parser.add_argument("--hold-s", type=float, default=5.0)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
@@ -44,13 +48,26 @@ def main(argv=None):
         return 0 if report["all_passed"] else 1
     if args.headless_scenes:
         try:
-            from .scenes.oracles import run_b2_scene_solvability_benchmark
+            from .scenes.oracles import (
+                DEFAULT_POLICY,
+                run_b2_scene_solvability_benchmark,
+            )
         except ModuleNotFoundError as exc:
             if exc.name != f"{__package__}.scenes.oracles":
                 raise
             parser.error("B-Web-2 requires web/scenes/oracles.py in this checkout.")
         output = args.output or baselines / "b_web2_scenes.json"
-        report = run_b2_scene_solvability_benchmark(output_json=output)
+        if args.unpaused_idle_ticks < 0:
+            parser.error("--unpaused-idle-ticks must be nonnegative")
+        selected = None if args.scenes is None else [s.strip() for s in args.scenes.split(",")]
+        if selected and (len(set(selected)) != len(selected) or set(selected) - set(get_scenes())):
+            parser.error("--scenes must contain unique, valid scene IDs")
+        report = run_b2_scene_solvability_benchmark(
+            policy_yaml=args.policy_yaml or DEFAULT_POLICY,
+            output_json=output,
+            unpaused_idle_ticks=args.unpaused_idle_ticks,
+            scenes=selected,
+        )
         print("B-Web-2", "PASS" if report["all_passed"] else "FAIL", output)
         return 0 if report["all_passed"] else 1
     if not available_hands(args.robot).get(args.hand):

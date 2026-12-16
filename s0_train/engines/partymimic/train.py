@@ -35,10 +35,12 @@ parser.add_argument("--ckpt_every", type=int, default=2000)
 parser.add_argument("--ckpt_minutes", type=float, default=0.0, help="also checkpoint every n minutes of training wall-clock (full state: last.pt, for --resume)")
 parser.add_argument("--max_hours", type=float, default=None, help="stop after this much training wall-clock")
 parser.add_argument("--log_every", type=int, default=50)
-parser.add_argument("--pipeline", action="store_true",
+parser.add_argument("--pipeline", action=ON, default=False,
                     help="two GPUs: collection and the world model on cuda:0, the policy and critic update on cuda:1, "
                          "side by side; the policy update reads the replay buffer and world model of the previous iteration")
 # ---- simulator, replay, imagination ----
+parser.add_argument("--max_episode_steps", type=int, default=500, help="training episode timeout in control steps")
+parser.add_argument("--dual_ref", action="store_true", help="use optional r_task_sparse5 for actor and task rewards")
 parser.add_argument("--num_envs", type=int, default=4096)
 parser.add_argument("--buffer_steps", type=int, default=1000)
 parser.add_argument("--utd", type=float, default=0.4, help="updates per vectorized simulator step")
@@ -256,11 +258,23 @@ parser.add_argument("--w_ankle_ori", type=float, default=0.0, help="Stage-2 fine
 parser.add_argument("--ankle_ori_std", type=float, default=0.25, help="Stage-2 ankle orientation kernel std (rad)")
 parser.add_argument("--w_foot_slip", type=float, default=0.0, help="Stage-2 stance-foot anti-slip penalty weight")
 parser.add_argument("--w_stillness", type=float, default=0.0, help="Stage-2 tracking-gated stillness damping weight")
+parser.add_argument("--stillness_mode", choices=("legacy", "v2"), default="legacy")
+parser.add_argument("--stillness_floor", type=float, default=0.20)
+parser.add_argument("--stillness_world_w", type=float, default=0.5)
 parser.add_argument("--stillness_gate_m", type=float, default=0.04, help="Stage-2 stillness damping gate std (m)")
 parser.add_argument("--future_pad_prob", type=float, default=0.0, help="Training-time future repeat-pad prob")
 parser.add_argument("--kp_perturb_pos", type=float, default=0.0, help="Stage-2 online keypoint pos perturb std (m)")
 parser.add_argument("--kp_perturb_ori", type=float, default=0.0, help="Stage-2 online keypoint ori perturb std (rad)")
 args = parser.parse_args()
+if args.max_episode_steps < 1:
+    parser.error("--max_episode_steps must be positive")
+if not math.isfinite(args.stillness_gate_m) or args.stillness_gate_m <= 0.0:
+    parser.error("--stillness_gate_m must be finite and positive")
+if args.stillness_mode == "v2":
+    if not 0 <= args.stillness_floor <= 1:
+        parser.error("--stillness_floor must be in [0, 1]")
+    if not math.isfinite(args.stillness_world_w) or args.stillness_world_w < 0:
+        parser.error("--stillness_world_w must be finite and nonnegative")
 if not math.isfinite(args.w_action_rate) or args.w_action_rate > 0.0:
     parser.error(f"--w_action_rate must be finite and <= 0, got {args.w_action_rate}")
 if not math.isfinite(args.wrist_payload_offset) or args.wrist_payload_offset < 0.0:
@@ -360,10 +374,12 @@ if args.motion_manifest:
         dev,
         split="train",
         cache_path=args.motion_cache,
+        dual_ref=args.dual_ref,
         data_root=args.motion_dir,
     )
 else:
-    motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev, cache_path=args.motion_cache)
+    motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev, cache_path=args.motion_cache,
+                                dual_ref=args.dual_ref)
 print(
     f"motion: {len(motion.names)} clips, {motion.num_frames} frames, compact={motion.compact}, "
     f"lazy_fk={motion.lazy_fk}, {motion.memory_bytes() / 2**30:.2f} GB",
@@ -390,7 +406,8 @@ mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev),
                     w_ankle=args.w_ankle, ankle_std=args.ankle_std,
                     w_ankle_ori=args.w_ankle_ori, ankle_ori_std=args.ankle_ori_std,
                     w_foot_slip=args.w_foot_slip, w_stillness=args.w_stillness,
-                    stillness_gate_m=args.stillness_gate_m))
+                    stillness_gate_m=args.stillness_gate_m, stillness_mode=args.stillness_mode,
+                    stillness_floor=args.stillness_floor, stillness_world_w=args.stillness_world_w))
 if robot.wrist_bodies is not None:
     mdp.wrists = [robot.tracked_bodies.index(b) for b in robot.wrist_bodies]
 if GRIP:
@@ -766,6 +783,8 @@ def _wm_norm_data(S0, S1, a, a_prev, xi):
 
 
 def _critic_input(S, f, xi_n, g):
+    if motion.dual_ref and motion.interface == "sparse5":
+        g = motion.goal(f, K, teacher=True)
     return torch.cat((mdp.critic_features(S, f, xi_n), g), -1)
 
 
@@ -1208,7 +1227,7 @@ sim_cfg = make_sim(robot)
 mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(mdp.termination), torch.compile(mdp.obs)
 motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
-                  div_k=args.div_k, div_tau=args.div_tau, synth_ratio=args.synth_ratio)
+                  max_episode_steps=args.max_episode_steps, div_k=args.div_k, div_tau=args.div_tau, synth_ratio=args.synth_ratio)
 env.set_act_lag(*ACT_LAG)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}
 PROFILE = os.environ.get("PM_PROFILE") == "1"  # time the physics substep and the phases of an iteration

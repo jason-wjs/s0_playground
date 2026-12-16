@@ -1,0 +1,441 @@
+"""Build G1 training manifests with static endings or paired compiler/IK references.
+
+Run with .venv/bin/python scripts/build_g1_hold_dataset.py {append-tails,build-dual-ref} --help.
+The raw compiler reference is never projected onto the IK solution.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
+from pathlib import Path
+
+if __name__ == "__main__":
+    # Keep small Jacobian solves single-threaded inside each worker.
+    os.environ["OPENBLAS_NUM_THREADS"] = os.environ["MKL_NUM_THREADS"] = os.environ["OMP_NUM_THREADS"] = "1"
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import mujoco as mj
+import numpy as np
+
+from s0_assets.hands import get_hand_spec
+from s0_assets.registry import get_robot_spec
+from s0_data.agent_synth.online import (
+    CommandRejectedError,
+    OnlineSparse5Compiler,
+    OnlineStartState,
+)
+
+ROBOT = "unitree_g1"
+FPS = 50
+FAMILIES = ("standing", "reach", "lean", "crouch", "pull", "walk_turn", "resume")
+
+
+class Reject(ValueError):
+    """Candidate failed a dataset filter."""
+
+
+@lru_cache(maxsize=1)
+def model():
+    spec = get_robot_spec(ROBOT)
+    m = mj.MjModel.from_xml_path(str(spec.mjcf_path))
+    assert tuple(m.joint(i).name for i in range(1, m.njnt)) == spec.joint_names
+    return m, np.array([m.body(name).id for name in spec.sparse5_bodies]), spec
+
+
+def velocities(qpos, fps):
+    """MuJoCo free-joint angular velocities are in the root frame."""
+    m, _, _ = model()
+    v = np.zeros((len(qpos), m.nv))
+    for i in range(len(qpos)):
+        a, b = max(i - 1, 0), min(i + 1, len(qpos) - 1)
+        if b > a:
+            mj.mj_differentiatePos(m, v[i], (b - a) / fps, qpos[a], qpos[b])
+    return v
+
+
+def body_arrays(qpos, qvel, body_ids):
+    m, _, _ = model()
+    d = mj.MjData(m)
+    p = np.empty((len(qpos), len(body_ids), 3))
+    quat = np.empty((*p.shape[:2], 4))
+    vel = np.empty((*p.shape[:2], 6))
+    for i, (q, v) in enumerate(zip(qpos, qvel)):
+        d.qpos[:], d.qvel[:] = q, v
+        mj.mj_kinematics(m, d)
+        mj.mj_comPos(m, d)
+        mj.mj_comVel(m, d)
+        p[i], quat[i], vel[i] = d.xpos[body_ids], d.xquat[body_ids], d.cvel[body_ids]
+        # cvel is centered at the tree COM. Translate to each link origin below.
+        vel[i, :, 3:] += np.cross(vel[i, :, :3], p[i] - d.subtree_com[1])
+    return {"body_pos_w": p, "body_quat_w": quat, "body_lin_vel_w": vel[..., 3:], "body_ang_vel_w": vel[..., :3]}
+
+
+def pack(qpos, qvel, hold, body_names=None):
+    """Compute FK once per moving frame and repeat the exact final rest state."""
+    m, kp, spec = model()
+    if body_names is None:
+        body_names = [m.body(i).name for i in range(1, m.nbody)]
+    ids = [m.body(str(n)).id for n in body_names]
+    arrays = body_arrays(qpos, qvel, ids)
+    arrays.update(
+        qpos=qpos,
+        qvel=qvel,
+        joint_pos=qpos[:, 7:],
+        joint_vel=qvel[:, 6:],
+        root_pos=qpos[:, :3],
+        root_quat=qpos[:, 3:7],
+    )
+    if 1 in ids:
+        arrays.update(root_v=qvel[:, :3], root_w=arrays["body_ang_vel_w"][:, ids.index(1)])
+    if all(i in ids for i in kp):
+        idx = [ids.index(i) for i in kp]
+        arrays.update(sparse5_pos_w=arrays["body_pos_w"][:, idx], sparse5_quat_w=arrays["body_quat_w"][:, idx])
+    for key, arr in arrays.items():
+        arrays[key] = np.concatenate((arr, np.repeat(arr[-1:], hold, axis=0))).astype(np.float32)
+    arrays.update(fps=np.array(FPS), joint_names=np.asarray(spec.joint_names), body_names=np.asarray(body_names))
+    return arrays
+
+
+def stable(q):
+    m, kp, _ = model()
+    d = mj.MjData(m)
+    d.qpos[:] = q
+    mj.mj_kinematics(m, d)
+    x, y, z = d.xpos[kp[4:]].T
+    return (
+        z.max() <= 0.12
+        and z.min() >= 0
+        and d.xmat[1, 8] >= np.cos(np.deg2rad(25))
+        and x.min() - 0.06 <= q[0] <= x.max() + 0.08
+        and y.min() <= q[1] <= y.max()
+    )
+
+
+def append_tail(entry, rng, args):
+    from s0_train.engines.partymimic.motion import (
+        ECHO_G1_ISAACLAB_JOINTS,
+        load_clip_arrays,
+    )
+
+    m, _, spec = model()
+    path = entry["path"]
+    with np.load(path) as data:
+        src = dict(data)
+    p, quat, joints, fps = load_clip_arrays(
+        path, robot_joint_names=spec.joint_names, robot_name=ROBOT, fmt=entry["format"]
+    )
+    q = np.column_stack((p, quat, joints)).astype(float)
+    if not len(q) or not np.isfinite(q).all() or not stable(q[-1]):
+        raise Reject("unstable endpoint")
+    # Preserve source order, including IsaacLab's breadth-first arrays.
+    names = list(src.get("joint_names", spec.joint_names))[-len(spec.joint_names) :]
+    if "joint_names" not in src and (
+        entry["format"] == "echo_g1" or not np.array_equal(src.get("joint_pos", joints), joints)
+    ):
+        names = list(ECHO_G1_ISAACLAB_JOINTS)
+    order = [spec.joint_names.index(n) for n in names]
+    bodies = src.get("body_names")
+    if bodies is None and names == list(ECHO_G1_ISAACLAB_JOINTS):
+        bodies = ["pelvis", *(n.replace("_joint", "_link") for n in names)]
+    pelvis = list(bodies).index("pelvis") if bodies is not None else 0
+    v = velocities(q, fps)
+    if "qvel" in src:
+        v[:] = src["qvel"]
+        v[:, 6:] = src["qvel"][:, 6:][:, np.argsort(order)]
+    if "joint_vel" in src:
+        v[:, 6:] = src["joint_vel"][:, np.argsort(order)]
+    for key in ("body_lin_vel_w", "root_lin_vel", "root_v"):
+        if key in src:
+            v[:, :3] = src[key][:, pelvis] if key.startswith("body") else src[key]
+    for key in ("body_ang_vel_w", "root_ang_vel", "root_w"):
+        if key in src:
+            w = src[key][-1, pelvis] if key.startswith("body") else src[key][-1]
+            rot = np.empty(9)
+            mj.mju_quat2Mat(rot, q[-1, 3:7])
+            v[-1, 3:6] = rot.reshape(3, 3).T @ w
+    if not np.isfinite(v).all():
+        raise Reject("nonfinite velocity")
+    moving = np.linalg.norm(v[-1, :6]) > 0.02 or np.mean(v[-1, 6:] ** 2) > 0.08**2
+    ramp = round(0.30 * fps) if moving else 0
+    hold = int(rng.integers(round(args.tail_min_s * fps), round(args.tail_max_s * fps) + 1))
+    if ramp:
+        # Cubic Hermite displacement with initial tangent v and zero terminal tangent.
+        u = np.arange(1, ramp + 1) / ramp
+        tail = np.repeat(q[-1:], ramp, axis=0)
+        for row, t in zip(tail, u):
+            mj.mj_integratePos(m, row, v[-1], (ramp / fps) * (t - t * t + t**3 / 3))
+        lo, hi = m.jnt_range[1:].T
+        if (tail[:, 7:] < lo).any() or (tail[:, 7:] > hi).any():
+            raise Reject("ramp joint limit")
+        if not stable(tail[-1]):
+            raise Reject("unstable ramp")
+        q = np.concatenate((q, tail))
+        v = np.concatenate((v, (1 - u[:, None]) ** 2 * v[-1]))
+    else:
+        v[-1] = 0
+    dst = pack(q, v, hold, bodies)
+    dst["fps"] = np.array(fps)
+    dst["joint_names"] = np.asarray(names)
+    for key, idx in (("joint_pos", 7), ("joint_vel", 6)):
+        dst[key] = dst[key][:, order]
+        dst["qpos" if idx == 7 else "qvel"][:, idx:] = dst[key]
+    for alias, key in (("root_lin_vel", "root_v"), ("root_ang_vel", "root_w")):
+        if alias in src:
+            dst[alias] = dst[key]
+    n = len(p)
+    for key, arr in src.items():
+        if key in ("joint_names", "body_names", "fps") or not arr.ndim or len(arr) != n:
+            dst[key] = arr
+        else:
+            extra = dst[key][n:] if key in dst else np.repeat(arr[-1:], ramp + hold, axis=0)
+            dst[key] = np.concatenate((arr, extra.astype(arr.dtype)))
+    if "s0_meta" in src:
+        meta = json.loads(str(src["s0_meta"].item()))
+        meta.update(frames=len(dst["qpos"]), duration_s=(len(dst["qpos"]) - 1) / fps)
+        dst["s0_meta"] = np.asarray(json.dumps(meta))
+    fmt = "roto_npz" if len(dst["joint_names"]) == m.njnt else "s0_npz"
+    meta_out = {
+        "source_motion": entry.get("source_motion") or path,
+        "tail_source_clip": path,
+        "subset": entry["subset"],
+        "weight": entry["weight"],
+        "ramp_frames": ramp,
+        "hold_frames": hold,
+        "format": fmt,
+    }
+    for ancestry_key in ("source_capture", "capture_id", "source_group"):
+        if entry.get(ancestry_key):
+            meta_out[ancestry_key] = entry[ancestry_key]
+    return dst, meta_out
+
+
+def sample_commands(family, rng):
+    u = rng.uniform
+    side = rng.choice(["left", "right"]).item()
+    sign = 1 if side == "left" else -1
+
+    def hand(x, y, z):
+        return {"waypoints": [{"pos": [x, y, z], "orientation": "inward"}]}
+
+    if family == "standing":
+        return [{"wait_s": u(0.4, 1.2)}]
+    if family == "walk_turn":
+        return [
+            {
+                "duration_s": u(1.5, 2.6),
+                "base_move": {"target_xy": [u(0.05, 0.45), u(-0.1, 0.1)], "turn_deg": u(-50, 50)},
+            }
+        ]
+    if family in ("lean", "crouch"):
+        z = u(0.58, 0.74) if family == "crouch" else 0.7585
+        cmd = {
+            "duration_s": u(1.2, 2.1),
+            "torso_rpy_deg": [0, u(10, 28), u(-6, 6)],
+            "hands": {
+                s: hand(u(0.37, 0.50), k * u(0.15, 0.26), z + u(0.01, 0.20))
+                for s, k in (("left", 1), ("right", -1))
+            },
+        }
+        if family == "crouch":
+            cmd["pelvis_z"] = z
+        return [cmd]
+    y, z = sign * u(0.13, 0.27), u(0.77, 1.05)
+    commands = [{"duration_s": u(1.0, 1.7), "hands": {side: hand(u(0.35, 0.49), y, z)}}]
+    if family == "pull":
+        commands.append(
+            {
+                "duration_s": u(1.4, 2.0),
+                "base_move": {"target_xy": [-u(0.09, 0.19), 0.0]},
+                "hands": {side: dict(hand(u(0.12, 0.20), y + sign * u(0, 0.09), z), grip="power")},
+            }
+        )
+    elif family == "resume":
+        commands.append({"duration_s": u(1, 1.6), "hands": {side: hand(u(0.24, 0.38), y, u(0.72, 0.93))}})
+    return commands
+
+
+def compile_task(family, commands, rng):
+    compiler = OnlineSparse5Compiler()
+    hands = get_hand_spec(ROBOT, "dex3_1")
+    start = OnlineStartState.from_nominal(ROBOT, hand_spec=hands, yaw_w=rng.uniform(-np.pi, np.pi))
+    parts = []
+    for i, cmd in enumerate(commands):
+        traj = compiler.compile(start, cmd)
+        raw = np.concatenate((traj.sparse5_pos_W, traj.sparse5_quat_W), axis=-1)
+        parts.append(raw[int(i > 0) :])
+        if i + 1 < len(commands):
+            if family == "resume":
+                parts.append(np.repeat(raw[-1:], 3 * FPS, axis=0))
+            start = OnlineStartState.from_world(ROBOT, raw[-1, :, :3], raw[-1, :, 3:], hand_spec=hands)
+    hold = 2 * FPS if family == "resume" else int(rng.integers(3 * FPS, 6 * FPS + 1))
+    return np.concatenate(parts).astype(np.float32), hold
+
+
+def solve(task):
+    """Warm-started DLS. Each rotation residual and its Jacobian are in the world frame."""
+    m, kp, spec = model()
+    d = mj.MjData(m)
+    d.qpos[:] = np.r_[task[0, 0], spec.default_joint_pos_list()]
+    lo, hi = m.jnt_range[1:].T
+    qpos = np.empty((len(task), m.nq))
+    jac = np.zeros((39, m.nv))
+    error = np.zeros(39)
+    # Position and orientation scales for pelvis, torso, wrists, feet, then horizontal COM.
+    weights = np.repeat([1, 0.25, 0.4, 0.35, 2, 0.10, 2, 0.10, 6, 1.2, 6, 1.2, 0.65], 3)
+    damping = np.eye(m.nv) * 0.035**2
+    geoms = np.flatnonzero((m.geom_contype != 0) | (m.geom_conaffinity != 0))
+    assert np.isin(m.geom_type[geoms], (mj.mjtGeom.mjGEOM_CAPSULE, mj.mjtGeom.mjGEOM_SPHERE)).all()
+    radii, half = m.geom_size[geoms, :2].T
+    peak = np.zeros(2)
+    for t, target in enumerate(task.astype(float)):
+        if t and np.array_equal(task[t], task[t - 1]):
+            qpos[t] = qpos[t - 1]
+            continue
+        for _ in range(3):
+            mj.mj_kinematics(m, d)
+            mj.mj_comPos(m, d)
+            for j, body in enumerate(kp):
+                k = j * 6
+                mj.mj_jacBody(m, d, jac[k : k + 3], jac[k + 3 : k + 6], body)
+                error[k : k + 3] = target[j, :3] - d.xpos[body]
+                local = error[k + 3 : k + 6]
+                mj.mju_subQuat(local, target[j, 3:], d.xquat[body])
+                local[:] = d.xmat[body].reshape(3, 3) @ local
+            mj.mj_jacSubtreeCom(m, d, jac[-3:], 1)
+            error[-3:-1] = target[4:, :2].mean(0) - d.subtree_com[1, :2]
+            jac[-1] = 0
+            A = weights[:, None] * jac
+            delta = np.linalg.solve(A.T @ A + damping, A.T @ (weights * error))
+            mj.mj_integratePos(m, d.qpos, delta, min(1.0, 0.14 / max(1e-8, np.abs(delta).max())))
+            d.qpos[7:] = np.clip(d.qpos[7:], lo + 1e-6, hi - 1e-6)
+            if np.max(np.abs(delta)) < 1e-4:
+                break
+        if not np.isfinite(d.qpos).all() or (d.qpos[7:] < lo).any() or (d.qpos[7:] > hi).any():
+            raise Reject("joint limit")
+        mj.mj_fwdPosition(m, d)
+        floor = d.geom_xpos[geoms, 2] - radii - half * np.abs(d.geom_xmat[geoms, 8])
+        if floor.min() < -0.008:
+            raise Reject("ground penetration")
+        if d.ncon and d.contact.dist.min() < -0.005:
+            raise Reject("self collision")
+        residual = np.linalg.norm(d.xpos[kp[2:]] - target[2:, :3], axis=-1)
+        peak = np.maximum(peak, residual.reshape(2, 2).max(1))
+        if peak[0] > 0.045 or peak[1] > 0.025:
+            raise Reject("wrist residual" if peak[0] > 0.045 else "ankle residual")
+        qpos[t] = d.qpos
+    v = velocities(qpos, FPS)
+    v[-1] = 0
+    return qpos, v, peak
+
+
+def build_one(job):
+    args, i, entry = job
+    rejected = Counter()
+    if entry is not None:
+        try:
+            arrays, info = append_tail(entry, np.random.default_rng(args.seed + i), args)
+        except Reject as e:
+            return None, Counter([str(e)])
+        name = f"hold_{i:06}_{Path(entry['path']).stem}"
+    else:
+        family = FAMILIES[i % len(FAMILIES)]
+        name = f"dual_{i:06}_{family}"
+        for attempt in range(24):
+            # v4 uses 31-bit seeds plus retry offsets (0, 10007, 20014).
+            seed = (1 << 40) + (args.seed + i) * 32 + attempt
+            rng = np.random.default_rng(seed)
+            commands = sample_commands(family, rng)
+            try:
+                task, hold = compile_task(family, commands, rng)
+                q, v, peak = solve(task)
+            except (CommandRejectedError, Reject) as e:
+                rejected[getattr(e, "reason", str(e))] += 1
+                continue
+            arrays = pack(q, v, hold)
+            arrays["r_task_sparse5"] = np.concatenate((task, np.repeat(task[-1:], hold, axis=0)))
+            info = {
+                "family": family,
+                "format": "s0_npz",
+                "seed": seed,
+                "commands": commands,
+                "subset": "agent_synth",
+                "hold_frames": hold,
+                "max_wrist_m": float(peak[0]),
+                "max_ankle_m": float(peak[1]),
+            }
+            break
+        else:
+            return None, rejected
+    out = args.out_dir / (name + ".npz")
+    with out.open("xb") as stream:
+        np.savez_compressed(stream, **arrays)
+    return dict(path=str(out), name=name, frames=len(arrays["qpos"]), **info), rejected
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(required=True, dest="mode")
+    tails = sub.add_parser("append-tails")
+    tails.add_argument("--manifest", type=Path, required=True)
+    tails.add_argument("--tail-min-s", type=float, default=3.0)
+    tails.add_argument("--tail-max-s", type=float, default=8.0)
+    dual = sub.add_parser("build-dual-ref")
+    dual.add_argument("--num-clips", type=int, default=1500)
+    for cmd, seed in ((tails, 42), (dual, 10000)):
+        cmd.add_argument("--out-dir", type=Path, required=True)
+        cmd.add_argument("--out-manifest", type=Path, required=True)
+        cmd.add_argument("--seed", type=int, default=seed)
+        cmd.add_argument("--workers", type=int, default=8)
+    args = parser.parse_args()
+    if args.workers < 1 or args.seed < 0:
+        parser.error("expected positive workers and nonnegative seed")
+    if args.mode == "append-tails":
+        from s0_train.engines.partymimic.motion import parse_manifest
+
+        if not 0 < args.tail_min_s <= args.tail_max_s:
+            parser.error("expected 0 < tail-min-s <= tail-max-s")
+        entries = parse_manifest(args.manifest, split="train")
+    else:
+        if args.num_clips < 1:
+            parser.error("num-clips must be positive")
+        entries = [None] * args.num_clips
+    args.out_dir = args.out_dir.resolve()
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    args.out_manifest.parent.mkdir(parents=True, exist_ok=True)
+    summary = args.out_manifest.with_suffix(".summary.json")
+    for path in (summary, args.out_manifest):
+        if path.exists():
+            parser.error(f"output exists: {path}")
+    clips, rejected = [], Counter()
+    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+        for row, counts in pool.map(build_one, ((args, i, e) for i, e in enumerate(entries))):
+            rejected.update(counts)
+            if row:
+                clips.append(row)
+    stats = {
+        "mode": args.mode,
+        "seed": args.seed,
+        "requested": len(entries),
+        "accepted": len(clips),
+        "rejected_attempts": rejected,
+        "frames": sum(c["frames"] for c in clips),
+        "families": Counter(c.get("family", "tail") for c in clips),
+    }
+    summary.write_text(json.dumps(stats, indent=2) + "\n")
+    print(json.dumps(stats))
+    if not clips:
+        raise SystemExit("No clips passed the filters")
+    manifest = {"version": 1, "robot": ROBOT, "split": "train", "clips": clips}
+    args.out_manifest.write_text(json.dumps(manifest, indent=2) + "\n")
+    if args.mode == "build-dual-ref" and len(clips) < len(entries):
+        raise SystemExit("Some families exhausted the retry budget. See summary.")
+
+
+if __name__ == "__main__":
+    main()

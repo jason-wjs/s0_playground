@@ -1543,6 +1543,41 @@ def _estimate_initial_duration(
 # ---------------------------------------------------------------------------
 
 
+def _g1_com_x(pos: np.ndarray, torso_quat: np.ndarray) -> np.ndarray:
+    """Quasi-static G1 COM in O. All distances are in metres.
+
+    Least-squares fit to MuJoCo pelvis subtree_com over bilateral knee bends
+    (0..0.5 rad beyond nominal), hip offsets, 0..30 deg waist pitch and
+    independent shoulder reaches. Average the bare and Dex3 fits since
+    virtual palm transforms do not identify the actual hand mass.
+    """
+    pelvis = pos[:, 0, 0]
+    w, x, y, z = torso_quat.T
+    sin_pitch = 2.0 * (w * y - x * z)
+    return (
+        pelvis
+        + 0.0222
+        + 0.066 * sin_pitch
+        + 0.060 * (pos[:, 2, 0] + pos[:, 3, 0] - 2 * pelvis)
+        + 0.188 * (pos[:, 4:6, 0].mean(axis=1) - pelvis)
+        + 0.186 * (0.76 - pos[:, 0, 2])
+    )
+
+
+def _g1_hip_shift(pos: np.ndarray, quat: np.ndarray, ramp: np.ndarray) -> np.ndarray:
+    # Distal capsule centre lines at sole contact (ankle frame). The central
+    # capsule ends at x=.039+.093, z=-.025. Its .010 radius extends downward
+    # to the floor, not another .010 forward at the contact plane.
+    yaw = _yaw_from_quat_batch(quat[0, 4:6])
+    tips = np.array([[0.132, 0], [0.130, 0.010], [0.123, 0.018], [0.100, 0.027]])
+    toe_x = np.cos(yaw)[:, None] * tips[:, 0] + np.abs(np.sin(yaw))[:, None] * tips[:, 1]
+    support_x_max = np.max(pos[0, 4:6, 0] + toe_x.max(axis=1))
+    excess = _g1_com_x(pos, quat[:, 1]).max() - (support_x_max - 0.020)
+    # Only the pelvis and torso translate. The ankle and wrist terms in
+    # the fitted estimator reduce COM translation per metre of hip travel.
+    return ramp * np.clip(-excess / (1.0 - 0.188 - 2 * 0.060), -0.06, 0.0)
+
+
 def _synthesize_motion_pass(
     start: OnlineStartState,
     cmd: Sparse5Command,
@@ -1554,6 +1589,7 @@ def _synthesize_motion_pass(
     base_chunk_nat: Locomotion | None,
     *,
     stretch_explicit_durations: bool = False,
+    enable_com_balance: bool = False,
 ) -> tuple[
     np.ndarray,  # s5_pos_O (N, 6, 3)
     np.ndarray,  # s5_quat_O (N, 6, 4)
@@ -1836,6 +1872,18 @@ def _synthesize_motion_pass(
 
     s5_pos_O = np.stack([pel_pos, torso_pos, lw_pos, rw_pos, lf_pos, rf_pos], axis=1)
     s5_quat_O = np.stack([pel_quat, torso_quat, lw_quat, rw_quat, lf_quat, rf_quat], axis=1)
+    if enable_com_balance and prof.name == "unitree_g1" and not base_active and cmd.ankles is None:
+        dx = _g1_hip_shift(s5_pos_O, s5_quat_O, s_u)
+        s5_pos_O[:, :2, 0] += dx[:, None]
+        # Keep explicit pelvis-relative paths and home endpoints attached to
+        # the shifted pelvis. O targets and planted ankles stay fixed.
+        for side, idx in (("left", 2), ("right", 3)):
+            hand = cmd.hands.get(side)
+            if intents[side] == "recover" or (hand and hand.frame == "pelvis" and hand.waypoints):
+                s5_pos_O[:, idx, 0] += dx
+                palm_pos_O_map[side][:, 0] += dx
+                for _, tk, wp in cmd_wrist_wps.get(side, ()):
+                    wp[0] += np.interp(tk, times, dx)
     # Align t=0 quaternion signs directly to start snapshot and enforce fast vectorized sign continuity
     s5_quat_O[0] = _align_quat_sign_row(s5_quat_O[0], start.sparse5_quat_O)
     s5_quat_O = quat_continuity_wxyz(s5_quat_O)
@@ -2035,6 +2083,7 @@ def compile_command(
     max_duration_s: float = 10.0,
     auto_slow: bool | None = None,
     waist_pitch_bounds_deg: tuple[float, float] | None = None,
+    enable_com_balance: bool = False,
 ) -> CompiledTrajectory:
     """Compile a high-level ``Sparse5Command`` from live ``OnlineStartState`` into a 50 Hz trajectory."""
     t_start = time.perf_counter()
@@ -2257,6 +2306,7 @@ def compile_command(
             motion_dur_s,
             steps,
             base_chunk_nat,
+            enable_com_balance=enable_com_balance,
             stretch_explicit_durations=stretch_explicit_durations,
         )
         speeds, wrist_side_speeds, ankle_side_speeds = _measure_peak_speeds(s5_pos_O, s5_quat_O, cmd, fps)
@@ -2448,6 +2498,7 @@ class OnlineSparse5Compiler:
     max_duration_s: float = 10.0
     auto_slow: bool = True
     waist_pitch_bounds_deg: tuple[float, float] | None = None
+    enable_com_balance: bool = False
 
     def compile(
         self,
@@ -2476,6 +2527,7 @@ class OnlineSparse5Compiler:
             max_duration_s=self.max_duration_s,
             auto_slow=eff_auto,
             waist_pitch_bounds_deg=self.waist_pitch_bounds_deg,
+            enable_com_balance=self.enable_com_balance,
         )
 
 

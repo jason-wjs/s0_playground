@@ -1,0 +1,323 @@
+"""Stage-2 actor/teacher separation, mixed caches, hold kinematics and damping."""
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+import torch
+
+from s0_train.engines.partymimic.kinematics import Kinematics
+from s0_train.engines.partymimic.mdp import CONTROL_DT, MDP, RewardCfg
+from s0_train.engines.partymimic.motion import MotionLib
+from s0_train.engines.partymimic.robot import get_robot
+from s0_train.engines.partymimic.rotations import mat_to_quat, so3_exp
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    monkeypatch.setenv("PM_MOTION_CACHE", "0")
+    robot = get_robot("unitree_g1")
+    kin = Kinematics(robot, "cpu")
+    q = np.asarray(robot.default_joint_pos_list(), np.float32)
+    src = {
+        "root_pos": np.tile([0.0, 0.0, 0.76], (8, 1)).astype("f"),
+        "root_quat": np.tile([1, 0, 0, 0], (8, 1)).astype("f"),
+        "joint_pos": np.tile(q, (8, 1)),
+        "joint_names": robot.joint_names,
+        "fps": 50,
+    }
+    np.savez(tmp_path / "a.npz", **src)
+
+    def load(**kwargs):
+        motion = MotionLib.from_dir(str(tmp_path), robot, kin, "cpu", **kwargs)
+        motion.set_interface("sparse5", robot.tracked_bodies, explicit_sparse5=robot.sparse5_bodies)
+        return motion
+
+    def mdp(motion, **kwargs):
+        obj = MDP(kin, motion, torch.from_numpy(q), 1, cfg=RewardCfg(**kwargs))
+        obj.feet = motion.kp[4:]
+        return obj
+
+    return src, load, mdp
+
+
+def test_legacy_and_v2(setup):
+    _, load, make = setup
+    m = load(dual_ref=True)
+    assert m.has_r_task is m.r_task_pos is m.r_task_quat is None
+    f = torch.zeros(3, dtype=torch.long)
+    S = list(m.ref_state(f))
+    a = torch.zeros_like(S[4])
+    a[0, :12], a[1, 12:15], a[2, 15:] = 1, 1, 1
+    S[5] = a.clone()
+    prev = torch.zeros_like(a)
+    base = make(m).reward(S, f, a, prev)
+    legacy = make(m, w_stillness=1)
+    expected = base - (S[5].square().mean(-1) + a.square().sum(-1) / 29) * CONTROL_DT
+    assert torch.equal(legacy.reward(S, f, a, prev), expected)
+    v2 = make(m, w_stillness=1, stillness_mode="v2", stillness_world_w=0)
+    weights = torch.tensor([1.0, 1.5, 0.5]) / 3
+    torch.testing.assert_close(base - v2.reward(S, f, a, prev), 2 * weights * CONTROL_DT)
+
+    m.joint_names = ("unknown",) * a.shape[-1]
+    uniform = make(m, w_stillness=1, stillness_mode="v2", stillness_world_w=0)
+    torch.testing.assert_close(uniform.reward(S, f, a, prev), expected)
+
+    # Large tracking errors retain the floor and never backpropagate through the gate.
+    S[4] = (S[4] + 0.7).requires_grad_()
+    diff = make(m).reward(S, f, a, prev) - v2.reward(S, f, a, prev)
+    torch.testing.assert_close(diff, 2 * weights * 0.2 * CONTROL_DT)
+    torch.testing.assert_close(torch.autograd.grad(diff.sum(), S[4])[0], torch.zeros_like(a), atol=1e-7, rtol=0)
+
+    S = list(m.ref_state(f))
+    S[2][:, 0] = torch.tensor([0.0, 0.1, 10.0])
+    base = make(m).reward(S, f, prev, prev)
+    v2.cfg = replace(v2.cfg, stillness_world_w=0.5)
+    damp = base - v2.reward(S, f, prev, prev)
+    torch.testing.assert_close(damp, 0.5 * CONTROL_DT * torch.tanh(2 * S[2][:, 0].square() / 0.04))
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("frame", ["pelvis", "world"])
+def test_mixed_sidecar_edit_and_teacher_parity(setup, tmp_path, monkeypatch, compact, frame):
+    monkeypatch.setenv("PM_COMPACT_MOTION", str(int(compact)))
+    monkeypatch.delenv("PM_LAZY_FK", raising=False)
+    src, load, make = setup
+    m = load()
+    pos, rot = m.keypoints(torch.arange(8))
+    dp = torch.tensor([0.09, -0.02, 0.01])
+    dr = so3_exp(torch.tensor([0.0, 0.35, 0.0]))
+    pos += torch.tensor([2.0, 3.0, 0.0])  # task has its own pelvis anchor
+    pos[:, 2:] += dp
+    rot[:, 2:] = rot[:, 2:] @ dr
+    task = torch.cat((pos, mat_to_quat(rot)), -1).numpy()
+    np.savez(tmp_path / "b.npz", **src, r_task_sparse5=task)
+    opts = {"cache_path": tmp_path / "cache"} if compact else {}
+    body, dual = load(**opts), load(dual_ref=True, **opts)
+    if compact:
+        assert (dual.cache_gen_dir / "r_task.f32").stat().st_size == task.nbytes
+    f = torch.tensor([0, 8])
+    assert dual.has_r_task[f].tolist() == [False, True]
+    S = body.ref_state(f)
+    for actual, expected in zip(dual.ref_state(f), S):
+        assert torch.equal(actual, expected)
+    cfg = {"w_wrist": 1, "w_wrist_ori": 1, "w_ankle": 1, "w_ankle_ori": 1, "wrist_frame": frame}
+    b, d = make(body, **cfg), make(dual, **cfg)
+    xi = torch.zeros(2, 1)
+    assert torch.equal(b.critic_features(S, f, xi), d.critic_features(S, f, xi))
+    assert torch.equal(body.goal(f, 10), dual.goal(f, 10, teacher=True))
+    g = dual.goal(f, 10).reshape(2, 10, 51)
+    torch.testing.assert_close(g[1, :, 15:18] - g[0, :, 15:18], dp.expand(10, 3))
+    err = d.kp_err(S[1], S[4], f)
+    assert err.shape == (2, 27)
+    torch.testing.assert_close(err[1, :12], -dp.repeat(4))
+    torch.testing.assert_close(err[1, 12:24], torch.tensor([0.0, -0.35, 0.0]).repeat(4))
+    a = torch.zeros_like(S[4])
+    rb, rd = b.reward(S, f, a, a), d.reward(S, f, a, a)
+    assert rb[0] == rd[0] and rb[1] > rd[1]
+    assert torch.equal(make(body).reward(S, f, a, a), make(dual).reward(S, f, a, a))
+    # Edits compose on the command reference, so inverse edits recover the teacher.
+    edits = {"kp_dp": -dp.expand(1, 4, 3), "kp_dR": dr.T.expand(1, 5, 3, 3).clone()}
+    edits["kp_dR"][:, 0] = torch.eye(3)
+    torch.testing.assert_close(dual.goal(f[1:], 10, **edits), body.goal(f[1:], 10))
+    torch.testing.assert_close(d.reward(dual.ref_state(f[1:]), f[1:], a[1:], a[1:], **edits), rb[1:])
+
+
+def test_sidecar_resampling_and_validation(setup, tmp_path):
+    src, load, _ = setup
+    task = np.zeros((8, 6, 7), dtype="f")
+    task[..., 0] = np.arange(8)[:, None]
+    task[..., 3] = 1
+    task[1::2, :, 3] = -1
+    src["fps"] = 25
+    np.savez(tmp_path / "a.npz", **src, r_task_sparse5=task)
+    m = load(dual_ref=True)
+    torch.testing.assert_close(m.r_task_pos[:, 0, 0], torch.arange(15) / 2)
+    assert torch.all(m.r_task_quat[..., 0].abs() == 1)
+    np.savez(tmp_path / "a.npz", **src, r_task_sparse5=task[:-1])
+    with pytest.raises(ValueError, match="r_task_sparse5"):
+        load(dual_ref=True)
+
+
+def test_builders(setup, tmp_path):
+    from argparse import Namespace
+
+    from scripts.build_g1_hold_dataset import build_one
+
+    src, _, _ = setup
+    args = Namespace(out_dir=tmp_path, seed=10000, tail_min_s=3, tail_max_s=3)
+    src["root_pos"][:, 0] = np.arange(8) * 0.001
+    path = tmp_path / "moving.npz"
+    np.savez(path, **src, metadata="keep", custom=np.arange(8))
+    original = path.read_bytes()
+    entry = {"path": str(path), "subset": "test", "format": "auto", "weight": 1.0}
+    row, _ = build_one((args, 0, entry))
+    assert path.read_bytes() == original
+    assert row["ramp_frames"] == 15 and row["hold_frames"] == 150
+    with np.load(row["path"]) as data:
+        assert data["metadata"] == "keep" and data["custom"].shape == (173,)
+        assert np.all(data["qvel"][-151:] == 0)
+        assert np.all(data["body_lin_vel_w"][-151:] == 0)
+        np.testing.assert_array_equal(data["root_pos"][:8], src["root_pos"])
+        assert np.all(np.diff(data["root_v"][7:23, 0]) < 0)
+    src["root_pos"][-1, 2] += 0.3
+    np.savez(tmp_path / "unstable.npz", **src)
+    entry["path"] = str(tmp_path / "unstable.npz")
+    skipped, reasons = build_one((args, 1, entry))
+    assert skipped is None and reasons["unstable endpoint"] == 1
+    row, _ = build_one((args, 6, None))
+    assert row["family"] == "resume" and row["max_wrist_m"] <= 0.045 and row["max_ankle_m"] <= 0.025
+    with np.load(row["path"]) as data:
+        task = data["r_task_sparse5"]
+        assert task.shape == (row["frames"], 6, 7)
+        assert np.all(task[-101:] == task[-1]) and np.all(data["qvel"][-101:] == 0)
+        assert np.all(data["body_ang_vel_w"][-101:] == 0)
+        # Resume has a full three-second stationary interval before the second reach.
+        still = np.all(task[1:-101] == task[:-102], axis=(1, 2))
+        assert np.convolve(still.astype(int), np.ones(150, dtype=int), mode="valid").max() == 150
+
+
+def test_actor_obs_uses_task_pelvis_while_critic_uses_teacher(setup, tmp_path):
+    from s0_train.engines.partymimic.rotations import mat_to_6d, mm3
+    from s0_train.engines.partymimic.sensing import ObsPipeline
+
+    src, load, make = setup
+    robot = get_robot("unitree_g1")
+    m_base = load()
+    pos, rot = m_base.keypoints(torch.arange(8))
+    # Rotate ONLY the command pelvis orientation by +15 deg pitch while teacher root stays upright.
+    d_pelvis = so3_exp(torch.tensor([0.0, float(np.deg2rad(15.0)), 0.0], dtype=torch.float32))
+    rot[:, 0] = rot[:, 0] @ d_pelvis
+    task = torch.cat((pos, mat_to_quat(rot)), -1).numpy()
+    np.savez(tmp_path / "b.npz", **src, r_task_sparse5=task)
+
+    body = load()
+    dual = load(dual_ref=True)
+    f = torch.tensor([0, 8])
+    S = dual.ref_state(f)
+    a = torch.zeros_like(S[4])
+    xi_dim = 1 + S[4].shape[-1]
+    xi = torch.zeros(2, xi_dim)
+
+    b_mdp = make(body)
+    d_mdp = make(dual)
+    o_b = b_mdp.obs(S, a, xi, f)
+    o_d = d_mdp.obs(S, a, xi, f)
+    # Clip 0 has no sidecar -> identical; Clip 1 has rotated command pelvis -> rel 6D matches task_root_R.
+    torch.testing.assert_close(o_d[0], o_b[0])
+    J = S[4].shape[-1]
+    rel_slice = slice(J + J + 3 + 3 + J, J + J + 3 + 3 + J + 6)
+    expected_rel = mat_to_6d(mm3(S[1][1].transpose(-1, -2), dual.task_root(f)[1][1]))
+    torch.testing.assert_close(o_d[1, rel_slice], expected_rel)
+    assert not torch.allclose(o_d[1, rel_slice], o_b[1, rel_slice], atol=1e-3)
+
+    # ObsPipeline.raw_obs must match mdp.obs (both actor paths use task pelvis).
+    class _Layout:
+        def get(self, x, name):
+            assert name == "joint_offset"
+            return x[..., 1 : 1 + J]
+
+    op = ObsPipeline(robot, d_mdp, _Layout(), "cpu", 0.005)
+    raw_o = op.raw_obs({}, S, a, xi, f)
+    torch.testing.assert_close(raw_o, o_d)
+
+    # Critic stays strictly on teacher reference.
+    torch.testing.assert_close(b_mdp.critic_features(S, f, torch.zeros(2, 1)), d_mdp.critic_features(S, f, torch.zeros(2, 1)))
+
+
+def test_dual_ref_gated_and_sparse_storage(setup, tmp_path):
+    src, load, make = setup
+    # Malformed sidecar must NOT break dual_ref=False loading or allocate sidecar tensors.
+    np.savez(tmp_path / "bad.npz", **src, r_task_sparse5=np.zeros((2, 6, 7), dtype="f"))
+    body = load(dual_ref=False)
+    assert not body.dual_ref
+    assert body.has_r_task is body.r_task_pos is body.r_task_quat is None
+    assert body._r_task_pos_sparse is None and body._clip_task_offset is None
+    (tmp_path / "bad.npz").unlink()
+
+    # Mixed library: 4 plain clips + 1 sidecar clip -> sparse storage allocates ONLY sidecar frames + 1 dummy row.
+    m0 = load()
+    pos, rot = m0.keypoints(torch.arange(8))
+    task = torch.cat((pos, mat_to_quat(rot)), -1).numpy()
+    for k in range(3):
+        np.savez(tmp_path / f"plain_{k}.npz", **src)
+    np.savez(tmp_path / "z_task.npz", **src, r_task_sparse5=task)
+    dual = load(dual_ref=True)
+    assert dual.num_frames == 5 * 8
+    assert dual._r_task_pos_sparse.shape == (8 + 1, 6, 3)
+    assert dual._r_task_quat_sparse.shape == (8 + 1, 6, 4)
+    assert dual._clip_task_offset.shape == (5,)
+
+    # Reject nonpositive or nonfinite stillness_gate_m unconditionally (even at default w_stillness=0).
+    for bad_gate in (0.0, -0.02, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="stillness_gate_m"):
+            make(dual, stillness_gate_m=bad_gate)
+        with pytest.raises(ValueError, match="stillness_gate_m"):
+            make(dual, w_stillness=0.3, stillness_gate_m=bad_gate)
+
+    # Corrupt/delete cached r_task.f32 -> dual_ref=False still reuses healthy teacher cache without rebuild!
+    cache_dir = tmp_path / "cache_corrupt_sidecar"
+    c_dual = load(dual_ref=True, cache_path=cache_dir)
+    gen_dir = c_dual.cache_gen_dir
+    assert (gen_dir / "r_task.f32").exists()
+    root_mtime_ns = (gen_dir / "root_p.f32").stat().st_mtime_ns
+    (gen_dir / "r_task.f32").write_bytes(b"corrupt")
+    c_body = load(dual_ref=False, cache_path=cache_dir)
+    assert c_body.cache_gen_dir == gen_dir
+    assert (gen_dir / "root_p.f32").stat().st_mtime_ns == root_mtime_ns
+    assert not c_body.dual_ref and c_body._r_task_pos_sparse is None
+
+
+def test_append_tail_preserves_ancestry_and_cli_flags(setup, tmp_path):
+    import json
+    import subprocess
+    import sys
+    from argparse import Namespace
+
+    from s0_train.engines.partymimic.motion import parse_manifest
+    from scripts.build_g1_hold_dataset import build_one
+
+    src, _, _ = setup
+    clip = tmp_path / "walk.npz"
+    np.savez(clip, **src)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "split": "train",
+                "clips": [
+                    {
+                        "path": str(clip),
+                        "subset": "lafan1",
+                        "source_motion": "lafan1/walk1_subject1.bvh",
+                        "source_capture": "walk1_subject1",
+                        "capture_id": "cap_42",
+                        "source_group": "grp_a",
+                    }
+                ],
+            }
+        )
+    )
+    entries = parse_manifest(manifest, split="train")
+    assert entries[0]["source_motion"] == "lafan1/walk1_subject1.bvh"
+    assert entries[0]["source_capture"] == "walk1_subject1"
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    args = Namespace(out_dir=out_dir, seed=10000, tail_min_s=3, tail_max_s=3)
+    row, _ = build_one((args, 0, entries[0]))
+    assert row["source_motion"] == "lafan1/walk1_subject1.bvh"
+    assert row["source_capture"] == "walk1_subject1"
+    assert row["capture_id"] == "cap_42"
+    assert row["source_group"] == "grp_a"
+    assert row["tail_source_clip"] == str(clip)
+
+    # Verify --no-pipeline is accepted and --stillness_gate_m 0 is rejected by train.py CLI.
+    res_bad = subprocess.run(
+        [sys.executable, "-m", "s0_train.engines.partymimic.train", "--no-pipeline", "--stillness_gate_m", "0"],
+        capture_output=True,
+        text=True,
+    )
+    assert res_bad.returncode != 0
+    assert "stillness_gate_m" in res_bad.stderr
+    assert "unrecognized arguments: --no-pipeline" not in res_bad.stderr

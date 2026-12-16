@@ -1,10 +1,15 @@
 """B-Web-2. Replay calibrated Sparse5 commands against the real ONNX tracker."""
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
+import numpy as np
 from scipy.spatial.transform import Rotation
 
+from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig
+
+from ..recording import digest
 from ..registry import ROOT
 from ..session import WebSimSession
 from .catalog import ALL_SCENES
@@ -145,14 +150,40 @@ def _commands(scene_id):
             raise KeyError(scene_id)
 
 
-def run_scene_oracle(scene_id, *, robot="unitree_g1", hand_id="dex3_1", policy_yaml=DEFAULT_POLICY, seed=0):
+def run_scene_oracle(
+    scene_id,
+    *,
+    robot="unitree_g1",
+    hand_id="dex3_1",
+    policy_yaml=DEFAULT_POLICY,
+    seed=0,
+    unpaused_idle_ticks: int = 0,
+):
     """Run an entire episode using the same public command path as web agents."""
     if not policy_yaml:
         raise ValueError("B-Web-2 requires a tracker")
+    if unpaused_idle_ticks < 0:
+        raise ValueError("unpaused_idle_ticks must be nonnegative")
     commands = _commands(scene_id)
+    policy_yaml = Path(policy_yaml).expanduser().resolve(strict=True)
+    expected_sha = digest(Sparse5PolicyConfig.from_yaml(policy_yaml).model_path)
     with WebSimSession(
         robot=robot, hand_id=hand_id, scene=scene_id, seed=seed, policy_yaml=policy_yaml, paused=True
     ) as session:
+        if session.policy_yaml != policy_yaml or session.tracker_sha256 != expected_sha:
+            raise RuntimeError(f"Tracker does not match requested policy {policy_yaml}")
+
+        def idle():
+            # Advance virtual time on the sole simulation writer, independent of wall time.
+            worst = 0.0
+            for _ in range(unpaused_idle_ticks):
+                session._idle()
+                qv = session.data.qvel[session.body.v]
+                worst = max(worst, float(np.sqrt(np.mean(qv**2))))
+                if session.fell:
+                    break
+            return worst
+
         cases = {"untouched": session.finish()["verifier"]["passed"]}
         # Stop points before delivery, including each composite's first subgoal.
         checkpoint = {
@@ -163,15 +194,23 @@ def run_scene_oracle(scene_id, *, robot="unitree_g1", hand_id="dex3_1", policy_y
         }.get(scene_id, (3, "outside_target"))
         executed = 0
         touched = False
-        for command in commands:
+        worst_idle_qv_rms = 0.0
+        first_failed_step = None
+        for step, command in enumerate(commands, 1):
             receipt = session.execute(command, source="agent", observe=False)
             if receipt["status"] != "ok":
+                first_failed_step = step
                 break
             executed += 1
             if scene_id == "desk_can_to_basket":
                 touched |= bool(robot_contacts(session.model, session.data, session.model.body("can").id))
             if executed == checkpoint[0]:
                 cases[checkpoint[1]] = session.finish()["verifier"]["passed"]
+            if unpaused_idle_ticks:
+                worst_idle_qv_rms = max(worst_idle_qv_rms, session._call(idle))
+                if session.fell:
+                    first_failed_step = step
+                    break
         result = session.finish()
         verifier = result["verifier"]
         if scene_id == "desk_can_to_basket":
@@ -188,7 +227,14 @@ def run_scene_oracle(scene_id, *, robot="unitree_g1", hand_id="dex3_1", policy_y
             "robot": robot,
             "hand_id": hand_id,
             "seed": seed,
+            "policy_yaml": str(policy_yaml),
             "tracker_sha256": session.tracker_sha256,
+            "unpaused_idle_ticks": unpaused_idle_ticks,
+            "idle_ticks": session.idle_ticks,
+            "max_idle_pelvis_drift_m": session.idle_pelvis_drift_m,
+            "worst_idle_qv_rms": worst_idle_qv_rms,
+            # One-based. A final verifier failure is observable only at the last step.
+            "first_failed_step": None if passed else first_failed_step or len(commands),
             "sim_time_s": result["sim_time_s"],
             "commands_executed": executed,
             "fell": result["fell"],
@@ -203,22 +249,45 @@ def run_verifier_negative_suite(scene_id):
     return run_scene_oracle(scene_id)["negative"]
 
 
-def run_b2_scene_solvability_benchmark(policy_yaml=DEFAULT_POLICY, *, output_json=None):
-    scenes = {s.scene_id: run_scene_oracle(s.scene_id, policy_yaml=policy_yaml) for s in ALL_SCENES}
-    rows = scenes.values()
+def run_b2_scene_solvability_benchmark(
+    policy_yaml=DEFAULT_POLICY,
+    *,
+    output_json=None,
+    unpaused_idle_ticks: int = 0,
+    scenes: Sequence[str] | None = None,
+):
+    available = [s.scene_id for s in ALL_SCENES]
+    selected = available if scenes is None else list(scenes)
+    if not selected or len(set(selected)) != len(selected) or set(selected) - set(available):
+        raise ValueError(f"Expected a nonempty, unique subset of {available}")
+    results = {
+        name: run_scene_oracle(name, policy_yaml=policy_yaml, unpaused_idle_ticks=unpaused_idle_ticks)
+        for name in selected
+    }
+    rows = results.values()
     count = sum(row["passed"] for row in rows)
     negatives = sum(len(row["negative"]["cases"]) for row in rows)
     false_positives = sum(row["negative"]["false_positives"] for row in rows)
+    is_full_suite = set(selected) == set(available)
+    tracker_shas = sorted({row["tracker_sha256"] for row in rows})
     report = {
-        "suite": "B-Web-2",
-        "policy_yaml": str(Path(policy_yaml).resolve()),
-        "scenes": scenes,
+        "suite": "B-Web-2" if is_full_suite else "B-Web-2 (subset)",
+        "subset_only": not is_full_suite,
+        "selected_scenes": list(selected),
+        "expected_scene_count": len(available),
+        "policy_yaml": str(Path(policy_yaml).expanduser().resolve()),
+        "tracker_sha256": tracker_shas[0] if len(tracker_shas) == 1 else tracker_shas,
+        "unpaused_idle_ticks": unpaused_idle_ticks,
+        "scenes": results,
         "passed_count": count,
         "falls": sum(row["fell"] for row in rows),
         "negative_cases": negatives,
         "false_positives": false_positives,
         "fpr": false_positives / negatives,
-        "all_passed": count == len(scenes) and false_positives == 0,
+        "all_passed": count == len(results) and false_positives == 0,
+        "release_ready": bool(
+            is_full_suite and count == len(available) and negatives >= 92 and false_positives == 0
+        ),
     }
     if output_json is not None:
         path = Path(output_json)

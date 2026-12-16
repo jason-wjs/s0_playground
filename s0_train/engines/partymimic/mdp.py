@@ -7,6 +7,7 @@ velocity of the root link frame, joint positions and velocities. ``J`` is the nu
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import torch
 
@@ -88,6 +89,9 @@ class RewardCfg:
     """Explicit stance-foot horizontal slip penalty: -w_foot_slip * c_ref * ||v_xy||^2."""
     w_stillness: float = 0.0
     stillness_gate_m: float = 0.04
+    stillness_mode: str = "legacy"
+    stillness_floor: float = 0.20
+    stillness_world_w: float = 0.5
     """Tracking-gated stillness damping: suppresses joint velocity & action jitter once keypoint targets are met."""
 
 
@@ -134,6 +138,21 @@ class MDP:
         dev = default_q.device
         J = default_q.shape[0]
         self.num_j = J
+        if not math.isfinite(cfg.stillness_gate_m) or cfg.stillness_gate_m <= 0.0:
+            raise ValueError(f"stillness_gate_m must be finite and > 0, got {cfg.stillness_gate_m}")
+        if cfg.stillness_mode == "v2" and cfg.w_stillness > 0:
+            # Kinematics in older engines exposes joint order through the motion library.
+            names = getattr(kin, "joint_names", None) or getattr(motion, "joint_names", None) or ()
+            groups = (("hip", "knee", "ankle"), ("waist",), ("shoulder", "elbow", "wrist"))
+            indices = [[i for i, n in enumerate(names) if any(k in n for k in group)] for group in groups]
+            if not all(indices):
+                indices, weights = [list(range(J))], (1.0,)
+            else:
+                weights = (1.0, 1.5, 0.5)
+            self._still_idx = torch.tensor([i for group in indices for i in group], dtype=torch.long, device=dev)
+            self._still_weights = torch.tensor(
+                [w / (sum(weights) * len(group)) for group, w in zip(indices, weights) for _ in group], device=dev
+            )
         self.interface = motion.interface  # MotionLib.set_interface before the MDP is built
         self.obs_err = motion.obs_err
         self.obs_dim, self.xi_dim = obs_dim(J, self.interface, self.obs_err), xi_dim
@@ -182,7 +201,7 @@ class MDP:
         Rt = R.transpose(-1, -2)
         dq0 = xi[..., 1 : 1 + q.shape[-1]]
         g_b = -R[..., 2, :]  # R^T (0,0,-1)
-        rel = mat_to_6d(mm3(Rt, self.motion.root_R[f]))
+        rel = mat_to_6d(mm3(Rt, self.motion.task_root(f)[1]))
         o = (q - self.default_q - dq0, qd, mv3(Rt, w), g_b, a_prev, rel)
         if grip.hold_dim():  # the hold flag (the interface's grasp command)
             o += (xi[..., grip.XI_ON : grip.XI_ON + 1],)
@@ -196,9 +215,11 @@ class MDP:
         root attitude R) against reference frame f, each side relative to its own pelvis heading frame."""
         m, kp = self.motion, self.motion.kp[1:]  # head, wrists, ankles
         bp, bR = self.kin.pose(mm3(yaw_mat(R).transpose(-1, -2), R), q, kp)
-        Ht = yaw_mat(m.root_R[f]).transpose(-1, -2).unsqueeze(-3)
-        rp = mv3(Ht, m.kp_p[f][..., 1:, :] - m.root_p[f].unsqueeze(-2))
-        rR = mm3(Ht, m.kp_R[f][..., 1:, :, :])
+        root_p, root_R = m.task_root(f)
+        kp_p, kp_R = m.keypoints(f)
+        Ht = yaw_mat(root_R).transpose(-1, -2).unsqueeze(-3)
+        rp = mv3(Ht, kp_p[..., 1:, :] - root_p.unsqueeze(-2))
+        rR = mm3(Ht, kp_R[..., 1:, :, :])
         e_R = so3_log(mm3(rR.transpose(-1, -2), bR))
         return torch.cat(((bp - rp)[..., 1:, :].flatten(-2), e_R[..., 1:, :].flatten(-2), e_R[..., 0, :]), -1)
 
@@ -254,6 +275,17 @@ class MDP:
 
         r_track = track(c)
         # Rollout-consistent keypoint edit offsets matching motion.goal(kp_dp, kp_dR) (SparseToBody Sec. III-A)
+        if m.dual_ref:
+            # Only task kernels use the command pelvis and distal poses. Leave body/contact terms untouched.
+            rp, rR = m.task_root(f)
+            has_t, t_pos, t_quat = m.task_lookup(f)
+            mask = has_t[..., None, None]
+            task_p = t_pos[..., 2:, :]
+            task_R = quat_to_mat(t_quat[..., 2:, :])
+            task_dR = yaw_mat(mm3(R, rR.transpose(-1, -2))).unsqueeze(-3)
+            task_anchor = torch.cat((p[..., :2], rp[..., 2:3]), -1)
+            aligned_p = task_anchor.unsqueeze(-2) + mv3(task_dR, task_p - rp.unsqueeze(-2))
+            aligned_R = mm3(task_dR, task_R)
         H_ref_yaw = yaw_mat(rR).unsqueeze(-3) if kp_dp is not None else None
         H_rob_yaw = yaw_mat(R).unsqueeze(-3) if kp_dp is not None else None
         if c.w_wrist > 0 or c.w_wrist_ori > 0:
@@ -262,6 +294,9 @@ class MDP:
                 Rt, rRt = R.transpose(-1, -2).unsqueeze(-3), rR.transpose(-1, -2).unsqueeze(-3)
                 mbp_w = mbp.index_select(-2, W)
                 mbR_w = mbR.index_select(-3, W)
+                if m.dual_ref:
+                    mbp_w = torch.where(mask, task_p[..., 0:2, :], mbp_w)
+                    mbR_w = torch.where(mask.unsqueeze(-1), task_R[..., 0:2, :, :], mbR_w)
                 w_ref_p = mbp_w + mv3(H_ref_yaw, kp_dp[..., :2, :]) if kp_dp is not None else mbp_w
                 w_ref_R = mm3(mbR_w, kp_dR[..., 1:3, :, :]) if kp_dR is not None else mbR_w
                 wp = mv3(Rt, bp.index_select(-2, W) - p.unsqueeze(-2))
@@ -270,6 +305,9 @@ class MDP:
             else:
                 ref_bp_w = ref_bp.index_select(-2, W)
                 ref_bR_w = ref_bR.index_select(-3, W)
+                if m.dual_ref:
+                    ref_bp_w = torch.where(mask, aligned_p[..., 0:2, :], ref_bp_w)
+                    ref_bR_w = torch.where(mask.unsqueeze(-1), aligned_R[..., 0:2, :, :], ref_bR_w)
                 w_ref_al = ref_bp_w + mv3(H_rob_yaw, kp_dp[..., :2, :]) if kp_dp is not None else ref_bp_w
                 w_ref_R_al = mm3(ref_bR_w, kp_dR[..., 1:3, :, :]) if kp_dR is not None else ref_bR_w
                 wp, wp_ref, wR, wR_ref = bp.index_select(-2, W), w_ref_al, bR.index_select(-3, W), w_ref_R_al
@@ -283,6 +321,9 @@ class MDP:
             F = self._feet_t
             ref_bp_f = ref_bp.index_select(-2, F)
             ref_bR_f = ref_bR.index_select(-3, F)
+            if m.dual_ref:
+                ref_bp_f = torch.where(mask, aligned_p[..., 2:4, :], ref_bp_f)
+                ref_bR_f = torch.where(mask.unsqueeze(-1), aligned_R[..., 2:4, :, :], ref_bR_f)
             a_ref_p = ref_bp_f + mv3(H_rob_yaw, kp_dp[..., 2:4, :]) if kp_dp is not None else ref_bp_f
             a_ref_R = mm3(ref_bR_f, kp_dR[..., 3:5, :, :]) if kp_dR is not None else ref_bR_f
             if c.w_ankle > 0:
@@ -308,8 +349,19 @@ class MDP:
                 ee_err = ((ref_bp.index_select(-2, self._ee_t) - bp.index_select(-2, self._ee_t)) ** 2).sum(-1).mean(-1)
             else:
                 ee_err = e_pos
-            gate = quiet_ref * torch.exp(-ee_err / (c.stillness_gate_m**2))
-            jitter = (qd**2).mean(-1) + r_rate / max(self.num_j, 1)
+            if c.stillness_mode == "v2":
+                gate = quiet_ref * (c.stillness_floor + (1.0 - c.stillness_floor)
+                                    * torch.exp(-ee_err.detach() / (c.stillness_gate_m**2)))
+                energy = qd.square() + (a - a_prev).square()
+                jitter = (energy.index_select(-1, self._still_idx) * self._still_weights).sum(-1)
+                bv_ee_sq = 0.0
+                if self._ee_t.numel() > 0:
+                    bv_ee_sq = bv.index_select(-2, self._ee_t).square().sum(-1).mean(-1)
+                world_damp = torch.tanh(((v[..., :2] ** 2).sum(-1) + bv_ee_sq) / 0.04)
+                r = r - c.stillness_world_w * quiet_ref * world_damp * CONTROL_DT
+            else:
+                gate = quiet_ref * torch.exp(-ee_err / (c.stillness_gate_m**2))
+                jitter = (qd**2).mean(-1) + r_rate / max(self.num_j, 1)
             r = r - c.w_stillness * gate * jitter * CONTROL_DT
         if c.w_rate_ref != 0:
             L = self._legs_t
