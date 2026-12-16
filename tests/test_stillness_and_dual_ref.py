@@ -344,3 +344,63 @@ def test_append_tail_preserves_ancestry_and_cli_flags(setup, tmp_path):
     assert res_bad.returncode != 0
     assert "stillness_gate_m" in res_bad.stderr
     assert "unrecognized arguments: --no-pipeline" not in res_bad.stderr
+
+
+def test_torso_ori_w_root_pos_and_active_reach_stillness(setup, tmp_path):
+    from s0_train.engines.partymimic.motion import CONTROL_DT
+    from s0_train.engines.partymimic.rotations import mat_to_quat, so3_exp
+
+    src, load, make = setup
+    # Create a standing-base active-arm-reach clip: root stationary, right shoulder moving quickly.
+    moving_arm = dict(src)
+    q_arm = np.repeat(src["joint_pos"][:1], 8, axis=0)
+    robot = get_robot("unitree_g1")
+    r_sh = robot.joint_names.index("right_shoulder_pitch_joint")
+    q_arm[:, r_sh] = np.linspace(0.0, -0.7, 8, dtype=np.float32)
+    moving_arm["joint_pos"] = q_arm
+    np.savez(tmp_path / "arm_reach.npz", **moving_arm)
+
+    # Create a dual-ref clip with rotated command torso orientation.
+    m0 = load()
+    pos, rot = m0.keypoints(torch.arange(8))
+    d_torso = so3_exp(torch.tensor([0.0, float(np.deg2rad(20.0)), 0.0], dtype=torch.float32))
+    rot[:, 1] = rot[:, 1] @ d_torso
+    task = torch.cat((pos, mat_to_quat(rot)), -1).numpy()
+    np.savez(tmp_path / "torso_dual.npz", **src, r_task_sparse5=task)
+
+    dual = load(dual_ref=True)
+    # Unconditional validation of torso_ori_std and w_root_pos.
+    for bad in (0.0, -0.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="torso_ori_std"):
+            make(dual, torso_ori_std=bad)
+    for bad in (-0.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="w_root_pos"):
+            make(dual, w_root_pos=bad)
+
+    # w_torso_ori rewards matching task torso orientation on dual-ref clips.
+    clip_dual_idx = dual.names.index("torso_dual")
+    f_dual = torch.tensor([clip_dual_idx * 8])
+    S_dual = dual.ref_state(f_dual)
+    a0 = torch.zeros_like(S_dual[4])
+    r_no_torso = make(dual, w_torso_ori=0.0).reward(S_dual, f_dual, a0, a0)
+    r_with_torso = make(dual, w_torso_ori=1.0, torso_ori_std=0.15).reward(S_dual, f_dual, a0, a0)
+    # Teacher torso differs from rotated task torso by 20 deg (~0.349 rad), so exp(-0.349^2 / 0.15^2) << 1.
+    delta_t = float((r_with_torso - r_no_torso).item()) / CONTROL_DT
+    assert 0.0 < delta_t < 0.02
+
+    # w_root_pos scales root position reward cleanly (default 0.5).
+    r_rp05 = make(dual, w_root_pos=0.5).reward(S_dual, f_dual, a0, a0)
+    r_rp15 = make(dual, w_root_pos=1.5).reward(S_dual, f_dual, a0, a0)
+    assert float((r_rp15 - r_rp05).item()) / CONTROL_DT == pytest.approx(1.0, abs=1e-4)
+
+    # Active standing-base arm reach must NOT be heavily damped as quiet in stillness_mode='v2'.
+    clip_reach_idx = dual.names.index("arm_reach")
+    f_reach = torch.tensor([clip_reach_idx * 8 + 3])
+    S_reach = dual.ref_state(f_reach)
+    a_move = torch.full_like(S_reach[4], 0.2)
+    r_base = make(dual, w_stillness=0.0).reward(S_reach, f_reach, a_move, a0)
+    r_v2 = make(dual, w_stillness=0.5, stillness_mode="v2", stillness_world_w=0.5).reward(
+        S_reach, f_reach, a_move, a0
+    )
+    # Because ref_ee_sq is large during fast arm swing, quiet_ref ~ 0 -> penalty is negligible.
+    assert float((r_base - r_v2).item()) / CONTROL_DT < 0.02

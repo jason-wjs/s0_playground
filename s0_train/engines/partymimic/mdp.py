@@ -146,6 +146,8 @@ class MDP:
             raise ValueError(f"stillness_gate_m must be finite and > 0, got {cfg.stillness_gate_m}")
         if not math.isfinite(cfg.torso_ori_std) or cfg.torso_ori_std <= 0.0:
             raise ValueError(f"torso_ori_std must be finite and > 0, got {cfg.torso_ori_std}")
+        if not math.isfinite(cfg.w_root_pos) or cfg.w_root_pos < 0.0:
+            raise ValueError(f"w_root_pos must be finite and >= 0, got {cfg.w_root_pos}")
         self._torso_idx: int | None = int(motion.kp[1]) if (motion.kp is not None and len(motion.kp) >= 2) else None
         if cfg.stillness_mode == "v2" and cfg.w_stillness > 0:
             # Kinematics in older engines exposes joint order through the motion library.
