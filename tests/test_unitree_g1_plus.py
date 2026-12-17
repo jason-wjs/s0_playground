@@ -260,14 +260,48 @@ def test_compare_rejects_confounded_control_conditions():
     from s0_dev.compare import _control_identity
     from types import SimpleNamespace
 
+    spec = get_robot_spec("unitree_g1_plus")
     job_p = SimpleNamespace(robot="unitree_g1_plus")
-    a = _control_identity(job_p, {"pd_source": "policy", "effort_source": "robot", "neck_mode": "locked", "auxiliary_joint_names": []})
-    b = _control_identity(job_p, {"pd_source": "policy", "effort_source": "robot", "neck_mode": "sweep", "auxiliary_joint_names": ["neck_pitch_joint", "neck_yaw_joint"]})
+    a = _control_identity(
+        job_p,
+        {
+            "pd_source": "policy",
+            "effort_source": "robot",
+            "neck_mode": "locked",
+            "auxiliary_joint_names": [],
+            "effort_limit": spec.effort_limit_list(),
+        },
+    )
+    b = _control_identity(
+        job_p,
+        {
+            "pd_source": "policy",
+            "effort_source": "robot",
+            "neck_mode": "sweep",
+            "auxiliary_joint_names": ["neck_pitch_joint", "neck_yaw_joint"],
+            "effort_limit": spec.effort_limit_list(),
+        },
+    )
     assert a != b
     with pytest.raises(ValueError, match="Missing control metadata"):
         _control_identity(job_p, {})
+    with pytest.raises(ValueError, match="Missing auxiliary_joint_names"):
+        _control_identity(job_p, {"pd_source": "policy", "effort_source": "policy", "neck_mode": "locked"})
+    with pytest.raises(ValueError, match="Missing kp/kd"):
+        _control_identity(job_p, {"pd_source": "robot", "effort_source": "policy", "neck_mode": "locked", "auxiliary_joint_names": []})
+    with pytest.raises(ValueError, match="Missing effort_limit"):
+        _control_identity(job_p, {"pd_source": "policy", "effort_source": "robot", "neck_mode": "locked", "auxiliary_joint_names": []})
     with pytest.raises(ValueError, match="Inconsistent auxiliary_joint_names"):
         _control_identity(job_p, {"pd_source": "policy", "effort_source": "policy", "neck_mode": "locked", "auxiliary_joint_names": ["neck_pitch_joint", "neck_yaw_joint"]})
+
+
+def test_eval_benchmark_pt_rejects_robot_mismatch(tmp_path):
+    from scripts.eval_benchmark import evaluate_pt_checkpoint
+
+    ck_path = tmp_path / "g1_dummy.pt"
+    torch.save({"args": {"robot": "unitree_g1"}}, ck_path)
+    with pytest.raises(ValueError, match="does not match requested --robot"):
+        evaluate_pt_checkpoint(ck_path, entries=[], robot_name="unitree_g1_plus", device="cpu")
 
 
 def test_web_recording_persists_control_options(tmp_path):

@@ -338,6 +338,7 @@ def evaluate_pt_checkpoint(
     import s0_train.engines.partymimic.grip as grip
     import s0_train.engines.partymimic.networks as networks
     import s0_train.engines.partymimic.terrain as terrain
+    from s0_assets.registry import get_robot_spec
     from s0_train.engines.partymimic.dr import XiLayout
     from s0_train.engines.partymimic.env import TrackingSim, make_sim
     from s0_train.engines.partymimic.kinematics import Kinematics
@@ -523,7 +524,6 @@ def evaluate_pt_checkpoint(
 
     raw_wall_s = ck.get("wall_clock_s", ck.get("wall_time"))
     agg = aggregate_clip_metrics(per_clip)
-    from s0_assets.registry import get_robot_spec
 
     s0_spec = get_robot_spec(robot.name)
     mean_err = agg["mean_body_pos_err_mm"]
@@ -566,6 +566,7 @@ def _eval_pt_stillness_slip_mm_s(
 
     from s0_assets.registry import get_robot_spec
     import s0_train.engines.partymimic.terrain as terrain
+    from s0_assets.registry import get_robot_spec
     from s0_train.engines.partymimic.dr import XiLayout
     from s0_train.engines.partymimic.mdp import MDP
     from s0_train.engines.partymimic.motion import MotionLib, make_clip_loader

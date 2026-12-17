@@ -75,13 +75,19 @@ def _control_identity(job: DevJob, container: dict):
     _require(neck_mode in ("locked", "neutral_pd", "sweep", "step"), f"Invalid neck_mode {neck_mode!r}")
     if job.robot == "unitree_g1_plus":
         expected_aux = [] if neck_mode == "locked" else ["neck_pitch_joint", "neck_yaw_joint"]
-        if "auxiliary_joint_names" in container:
-            _require(list(container["auxiliary_joint_names"]) == expected_aux, "Inconsistent auxiliary_joint_names for neck_mode")
-    if pd_source == "robot" and "kp" in container and "kd" in container:
+        _require("auxiliary_joint_names" in container, "Missing auxiliary_joint_names on unitree_g1_plus report")
+        _require(list(container["auxiliary_joint_names"]) == expected_aux, "Inconsistent auxiliary_joint_names for neck_mode")
+        if pd_source == "robot":
+            _require("kp" in container and "kd" in container, "Missing kp/kd on unitree_g1_plus robot-PD report")
+        if effort_source == "robot":
+            _require("effort_limit" in container, "Missing effort_limit on unitree_g1_plus robot-effort report")
+    if pd_source == "robot" and ("kp" in container or "kd" in container):
         from s0_assets.registry import get_robot_spec
         spec = get_robot_spec(job.robot)
+        _require("kp" in container and "kd" in container, "Partial PD metadata: both kp and kd are required")
         _require(
             len(container["kp"]) == spec.num_joints
+            and len(container["kd"]) == spec.num_joints
             and all(abs(float(a) - float(b)) <= 1e-4 for a, b in zip(container["kp"], spec.kp_list(), strict=True))
             and all(abs(float(a) - float(b)) <= 1e-4 for a, b in zip(container["kd"], spec.kd_list(), strict=True)),
             "Resolved PD gains do not match robot spec for pd_source='robot'",
