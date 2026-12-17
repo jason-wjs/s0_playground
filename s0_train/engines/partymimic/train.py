@@ -273,6 +273,10 @@ if args.max_episode_steps < 1:
     parser.error("--max_episode_steps must be positive")
 if not math.isfinite(args.stillness_gate_m) or args.stillness_gate_m <= 0.0:
     parser.error("--stillness_gate_m must be finite and positive")
+if not math.isfinite(args.w_torso_ori) or args.w_torso_ori < 0.0:
+    parser.error("--w_torso_ori must be finite and nonnegative")
+if args.w_torso_ori > 0.0 and args.interface != "sparse5" and args.obs_err != "kp":
+    parser.error("--w_torso_ori > 0 requires --interface sparse5 or --obs_err kp (keypoint indices)")
 if not math.isfinite(args.torso_ori_std) or args.torso_ori_std <= 0.0:
     parser.error("--torso_ori_std must be finite and positive")
 if not math.isfinite(args.w_root_pos) or args.w_root_pos < 0.0:

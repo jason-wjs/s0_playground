@@ -404,3 +404,61 @@ def test_torso_ori_w_root_pos_and_active_reach_stillness(setup, tmp_path):
     )
     # Because ref_ee_sq is large during fast arm swing, quiet_ref ~ 0 -> penalty is negligible.
     assert float((r_base - r_v2).item()) / CONTROL_DT < 0.02
+
+
+def test_max_step_reward_and_w_torso_ori_validation(setup, tmp_path):
+    import subprocess
+    import sys
+
+    _, load, make = setup
+    robot = get_robot("unitree_g1")
+    kin = Kinematics(robot, "cpu")
+    q = torch.from_numpy(np.asarray(robot.default_joint_pos_list(), np.float32))
+    sparse = load()
+
+    # max_step_reward matches exact zero-error tracking reward for arbitrary w_root_pos and w_torso_ori.
+    f0 = torch.tensor([0])
+    S0 = sparse.ref_state(f0)
+    a0 = torch.zeros_like(S0[4])
+    for w_rp in (0.0, 0.5, 0.8, 1.5):
+        obj = make(sparse, w_body_scale=0.75, w_root_pos=w_rp, w_torso_ori=1.2)
+        expected = (4.0 * 0.75 + w_rp + 0.5 + 1.2) * CONTROL_DT
+        assert obj.max_step_reward() == pytest.approx(expected, abs=1e-9)
+        actual = float(obj.reward(S0, f0, a0, a0).item())
+        assert actual <= obj.max_step_reward() + 1e-6
+        assert actual == pytest.approx(obj.max_step_reward(), abs=1e-5)
+
+    # w_torso_ori rejects negative / nonfinite values.
+    for bad in (-0.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="w_torso_ori"):
+            make(sparse, w_torso_ori=bad)
+
+    # Default joint interface (no keypoint indices) allows w_torso_ori=0 and rejects w_torso_ori > 0.
+    joint_m = MotionLib.from_dir(str(tmp_path), robot, kin, "cpu")
+    assert joint_m.kp is None
+    MDP(kin, joint_m, q, 1, cfg=RewardCfg(w_torso_ori=0.0))
+    with pytest.raises(ValueError, match="w_torso_ori"):
+        MDP(kin, joint_m, q, 1, cfg=RewardCfg(w_torso_ori=0.5))
+
+    # Joint interface with obs_err='kp' supplies keypoint indices, so w_torso_ori > 0 is accepted.
+    joint_m.set_interface("joint", robot.tracked_bodies, obs_err="kp", explicit_sparse5=robot.sparse5_bodies)
+    MDP(kin, joint_m, q, 1, cfg=RewardCfg(w_torso_ori=0.5))
+
+    # CLI rejects invalid w_torso_ori and unsupported default joint interface, and accepts obs_err='kp'.
+    for cli_args in (
+        ["--w_torso_ori", "inf"],
+        ["--w_torso_ori", "-0.1"],
+        ["--interface", "joint", "--w_torso_ori", "1.0"],
+    ):
+        res = subprocess.run(
+            [sys.executable, "-m", "s0_train.engines.partymimic.train", *cli_args],
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode != 0 and "w_torso_ori" in res.stderr, (cli_args, res.stderr)
+    res_ok = subprocess.run(
+        [sys.executable, "-m", "s0_train.engines.partymimic.train", "--interface", "joint", "--obs_err", "kp", "--w_torso_ori", "1.0", "--w_root_pos", "-1"],
+        capture_output=True,
+        text=True,
+    )
+    assert res_ok.returncode != 0 and "w_root_pos" in res_ok.stderr

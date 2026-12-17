@@ -480,10 +480,11 @@ def run_b_hold(policy_yaml, *, robot="unitree_g1", mode="fast", online_com_guard
                 report["worst_across_seeds"].append(_worst(rows))
     latency = None if skip_latency else benchmark_online_latency(robot, enable_com_balance=online_com_guard)
     report["latency"] = latency
+    report["latency_skipped"] = bool(skip_latency)
     report["passed_count"] = sum(r["passed"] for r in report["cases"])
-    report["all_passed"] = all(r["passed"] for r in report["cases"]) and (
-        latency is None or (latency["passed_p95_lt_10ms"] and latency["passed_p99_lt_20ms"])
-    )
+    report["cases_all_passed"] = all(r["passed"] for r in report["cases"])
+    latency_passed = latency is not None and bool(latency["passed_p95_lt_10ms"] and latency["passed_p99_lt_20ms"])
+    report["all_passed"] = report["cases_all_passed"] and latency_passed
     return report
 
 
@@ -494,7 +495,11 @@ def main(argv=None):
     parser.add_argument("--mode", choices=("fast", "full"), default="fast")
     parser.add_argument("--robot", choices=("unitree_g1",), default="unitree_g1")
     parser.add_argument("--online-com-guard", action="store_true")
-    parser.add_argument("--skip-latency", action="store_true")
+    parser.add_argument(
+        "--skip-latency",
+        action="store_true",
+        help="Skip online latency benchmark (diagnostic only; all_passed requires measured latency)",
+    )
     args = parser.parse_args(argv)
     output = vars(args).pop("output")
     report = run_b_hold(**vars(args))

@@ -229,3 +229,62 @@ def test_loaded_timeout_and_resume():
         assert result["resume_ticks"] == 50 and result["resume_1s_palm_err_mm"] is not None
         assert not np.any(session.data.xfrc_applied)
         json.dumps(result, allow_nan=False)
+
+
+def test_run_b_hold_skip_latency_cannot_claim_all_passed(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    import scripts.eval_b_hold as eb
+
+    policy = tmp_path / "policy_s2.yaml"
+    policy.write_text("model_path: policy_s2.onnx\n")
+    out = tmp_path / "b_hold.json"
+
+    class _FakeSession:
+        def __init__(self, **kwargs):
+            self.tracker_sha256 = "a" * 64
+            self.yaml_sha256 = "b" * 64
+            self.compiler = SimpleNamespace(enable_com_balance=False)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def _call(self, fn):
+            return fn()
+
+    def _fake_case(session, scenario, path, condition, seed):
+        return {
+            "scenario": scenario.name,
+            "condition": condition,
+            "hold_path": path,
+            "seed": seed,
+            "drift_palm_mm": 0.0,
+            "gates": {"all_passed": True},
+            "passed": True,
+        }
+
+    lat_state = {"passed_p95_lt_10ms": True, "passed_p99_lt_20ms": True}
+    monkeypatch.setattr(eb, "WebSimSession", _FakeSession)
+    monkeypatch.setattr(eb, "_run_case", _fake_case)
+    monkeypatch.setattr(eb, "benchmark_online_latency", lambda *a, **kw: dict(lat_state))
+
+    rc = eb.main(["--policy-yaml", str(policy), "--output", str(out), "--mode", "full", "--skip-latency"])
+    rep_skip = json.loads(out.read_text())
+    assert rc == 1
+    assert rep_skip["cases_all_passed"] is True
+    assert rep_skip["latency"] is None
+    assert rep_skip["latency_skipped"] is True
+    assert rep_skip["all_passed"] is False
+
+    rep_ok = eb.run_b_hold(policy, mode="full", skip_latency=False)
+    assert rep_ok["cases_all_passed"] is True
+    assert rep_ok["latency_skipped"] is False
+    assert rep_ok["all_passed"] is True
+
+    lat_state["passed_p99_lt_20ms"] = False
+    rep_slow = eb.run_b_hold(policy, mode="fast", skip_latency=False)
+    assert rep_slow["cases_all_passed"] is True
+    assert rep_slow["all_passed"] is False
