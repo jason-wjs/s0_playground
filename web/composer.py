@@ -7,6 +7,7 @@ import mujoco as mj
 import numpy as np
 
 from s0_assets.registry import S0RobotSpec
+from s0_bridge.agent_api.gaze import SITE_FROM_CAMERA
 from s0_bridge.sim2sim.control import JointControl, install_motors
 from s0_bridge.sim2sim.runner import (
     CONTROL_HZ,
@@ -18,7 +19,6 @@ from s0_bridge.sim2sim.runner import (
 
 from .registry import SCENES, available_hands, robot_spec
 from .scenes.base import BaseScene
-
 
 HEAD_TILT_DEG = 35
 
@@ -60,7 +60,12 @@ def _physics(mspec, spec, closed, neck_mode):
         plane.friction = GROUND_FRICTION
     if closed:
         return
-    install_motors(mspec, spec, neck_mode)
+    # Web ablations keep identical inertias, motors and encoder channels.
+    install_motors(mspec, spec, "neutral_pd" if neck_mode == "locked" else neck_mode)
+    for joint in spec.auxiliary_joint_names:
+        motor = mspec.actuator(joint)
+        if motor is not None:
+            motor.name = f"motor_{joint}"
 
 
 def _cameras(mspec, spec):
@@ -68,10 +73,19 @@ def _cameras(mspec, spec):
     h = spec.morphology.height_m
     tilt = np.deg2rad(HEAD_TILT_DEG)
     if mspec.camera("web_head_cam") is None:
-        mspec.body(spec.sparse5_bodies[1]).add_camera(
+        site = mspec.site("camera_left_reference")
+        if site is not None and site.parent.name == "head_link":
+            body, pos = site.parent, site.pos
+            rot = np.empty(9)
+            mj.mju_quat2Mat(rot, site.quat / np.linalg.norm(site.quat))
+            axes = (rot.reshape(3, 3) @ SITE_FROM_CAMERA)[:, :2].T.flatten()
+        else:
+            body, pos = mspec.body(spec.sparse5_bodies[1]), [0.115 * h, 0, 0.31 * h]
+            axes = [0, -1, 0, np.sin(tilt), 0, np.cos(tilt)]
+        body.add_camera(
             name="web_head_cam",
-            pos=[0.115 * h, 0, 0.31 * h],
-            xyaxes=[0, -1, 0, np.sin(tilt), 0, np.cos(tilt)],
+            pos=pos,
+            xyaxes=axes,
             fovy=76,
             resolution=[480, 360],
         )
@@ -148,10 +162,13 @@ def compose_world(
 class BodyControl(JointControl):
     """Sim2Sim control for the 29 body joints, excluding scene and distal DOFs."""
 
-    def __init__(self, world, **options):
+    def __init__(self, world, *, neck_locked=False, **options):
         self.world = world
         model, spec = world.model, world.robot_spec
-        super().__init__(model, spec, neck_mode=world.neck_mode, **options)
+        self.neck_locked = neck_locked or world.neck_mode == "locked"
+        mode = "neutral_pd" if self.neck_locked else world.neck_mode
+        super().__init__(model, spec, neck_mode=mode, **options)
+        self.aux_lo, self.aux_hi = self.aux_ranges.T
         self.q = model.jnt_qposadr[world.body_joint_ids]
         self.v = model.jnt_dofadr[world.body_joint_ids]
         self.default = np.array(spec.default_joint_pos_list(), np.float32)
@@ -225,6 +242,8 @@ class BodyControl(JointControl):
 
     def step(self, data, target, grip):
         model = self.world.model
+        if self.neck_locked:
+            self.aux_target.fill(0)
         saturation = 0
         substeps = round(PHYSICS_HZ / CONTROL_HZ)
         lo, hi = model.actuator_ctrlrange.T

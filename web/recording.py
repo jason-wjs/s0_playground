@@ -54,6 +54,9 @@ def _snapshot(session):
         "scene_role": world.scene.role,
         "closed_chain": world.closed_chain,
         "neck_mode": world.neck_mode,
+        "gaze_capability": session.gaze_capability,
+        "neck_locked": session.body.neck_locked,
+        "encoder_noise_std_rad": session.encoder_noise_std_rad,
         "pd_source": session.body.pd_source,
         "effort_source": session.body.effort_source,
         "allow_cross_robot": session.body.allow_cross_robot,
@@ -99,6 +102,7 @@ def replay_episode_headless(episode_dir):
         raise ValueError("Unsupported episode schema")
     with np.load(folder / "trajectory.npz", allow_pickle=False) as z:
         recorded = z["qpos"]
+        idle = z["idle_ticks"]
     commands = [json.loads(line) for line in (folder / "commands.jsonl").read_text().splitlines()]
     with WebSimSession(
         robot=manifest["robot"],
@@ -107,6 +111,11 @@ def replay_episode_headless(episode_dir):
         scene=manifest["scene_id"],
         closed_chain=manifest["closed_chain"],
         neck_mode=manifest.get("neck_mode", "neutral_pd"),
+        gaze_capability=(
+            "full" if manifest.get("neck_mode") in ("sweep", "step") and not manifest.get("neck_locked")
+            else manifest.get("gaze_capability", "full")
+        ),
+        encoder_noise_std_rad=manifest.get("encoder_noise_std_rad", 0.0),
         pd_source=manifest.get("pd_source", "policy"),
         effort_source=manifest.get("effort_source", "policy"),
         allow_cross_robot=manifest.get("allow_cross_robot", False),
@@ -121,13 +130,17 @@ def replay_episode_headless(episode_dir):
 
         def advance(tick):
             missing = tick - len(s.frames)
-            if missing < 0 or (manifest["paused"] and missing):
+            # The final clock mode says nothing about earlier unpaused gaps.
+            # Each missing frame must be an actual idle tick in the recording.
+            if missing < 0 or tick > len(recorded) or not np.array_equal(
+                idle[len(s.frames):tick], s.idle_ticks + np.arange(1, missing + 1)
+            ):
                 raise ValueError("Command timing does not match the recorded trajectory")
             for _ in range(missing):
                 s._idle()
 
         for entry in commands:
-            if entry["status"] not in ("ok", "stopped", "cancelled"):
+            if entry["status"] not in ("ok", "stopped", "cancelled", "paused_for_replan"):
                 continue
             steps_executed = entry.get("steps_executed")
             if entry["status"] == "cancelled" and not steps_executed:

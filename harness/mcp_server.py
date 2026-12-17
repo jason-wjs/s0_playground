@@ -7,6 +7,7 @@ import http.client
 import json
 import socket
 import sys
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
@@ -372,16 +373,67 @@ _TOOL_NAME_TO_OP: dict[str, str] = {
 }
 
 
+GAZE_CAPABILITIES = ("locked", "angle", "target", "stabilize", "full")
+
+
+def tools_for_gaze(gaze_capability="locked"):
+    """Build a session-local schema. Native and streaming harnesses default to locked."""
+    if gaze_capability not in GAZE_CAPABILITIES:
+        raise ValueError("Unknown gaze capability")
+    tools = deepcopy(MCP_TOOLS)
+    if gaze_capability == "locked":
+        return tools
+    execute = next(t for t in tools if t["name"] == "robot_execute")
+    props = execute["inputSchema"]["properties"]["command"]["properties"]
+    angles = {
+        "pitch_deg": {"type": "number", "minimum": -25, "maximum": 36},
+        "yaw_deg": {"type": "number", "minimum": -115, "maximum": 115},
+    }
+    gaze = {
+        "type": "object", "properties": angles.copy(), "additionalProperties": False,
+        "minProperties": 1,
+    }
+    if gaze_capability != "angle":
+        gaze["properties"]["target_O"] = {
+            "type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
+        }
+        # A spatial target and direct angles are mutually exclusive.
+        gaze["oneOf"] = [
+            {"anyOf": [{"required": [key]} for key in angles]},
+            {"required": ["target_O"]},
+        ]
+    if gaze_capability in ("stabilize", "full"):
+        gaze["properties"]["stabilize"] = {"type": "boolean"}
+        gaze["not"] = {"required": ["stabilize"], "not": {"required": ["target_O"]}}
+    props["gaze"] = gaze
+    if gaze_capability == "full":
+        props["observe_at"] = {
+            "type": "array", "maxItems": 4,
+            "items": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+        }
+        props["pause_after_observe"] = {"type": "boolean", "default": False}
+    return tools
+
+
+def pop_images(response):
+    """Keep JPEGs out of tool text, in checkpoint order followed by the final view."""
+    images = []
+    for obs in [*response.get("intermediate_observations", []), response]:
+        image = obs.pop("image_jpeg_b64", None)
+        mime = obs.pop("image_mime", "image/jpeg")
+        if image:
+            oid = obs.get("observation_id") or obs.get("observation", {}).get("observation_id")
+            images.append((oid, mime, image))
+    return images
+
+
 class MCPServerHandler:
     """Protocol-level JSON-RPC 2.0 MCP handler (directly unit-testable in-process)."""
 
-    def __init__(self, client: BrokerClientProtocol) -> None:
+    def __init__(self, client: BrokerClientProtocol, gaze_capability="locked") -> None:
         self.client = client
-        self.tools = MCP_TOOLS
+        self.tools = tools_for_gaze(gaze_capability)
         if Path(getattr(client, "socket_path", "")).name == "streaming.sock":
-            from copy import deepcopy
-
-            self.tools = deepcopy(MCP_TOOLS)
             execute = next(t for t in self.tools if t["name"] == "robot_execute")
             command = execute["inputSchema"]["properties"]["command"]
             stage = deepcopy(command)
@@ -458,13 +510,14 @@ class MCPServerHandler:
                 )
 
             resp_copy = dict(broker_resp)
-            img_b64 = resp_copy.pop("image_jpeg_b64", None)
-            img_mime = resp_copy.pop("image_mime", "image/jpeg")
+            images = pop_images(resp_copy)
 
             content: list[dict[str, Any]] = [
                 {"type": "text", "text": json.dumps(resp_copy, ensure_ascii=False)}
             ]
-            if isinstance(img_b64, str) and img_b64:
+            for oid, img_mime, img_b64 in images:
+                if len(images) > 1:
+                    content.append({"type": "text", "text": f"Image {oid}"})
                 content.append(
                     {
                         "type": "image",
@@ -519,10 +572,10 @@ def _write_jsonrpc_message(stream: BinaryIO, payload: dict[str, Any], use_conten
     stream.flush()
 
 
-def serve_stdio(socket_path: str | Path) -> int:
+def serve_stdio(socket_path: str | Path, gaze_capability="locked") -> int:
     """Run MCP stdio JSON-RPC 2.0 server until stdin EOF."""
     client = UnixHTTPBrokerClient(socket_path)
-    handler = MCPServerHandler(client)
+    handler = MCPServerHandler(client, gaze_capability)
     in_stream = sys.stdin.buffer
     out_stream = sys.stdout.buffer
 
@@ -544,8 +597,9 @@ def serve_stdio(socket_path: str | Path) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="S0 Robot MCP stdio server")
     parser.add_argument("--socket", required=True, help="Path to RobotBroker UNIX domain socket")
+    parser.add_argument("--gaze-capability", choices=GAZE_CAPABILITIES, default="locked")
     args = parser.parse_args(argv)
-    return serve_stdio(args.socket)
+    return serve_stdio(args.socket, args.gaze_capability)
 
 
 if __name__ == "__main__":

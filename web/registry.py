@@ -26,15 +26,14 @@ SCENES: dict[str, BaseScene] = {}
 def get_scenes() -> dict[str, BaseScene]:
     """Refresh in place so existing imports (including composer) see the catalog."""
     try:
-        from .scenes.catalog import ALL_SCENES
+        from .scenes.catalog import WEB_SCENES
     except ModuleNotFoundError as exc:
         if exc.name != f"{__package__}.scenes.catalog":
             raise
         if not SCENES:
             SCENES.update({s.scene_id: s for s in (EmptySandbox(), DeskCanToBasket())})
     else:
-        scenes = ALL_SCENES.values() if isinstance(ALL_SCENES, dict) else ALL_SCENES
-        SCENES.update({s.scene_id: s for s in scenes})
+        SCENES.update({s.scene_id: s for s in WEB_SCENES})
     return SCENES
 
 

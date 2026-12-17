@@ -21,6 +21,7 @@ import numpy as np
 from PIL import Image
 
 from harness.mcp_server import MCP_PELVIS_Z_MAX_M
+from harness.public_schema import public_response
 from harness.verifier import FORBIDDEN_PATH_RE, FORBIDDEN_PRIVATE_TOKENS
 
 ALLOWED_BROKER_OPS: frozenset[str] = frozenset(
@@ -113,6 +114,7 @@ class RobotBroker:
         self._calls_used: int = 0
         self._turn_index: int = 0
         self._current_obs_id: str | None = None
+        self._checkpoint_ids: set[str] = set()
         self._finished: bool = False
         self._finish_report: dict[str, Any] | None = None
 
@@ -153,20 +155,24 @@ class RobotBroker:
         out = FORBIDDEN_PATH_RE.sub("[REDACTED_PATH]", out)
         return out
 
-    def _sanitize_payload(self, obj: Any) -> Any:
+    def _sanitize_payload(self, obj: dict, op: str | None = None) -> dict:
+        """Only public tool output may cross the session boundary."""
+        return public_response(self._redact_payload(obj), op)
+
+    def _redact_payload(self, obj: Any) -> Any:
         if isinstance(obj, str):
             return self._sanitize_str(obj)
         if isinstance(obj, dict):
             return {
                 self._sanitize_str(str(k)): (
-                    v if (str(k) == "image_jpeg_b64" and isinstance(v, str)) else self._sanitize_payload(v)
+                    v if (str(k) == "image_jpeg_b64" and isinstance(v, str)) else self._redact_payload(v)
                 )
                 for k, v in obj.items()
             }
         if isinstance(obj, list):
-            return [self._sanitize_payload(x) for x in obj]
+            return [self._redact_payload(x) for x in obj]
         if isinstance(obj, tuple):
-            return [self._sanitize_payload(x) for x in obj]
+            return [self._redact_payload(x) for x in obj]
         if isinstance(obj, np.ndarray):
             return obj.tolist()
         if isinstance(obj, (np.floating, np.integer)):
@@ -195,21 +201,26 @@ class RobotBroker:
                 for k, v in resp_summary["observation"].items()
                 if k not in ("image_jpeg_b64", "rgb")
             }
+        if "intermediate_observations" in resp_summary:
+            resp_summary["intermediate_observations"] = [
+                {k: v for k, v in obs.items() if k != "image_jpeg_b64"}
+                for obs in resp_summary["intermediate_observations"]
+            ]
         record = {
             "turn_index": self._turn_index,
             "timestamp_s": round(time.time(), 4),
             "elapsed_ms": round(elapsed_ms, 2),
             "op": op,
             "calls_used": self._calls_used,
-            "request": self._sanitize_payload(params),
-            "response": self._sanitize_payload(resp_summary),
+            "request": self._redact_payload(params),
+            "response": self._sanitize_payload(resp_summary, op),
             "image_rel_path": image_rel_path,
             **PROVENANCE_PUBLIC_MCP,
         }
         with self._turns_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    def _extract_and_encode_image(self, payload: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    def _extract_and_encode_image(self, payload: dict[str, Any], suffix="") -> tuple[dict[str, Any], str | None]:
         """Pull out ``rgb`` array (top-level or nested under ``observation``), JPEG-encode, save privately."""
         rgb = None
         if isinstance(payload.get("rgb"), np.ndarray):
@@ -224,7 +235,7 @@ class RobotBroker:
             b64, raw_bytes = encode_rgb_jpeg_b64(rgb, quality=self.jpeg_quality)
             payload["image_jpeg_b64"] = b64
             payload["image_mime"] = "image/jpeg"
-            img_name = f"turn_{self._turn_index + 1:03d}.jpg"
+            img_name = f"turn_{self._turn_index + 1:03d}{suffix}.jpg"
             (self._turn_images_dir / img_name).write_bytes(raw_bytes)
             image_rel_path = f"turn_images/{img_name}"
             if self.public_image_dir is not None:
@@ -297,7 +308,8 @@ class RobotBroker:
             # Validate observation_id freshness on perceive, perceive_region, and execute
             if op in ("perceive", "perceive_region", "execute"):
                 obs_id = params.get("observation_id")
-                if not obs_id or self._current_obs_id is None or str(obs_id) != self._current_obs_id:
+                checkpoint = op != "execute" and str(obs_id) in self._checkpoint_ids
+                if not obs_id or self._current_obs_id is None or (str(obs_id) != self._current_obs_id and not checkpoint):
                     self._calls_used += 1
                     resp = self._sanitize_payload(
                         {
@@ -321,10 +333,11 @@ class RobotBroker:
                     self._calls_used += 1
                     raw = dict(self.session.observe())
                     self._current_obs_id = str(raw["observation_id"])
+                    self._checkpoint_ids.clear()
                     raw["status"] = "ok"
                     raw["calls_remaining"] = max(0, self.max_calls - self._calls_used)
                     raw, image_rel_path = self._extract_and_encode_image(raw)
-                    resp = self._sanitize_payload(raw)
+                    resp = self._sanitize_payload(raw, op)
 
                 elif op == "perceive":
                     self._calls_used += 1
@@ -342,7 +355,7 @@ class RobotBroker:
                         raw = dict(self.session.perceive(points, str(params["observation_id"])))
                         raw["calls_remaining"] = max(0, self.max_calls - self._calls_used)
                         raw, image_rel_path = self._extract_and_encode_image(raw)
-                        resp = self._sanitize_payload(raw)
+                        resp = self._sanitize_payload(raw, op)
 
                 elif op == "perceive_region":
                     self._calls_used += 1
@@ -362,7 +375,7 @@ class RobotBroker:
                         )
                         raw["calls_remaining"] = max(0, self.max_calls - self._calls_used)
                         raw, image_rel_path = self._extract_and_encode_image(raw)
-                        resp = self._sanitize_payload(raw)
+                        resp = self._sanitize_payload(raw, op)
 
                 elif op == "execute":
                     self._calls_used += 1
@@ -378,9 +391,15 @@ class RobotBroker:
                     obs_block = raw.get("observation")
                     if isinstance(obs_block, dict) and obs_block.get("observation_id"):
                         self._current_obs_id = str(obs_block["observation_id"])
+                        self._checkpoint_ids.clear()
+                    for i, obs in enumerate(raw.get("intermediate_observations", [])):
+                        self._checkpoint_ids.add(obs["observation_id"])
+                        # A paused checkpoint is also the final image.
+                        if obs["observation_id"] != self._current_obs_id:
+                            self._extract_and_encode_image(obs, f"_checkpoint_{i + 1}")
                     raw["calls_remaining"] = max(0, self.max_calls - self._calls_used)
                     raw, image_rel_path = self._extract_and_encode_image(raw)
-                    resp = self._sanitize_payload(raw)
+                    resp = self._sanitize_payload(raw, op)
 
                 else:  # finish (always permitted)
                     status_str = str(params.get("status", "failed")).strip().lower()
@@ -536,6 +555,7 @@ def build_codex_system_prompt(
     pelvis_bounds_m: tuple[float, float] = (0.55, 0.80),
     timing: str | None = None,
     dex3_pocket: bool = False,
+    gaze_capability: str = "locked",
 ) -> str:
     """Describe the active simulator. Defaults are for the native G1 MCP runner."""
     max_z = min(pelvis_bounds_m[1], MCP_PELVIS_Z_MAX_M)
@@ -571,6 +591,28 @@ def build_codex_system_prompt(
             "(out of `sim_time_budget_s`) and `steps_remaining`. Use brisk `duration_s` "
             "(`0.8-1.5 s` for reaches/pulls, `0.2-0.3 s` `wait_s` for grip close)."
         )
+    camera_tip = f"- The head camera (`{camera}`) is FIXED to the torso and pitched ~{camera_tilt_deg:g} deg downward (there is NO neck pan/tilt). To look up/down/sideways, lean/twist the torso via `torso_rpy_deg` (`[roll, pitch, yaw]`, pitch in `[{pitch_bounds_deg[0]:g}, {max_pitch:g}]` deg, yaw in `[-45, 45]` deg) or turn the base via `base_move.turn_deg`."
+    if robot == "unitree_g1_plus" and gaze_capability == "locked":
+        camera_tip = (
+            f"- Head camera {camera} is held at neutral, pitched {camera_tilt_deg:g} deg down. "
+            "Use torso_rpy_deg or base_move.turn_deg to change the view."
+        )
+    if gaze_capability != "locked":
+        camera_tip = (
+            f"- Head camera {camera} is pitched {camera_tilt_deg:g} deg down at neutral. "
+            "In command.gaze, set pitch_deg (positive down) and/or yaw_deg (positive left) "
+            "within observed neck limits. Gaze alone holds the body for duration_s (default 0.6)."
+        )
+        if gaze_capability in ("target", "stabilize", "full"):
+            camera_tip += " Alternatively set gaze.target_O to a measured [x,y,z] in the current O."
+        if gaze_capability in ("stabilize", "full"):
+            camera_tip += " Add gaze.stabilize=true to track this point throughout body motion."
+        if gaze_capability == "full":
+            camera_tip += (
+                " Set command.observe_at to up to four fractions strictly between 0 and 1. "
+                "Use their IDs for perception in each view's own O. Set pause_after_observe=true "
+                "to end at the first view and replan. Execute only from the latest view."
+            )
     return f"""You are controlling a {robot} humanoid robot {hardware} in a physics simulator.
 
 TASK GOAL:
@@ -584,7 +626,7 @@ AVAILABLE MCP TOOLS (budget: {max_calls} calls; robot_finish is always allowed):
 5. `robot_finish(status, summary)`: End the episode. Set `status="success"` ONLY if you have visually confirmed the task goal is genuinely completed; otherwise set `status="failed"`.
 
 HARDWARE & CAMERA FACTS:
-- The head camera (`{camera}`) is FIXED to the torso and pitched ~{camera_tilt_deg:g} deg downward (there is NO neck pan/tilt). To look up/down/sideways, lean/twist the torso via `torso_rpy_deg` (`[roll, pitch, yaw]`, pitch in `[{pitch_bounds_deg[0]:g}, {max_pitch:g}]` deg, yaw in `[-45, 45]` deg) or turn the base via `base_move.turn_deg`.
+{camera_tip}
 - Always call `robot_observe` first, then `robot_perceive` / `robot_perceive_region` on visible targets before reaching so your 3D coordinates in frame `O` are exact.
 - Palm orientation presets: `"inward"`, `"down"`, `"up"`, `"forward"`, or custom `{{"normal": [nx,ny,nz], "fingers": [fx,fy,fz]}}`.
 {orientation_tips}

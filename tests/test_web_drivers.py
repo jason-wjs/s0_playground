@@ -36,7 +36,8 @@ class Session:
         return {
             "observation_id": "frame1",
             "rgb": np.zeros((10, 10, 3), dtype=np.uint8),
-            "debug": "/private/scene.xml benchmark_result",
+            "task_prompt": "/private/scene.xml benchmark_result",
+            "debug": "private diagnostic",
         }
 
     def perceive(self, points, observation_id):
@@ -97,6 +98,7 @@ def _assert_turns(result, operations):
         if turn["op"] != "finish":
             assert (result.turns_path.parent / turn["image_rel_path"]).is_file()
     assert "[REDACTED" in result.turns_path.read_text()
+    assert "private diagnostic" not in result.turns_path.read_text()
 
 
 def test_missing_drivers(tmp_path, monkeypatch):

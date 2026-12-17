@@ -1,5 +1,6 @@
 """Stateless scenes shared by the registry, UI and benchmarks."""
 
+from .active_perception import BimanualCarryFind, CloseFloorPick, LateralDeskCan
 from .base import BaseScene
 from .desk_can_to_basket import DeskCanToBasket
 from .empty_sandbox import EmptySandbox
@@ -26,3 +27,7 @@ SCENE_SPLITS: dict[str, tuple[str, ...]] = {
 }
 assert len(ALL_SCENES) == len(SCENE_BY_ID) == 8
 assert tuple(map(len, SCENE_SPLITS.values())) == (1, 5, 2)
+
+# Keep the calibrated B-Web-2 split and its eight reference oracles frozen.
+ACTIVE_PERCEPTION_SCENES = (LateralDeskCan(), CloseFloorPick(), BimanualCarryFind())
+WEB_SCENES = ALL_SCENES + ACTIVE_PERCEPTION_SCENES

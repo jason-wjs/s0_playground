@@ -13,21 +13,25 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from harness.mcp_server import MCP_TOOLS
+from harness.mcp_server import MCP_TOOLS, pop_images, tools_for_gaze
 
 from .base import AgentDriver, DriverAvailability, _Run, _Stopped
 
-_TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": tool["name"],
-            "description": tool["description"],
-            "parameters": tool["inputSchema"],
-        },
-    }
-    for tool in MCP_TOOLS
-]
+
+def _tools(capability):
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": tool["name"],
+                "description": tool["description"],
+                "parameters": tool["inputSchema"],
+            },
+        }
+        for tool in tools_for_gaze(capability)
+    ]
+
+
 _OPS = {tool["name"]: tool["name"].removeprefix("robot_") for tool in MCP_TOOLS}
 
 
@@ -47,11 +51,8 @@ def _endpoint(base: str) -> str:
     return urlunsplit(url._replace(path=path))
 
 
-_FINISH_TOOLS = [t for t in _TOOLS if t["function"]["name"] == "robot_finish"]
-
-
 def _completion(
-    run: _Run, url: str, messages: list[dict], *, tools: list[dict] = _TOOLS
+    run: _Run, url: str, messages: list[dict], *, tools: list[dict]
 ) -> dict:
     request = urllib.request.Request(
         url,
@@ -119,6 +120,7 @@ class OpenAICompatDriver(AgentDriver):
         if not run.model:
             raise ValueError("Set model or S0_LLM_MODEL.")
         messages: list[dict[str, Any]] = [{"role": "user", "content": run.prompt}]
+        tools = _tools(run.gaze_capability)
         final_finish_turn = False
         while True:
             run.check_stop()
@@ -133,9 +135,9 @@ class OpenAICompatDriver(AgentDriver):
                         "content": "Call budget reached. Submit robot_finish now.",
                     }
                 )
-                active_tools = _FINISH_TOOLS
+                active_tools = [t for t in tools if t["function"]["name"] == "robot_finish"]
             else:
-                active_tools = _TOOLS
+                active_tools = tools
 
             message = _completion(run, url, messages, tools=active_tools)
             raw_content = message.get("content")
@@ -181,7 +183,7 @@ class OpenAICompatDriver(AgentDriver):
                 params = json.loads(raw_args, object_hook=_check_params)
                 if not isinstance(params, dict):
                     raise TypeError("Expected tool arguments to be a JSON object")
-                safe_params = run.broker._sanitize_payload(params)
+                safe_params = run.broker._redact_payload(params)
                 parsed_batch.append((call_id, tool_name, op, safe_params))
                 sanitized_calls.append(
                     {
@@ -201,7 +203,7 @@ class OpenAICompatDriver(AgentDriver):
                 result = run.broker.handle_request(op, params)
                 if result.get("finished"):
                     return
-                image = result.pop("image_jpeg_b64", None)
+                views = pop_images(result)
                 messages.append(
                     {
                         "role": "tool",
@@ -209,16 +211,16 @@ class OpenAICompatDriver(AgentDriver):
                         "content": json.dumps(result, ensure_ascii=False),
                     }
                 )
-                if image:
+                for oid, mime, image in views:
                     images.extend(
                         [
                             {
                                 "type": "text",
-                                "text": f"Image from {tool_name} ({call_id})",
+                                "text": f"Image from {tool_name} ({call_id}) {oid or ''}",
                             },
                             {
                                 "type": "image_url",
-                                "image_url": {"url": f"data:image/jpeg;base64,{image}"},
+                                "image_url": {"url": f"data:{mime};base64,{image}"},
                             },
                         ]
                     )

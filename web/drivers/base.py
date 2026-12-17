@@ -21,6 +21,7 @@ from typing import Any, Literal, TextIO
 from urllib.parse import urlsplit
 
 from harness.broker import RobotBroker, _UnixHTTPServer, build_codex_system_prompt
+from harness.public_schema import public_turn
 from harness.verifier import FORBIDDEN_PATH_RE, FORBIDDEN_PRIVATE_TOKENS
 
 EventKind = Literal["status", "assistant", "tool_call", "tool_result", "error", "done"]
@@ -134,14 +135,17 @@ def audit_turns_zero_leakage(
                     continue
                 try:
                     # Decode escapes before checking for private paths and tokens.
-                    text = json.dumps(json.loads(line), ensure_ascii=False)
+                    turn = json.loads(line)
+                    text = json.dumps(turn, ensure_ascii=False)
                 except ValueError:
                     violations.append(f"Line {number}: invalid JSON")
                     continue
                 if any(token in text for token in tokens):
                     violations.append(f"Line {number}: private token")
-                if FORBIDDEN_PATH_RE.search(text):
+                elif FORBIDDEN_PATH_RE.search(text):
                     violations.append(f"Line {number}: absolute path")
+                elif not public_turn(turn) or _contains_image_field(turn):
+                    violations.append(f"Line {number}: field outside the public tool schema")
     except (OSError, UnicodeError):
         violations.append("Unreadable turn log")
     return violations
@@ -281,6 +285,11 @@ class _LiveBroker(RobotBroker):
                 return {"status": "rejected", "reason": "CANCELLED"}
             response = super().handle_request(op, params)
         summary = {k: v for k, v in response.items() if k != "image_jpeg_b64"}
+        if "intermediate_observations" in summary:
+            summary["intermediate_observations"] = [
+                {k: v for k, v in obs.items() if k != "image_jpeg_b64"}
+                for obs in summary["intermediate_observations"]
+            ]
         self.emit(
             "tool_result",
             op,
@@ -321,6 +330,7 @@ class _Run:
         record_events: bool,
     ):
         self.config = config
+        self.gaze_capability = getattr(session, "gaze_capability", "locked")
         self.model = model
         self.events = events
         self.on_event = on_event
@@ -344,7 +354,7 @@ class _Run:
             kind,
             time.time(),
             self.broker._sanitize_str(message),
-            self.broker._sanitize_payload(payload or {}),
+            self.broker._redact_payload(payload or {}),
         )
         # CLI files retain the provider's native NDJSON. HTTP has no native stream.
         if self.record_events:
@@ -510,6 +520,8 @@ class _CliDriver(AgentDriver):
             "args": ["-m", "harness.mcp_server", "--socket", str(socket)],
             "env": {"PYTHONPATH": str(REPO_ROOT)},
         }
+        if run.gaze_capability != "locked":
+            mcp["args"].extend(["--gaze-capability", run.gaze_capability])
         with tempfile.TemporaryDirectory(prefix=f"s0_{self.driver_id}_") as tmp:
             workspace, home = Path(tmp) / "workspace", Path(tmp) / "home"
             workspace.mkdir(mode=0o700)
@@ -577,7 +589,7 @@ class _CliDriver(AgentDriver):
             data = {"type": "output", "text": line.decode(errors="replace")}
         if not isinstance(data, dict):
             data = {"type": "output", "text": str(data)}
-        data = run.broker._sanitize_payload(_without_images(data))
+        data = run.broker._redact_payload(_without_images(data))
         run.events.write(json.dumps(data, ensure_ascii=False) + "\n")
         item = data.get("item") or data
         if not isinstance(item, dict):

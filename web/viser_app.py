@@ -15,6 +15,7 @@ import numpy as np
 import viser
 from mjviser import ViserMujocoScene
 
+from harness.mcp_server import GAZE_CAPABILITIES
 from s0_data.agent_synth.online import se2_from_pelvis, yaw_from_quat_wxyz
 
 from .composer import compose_world
@@ -41,13 +42,16 @@ class ViserWebApp:
         scene="empty_sandbox",
         hand_id="none",
         policy_yaml=None,
+        gaze_capability="full",
+        allow_cross_robot=False,
     ):
         # Fail synchronously if the host prohibits sockets. Viser binds on a worker.
         with socket.socket():
             pass
         self.deploy_root = deploy_root
         self.session = session or WebSimSession(
-            robot=robot, hand_id=hand_id, scene=scene, policy_yaml=policy_yaml
+            robot=robot, hand_id=hand_id, scene=scene, policy_yaml=policy_yaml,
+            gaze_capability=gaze_capability, allow_cross_robot=allow_cross_robot,
         )
         self._stop = threading.Event()
         self._view_lock = threading.RLock()
@@ -107,6 +111,7 @@ class ViserWebApp:
 
     def _choices(self):
         robot = self.robot.value
+        self.gaze_capability.visible = robot == "unitree_g1_plus"
         hands = available_hands(robot)
         self.hand.options = tuple(h for h, installed in hands.items() if installed)
         self.hand.value = "none"
@@ -129,6 +134,11 @@ class ViserWebApp:
         self.banner = g.add_html("")
         with g.add_folder("Session Setup", expand_by_default=False):
             self.robot = g.add_dropdown("Robot", ROBOTS, initial_value=s.robot)
+            self.gaze_capability = g.add_dropdown(
+                "Gaze capability", GAZE_CAPABILITIES,
+                initial_value=s.gaze_capability if s.has_neck else "full",
+                disabled=s.world.neck_mode != "neutral_pd",
+            )
             self.hand = g.add_dropdown("Hand", ["none"])
             self.hand_note = g.add_markdown("")
             self.tracker = g.add_dropdown("Tracker", [PD, CUSTOM])
@@ -179,6 +189,18 @@ class ViserWebApp:
                 self.grip = g.add_dropdown("Grip", ["hold", "open", "close", "power", "pinch"])
                 self._button("Build from gizmos", lambda: self._build_command(True))
                 self._button("Align gizmos to robot", self._align)
+            self.gaze_folder = g.add_folder("Head camera", expand_by_default=False)
+            with self.gaze_folder:
+                self.use_target = g.add_checkbox("Aim at a point in O", False)
+                self.use_target.on_update(lambda _: self._gaze_controls())
+                self.pitch = g.add_slider("Neck pitch (°)", min=-25, max=36, step=1, initial_value=0)
+                self.yaw = g.add_slider("Neck yaw (°)", min=-115, max=115, step=1, initial_value=0)
+                self.point = g.add_vector3("Target in O (m)", (1.0, 0.0, 0.0), step=0.01)
+                self.stabilize = g.add_checkbox("Track during motion", False)
+                self.observe_at = g.add_text("Observe at fractions", "", hint="For example, 0.25, 0.75")
+                self.pause_after = g.add_checkbox("Stop at first observation", False)
+                self._button("Build gaze only", self._build_gaze)
+                self._button("Add gaze to command", lambda: self._build_gaze(combine=True))
             self.raw = g.add_text(
                 "Sparse5Command",
                 json.dumps({"base_move": {"target_xy": [0.25, 0]}, "wait_s": 0.4}, indent=2),
@@ -390,6 +412,7 @@ class ViserWebApp:
                 self.session.cancel()
 
     def _mount(self, world):
+        self._gaze_controls()
         with self._view_lock:
             scene = self.server.scene
             scene.reset()
@@ -452,6 +475,30 @@ class ViserWebApp:
             raise RuntimeError("Stop the agent before running a manual action.")
         if self._replay is not None:
             raise ValueError("Return to live before running a command.")
+
+    def _gaze_controls(self):
+        capability = self.session.gaze_capability
+        self.gaze_folder.visible = capability != "locked"
+        self.use_target.visible = capability in ("target", "stabilize", "full")
+        spatial = self.use_target.visible and self.use_target.value
+        self.pitch.visible = self.yaw.visible = not spatial
+        self.point.visible = spatial
+        self.stabilize.visible = spatial and capability in ("stabilize", "full")
+        self.observe_at.visible = self.pause_after.visible = capability == "full"
+
+    def _build_gaze(self, combine=False):
+        self._require_live()
+        cmd = json.loads(self.raw.value) if combine else {"duration_s": self.duration.value}
+        if self.point.visible:
+            cmd["gaze"] = {"target_O": list(self.point.value)}
+            if self.stabilize.visible and self.stabilize.value:
+                cmd["gaze"]["stabilize"] = True
+        else:
+            cmd["gaze"] = {"pitch_deg": self.pitch.value, "yaw_deg": self.yaw.value}
+        if self.observe_at.visible and self.observe_at.value.strip():
+            cmd["observe_at"] = [float(f) for f in self.observe_at.value.split(",")]
+            cmd["pause_after_observe"] = self.pause_after.value
+        self.raw.value = json.dumps(cmd, indent=2)
 
     def _build_command(self, gizmos):
         self._require_live()
@@ -516,7 +563,9 @@ class ViserWebApp:
         result = self.session.execute(
             json.loads(self.raw.value), source="manual", observe=False, realtime=True
         )
-        if result["status"] != "ok":
+        if result["status"] == "paused_for_replan":
+            self._message(f"Paused for replan · {result['duration_s']:.2f} s")
+        elif result["status"] != "ok":
             self._message(result.get("message", "Robot fell. Reset the world."), True)
         else:
             mode = "Completed" if self.session.policy else PD
@@ -542,6 +591,8 @@ class ViserWebApp:
             paused=self.clock.value == "Paused",
             policy_yaml=path,
             neck_mode=self.session.world.neck_mode,
+            gaze_capability=self.gaze_capability.value,
+            encoder_noise_std_rad=self.session.encoder_noise_std_rad,
             pd_source=self.session.body.pd_source,
             effort_source=self.session.body.effort_source,
             allow_cross_robot=self.session.body.allow_cross_robot,
@@ -575,6 +626,7 @@ class ViserWebApp:
             manifest["seed"],
             manifest["closed_chain"],
             legacy_dex3=manifest.get("legacy_dex3", True),
+            neck_mode=manifest.get("neck_mode", "neutral_pd"),
         )
         with np.load(path / "trajectory.npz", allow_pickle=False) as z:
             replay = dict(z)

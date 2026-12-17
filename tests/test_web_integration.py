@@ -250,7 +250,8 @@ def test_viser_no_cli_portability(tmp_path, monkeypatch):
 def test_b_web1_hand_matrix(tracker, tmp_path, monkeypatch):
     monkeypatch.delenv("S0_DEPLOY_ROOT", raising=False)
     output = tmp_path / "hands.json"
-    report = run_b1_hands_benchmark(output_json=output)
+    # Keep the reference matrix independent of unrelated local tracker exports.
+    report = run_b1_hands_benchmark(policy_yaml=tracker, output_json=output)
     assert json.loads(output.read_text()) == report
     assert report["all_passed"] and len(report["pairs"]) == 6
     pairs = {(r["robot"], r["hand"]): r for r in report["pairs"]}
@@ -391,3 +392,26 @@ def test_slow_idle_ticks_do_not_starve_rpcs():
         s.set_paused(True)
         assert time.monotonic() - t0 < 0.5
         assert s.paused is True
+
+
+def test_default_hand_matrix_tracker_selection(tmp_path, monkeypatch):
+    from web.registry import discover_trackers
+
+    monkeypatch.setenv("S0_DEPLOY_ROOT", str(tmp_path))
+    # Create exports out of order, with a later incomplete bundle.
+    names = ["unitree_g1_s2_v6", "unitree_g1_s2_pdcal", "unitree_g1_plus_s2_v1", "unitree_g1_s2_v7"]
+    for name in names:
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "policy_s2.yaml").write_text("{}")
+        if name != names[-1]:
+            (folder / "policy_s2.onnx").touch()
+    assert [t.yaml_path.parent.name for t in discover_trackers()] == sorted(names[:-1])
+
+    def selection(robot, hand_id, policy):
+        return {"robot": robot, "tracker": policy.parent.name if policy else None, "passed": True}
+
+    monkeypatch.setattr("web.session._hand_benchmark_row", selection)
+    pairs = run_b1_hands_benchmark()["pairs"]
+    assert {p["tracker"] for p in pairs if p["robot"] == "unitree_g1"} == {"unitree_g1_s2_v6"}
+    assert {p["tracker"] for p in pairs if p["robot"] == "unitree_g1_plus"} == {"unitree_g1_plus_s2_v1"}
