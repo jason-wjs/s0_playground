@@ -337,3 +337,24 @@ def test_neck_tracking_separates_static_and_tail_error(policy):
     res_neutral = ev_neutral.eval_trajectory(np.tile(ev_neutral.get_standing_keypoints(), (40, 1, 1)), policy=policy)
     assert res_neutral["neck_tracking"]["static_err_deg"] is not None
     assert res_neutral["neck_tracking"]["static_err_deg"] < 2.0
+
+
+def test_export_onnx_torch_kinematics_matches_partymimic():
+    import torch
+    from s0_bridge.export_onnx import TorchKinematics
+    from s0_train.engines.partymimic.kinematics import Kinematics
+    from s0_train.engines.partymimic.robot import get_robot
+
+    spec = get_robot_spec("unitree_g1_plus")
+    pm_kin = Kinematics(get_robot("unitree_g1_plus"), device="cpu")
+    exp_kin = TorchKinematics(spec, device="cpu")
+    assert exp_kin.body_names == pm_kin.body_names
+    assert exp_kin.tracked_idx == pm_kin.tracked_idx
+
+    g = torch.Generator().manual_seed(7)
+    R = torch.eye(3).unsqueeze(0).repeat(4, 1, 1)
+    q = torch.randn(4, spec.num_joints, generator=g) * 0.25
+    p_pm, r_pm = pm_kin.pose(R, q, exp_kin.sparse5_tracked_idx)
+    p_exp, r_exp = exp_kin.pose(R, q, exp_kin.sparse5_tracked_idx)
+    assert torch.allclose(p_pm, p_exp, atol=1e-6)
+    assert torch.allclose(r_pm, r_exp, atol=1e-6)

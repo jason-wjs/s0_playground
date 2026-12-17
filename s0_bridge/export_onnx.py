@@ -144,6 +144,8 @@ class TorchKinematics:
     def __init__(self, spec: S0RobotSpec, device: str = "cpu") -> None:
         m = mujoco.MjModel.from_xml_path(str(spec.mjcf_path))
         jname_to_idx = {n: i for i, n in enumerate(spec.joint_names)}
+        aux_joints = set(spec.auxiliary_joint_names)
+        tracked_set = set(spec.tracked_bodies)
         bodies: list[str] = []
         parent: list[int] = []
         joint_idx: list[int] = []
@@ -176,6 +178,10 @@ class TorchKinematics:
                 continue
 
             jid = int(m.body_jntadr[b])
+            if m.jnt_type[jid] != mujoco.mjtJoint.mjJNT_FREE and m.joint(jid).name in aux_joints:
+                if name in tracked_set:
+                    raise RuntimeError(f"[{spec.name}] Tracked body {name!r} depends on auxiliary joint {m.joint(jid).name!r}")
+                continue
             mj_to_local[b] = len(bodies)
             bodies.append(name)
             if m.jnt_type[jid] == mujoco.mjtJoint.mjJNT_FREE:
