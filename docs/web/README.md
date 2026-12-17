@@ -39,6 +39,16 @@ S0_DEPLOY_ROOT=/data_sjy/sjy/s0_playground/runs/deploy MUJOCO_GL=egl uv run s0-w
 
 **Paused** freezes simulation between commands. **Unpaused 50Hz** keeps balancing during editing and model inference, so observations can become stale. Observe again after drift. Web preview and execution reject explicit torso pitches outside the loaded waist limits. A reachable angle alone does not guarantee a stable hold. Step closer before reaching and bring the unused arm home when possible.
 
+### G1 with Dex3-1
+
+The Web DSL, palm gizmos, tracking errors and observations use the grasp pocket shared with the native harness. In wrist coordinates its center is 115 mm forward and 47 mm inward. The asset's virtual palm site remains at 110 mm forward and 10 mm inward for the training profile. For a wrap grasp, aim the pocket at the object center. Allow about 30 mm for the gap between the pocket and the palm surface. The open thumb extends about 60 mm past the pocket. `thumb_dir_O` reports its distal link direction.
+
+Use `closed` for a moderate wrap, `power` for maximum curl and `pinch` for a small edge. Each change takes 0.30 s of **simulation** time from `grip_at`. Opening unloads finger pressure for the first 60 ms. Give an end-of-motion grip at least 0.4 s of `wait_s` before lifting or withdrawing. Pausing also pauses an unfinished transition. The reported grip is the command. Check the image before moving a load.
+
+The inspector flags a sustained loss of external finger pressure during idle. The warning needs 100 ms above 0.1 N followed by 100 ms below or at that threshold. It cannot distinguish a dropped item from a supported one. The scene verifier still evaluates the physical outcome.
+
+The Web Dex3 model uses an elliptic friction cone with `impratio=10` for the whole world, torsional friction on the hands and rounded proximal thumb collisions. No changes to the training XML, palm sites, tracker, motor limits or sliding friction are needed.
+
 ## Live Agent
 
 Choose a driver and check its availability indicator. Manual actions are locked during a run.
@@ -55,7 +65,7 @@ Edit **Custom Goal**, set **Max Calls** (default 20), then click **Run Agent**. 
 
 **Save Episode** writes `manifest.json`, `commands.jsonl`, `trajectory.npz` and `metrics.json` to `runs/web/<ep>/`. In **Replay & Inspector**, click **Load replay**, scrub **Frame**, then **Return to live**. The timeline uses recorded frames, including interrupted motions.
 
-For headless command replay, keep the original tracker files available. Completed and cancelled episodes both replay deterministically (cancelled commands replay their exact recorded `steps_executed` prefix with the original future window).
+For headless command replay, keep the original tracker files available. Recordings without the `legacy_dex3` field replay with the original physics and palm frame. Completed and cancelled episodes both replay deterministically (cancelled commands replay their exact recorded `steps_executed` prefix with the original future window).
 
 ```bash
 uv run python -c 'import sys; from web.recording import replay_episode_headless; print(replay_episode_headless(sys.argv[1]))' 'runs/web/<ep>'
@@ -73,4 +83,4 @@ uv run s0-web --headless-scenes --output runs/web/baselines/b_web2_scenes.json
 
 - **B-Web-0** runs four B1 tracking scenarios. Use bare wrists for comparison with the G1 harness baseline.
 - **B-Web-1** checks five robot/hand pairs. `onnx_tracker` reports the four original B1 gates and worst per-scenario collision and saturation percentages. `pd_standing_no_local_onnx` checks attachment invariants, standing and a two-hand preset sweep. Its collision and saturation percentages cover the sweep. It makes no B1 tracking claim.
-- **B-Web-2** runs the scene solvability oracles when installed.
+- **B-Web-2** runs the scene solvability oracles when installed. The original commands were calibrated with PDCal and the old palm frame. Use `--headless-scenes --legacy-dex3` to reproduce that baseline. The default runs the same commands with current Web physics. Inspect the profile flag in each report before comparing results.

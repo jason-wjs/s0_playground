@@ -158,6 +158,7 @@ def run_scene_oracle(
     policy_yaml=DEFAULT_POLICY,
     seed=0,
     unpaused_idle_ticks: int = 0,
+    legacy_dex3: bool = False,
 ):
     """Run an entire episode using the same public command path as web agents."""
     if not policy_yaml:
@@ -168,7 +169,8 @@ def run_scene_oracle(
     policy_yaml = Path(policy_yaml).expanduser().resolve(strict=True)
     expected_sha = digest(Sparse5PolicyConfig.from_yaml(policy_yaml).model_path)
     with WebSimSession(
-        robot=robot, hand_id=hand_id, scene=scene_id, seed=seed, policy_yaml=policy_yaml, paused=True
+        robot=robot, hand_id=hand_id, scene=scene_id, seed=seed, policy_yaml=policy_yaml,
+        paused=True, legacy_dex3=legacy_dex3,
     ) as session:
         if session.policy_yaml != policy_yaml or session.tracker_sha256 != expected_sha:
             raise RuntimeError(f"Tracker does not match requested policy {policy_yaml}")
@@ -226,6 +228,7 @@ def run_scene_oracle(
             "scene_id": scene_id,
             "robot": robot,
             "hand_id": hand_id,
+            "legacy_dex3": legacy_dex3,
             "seed": seed,
             "policy_yaml": str(policy_yaml),
             "tracker_sha256": session.tracker_sha256,
@@ -254,6 +257,7 @@ def run_b2_scene_solvability_benchmark(
     *,
     output_json=None,
     unpaused_idle_ticks: int = 0,
+    legacy_dex3: bool = False,
     scenes: Sequence[str] | None = None,
 ):
     available = [s.scene_id for s in ALL_SCENES]
@@ -261,7 +265,10 @@ def run_b2_scene_solvability_benchmark(
     if not selected or len(set(selected)) != len(selected) or set(selected) - set(available):
         raise ValueError(f"Expected a nonempty, unique subset of {available}")
     results = {
-        name: run_scene_oracle(name, policy_yaml=policy_yaml, unpaused_idle_ticks=unpaused_idle_ticks)
+        name: run_scene_oracle(
+            name, policy_yaml=policy_yaml, unpaused_idle_ticks=unpaused_idle_ticks,
+            legacy_dex3=legacy_dex3,
+        )
         for name in selected
     }
     rows = results.values()
@@ -274,6 +281,7 @@ def run_b2_scene_solvability_benchmark(
         "suite": "B-Web-2" if is_full_suite else "B-Web-2 (subset)",
         "subset_only": not is_full_suite,
         "selected_scenes": list(selected),
+        "legacy_dex3": legacy_dex3,
         "expected_scene_count": len(available),
         "policy_yaml": str(Path(policy_yaml).expanduser().resolve()),
         "tracker_sha256": tracker_shas[0] if len(tracker_shas) == 1 else tracker_shas,

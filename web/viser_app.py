@@ -176,7 +176,7 @@ class ViserWebApp:
                 self.dz = g.add_number("Crouch dz (m)", -0.1, step=0.02)
                 self._button("Build walk / crouch", lambda: self._build_command(False))
                 self.reach = g.add_dropdown("Reach", ["Right palm", "Left palm", "Both", "Pelvis only"])
-                self.grip = g.add_dropdown("Grip", ["hold", "open", "close", "pinch"])
+                self.grip = g.add_dropdown("Grip", ["hold", "open", "close", "power", "pinch"])
                 self._button("Build from gizmos", lambda: self._build_command(True))
                 self._button("Align gizmos to robot", self._align)
             self.raw = g.add_text(
@@ -570,6 +570,7 @@ class ViserWebApp:
             manifest["scene_id"],
             manifest["seed"],
             manifest["closed_chain"],
+            legacy_dex3=manifest.get("legacy_dex3", True),
         )
         with np.load(path / "trajectory.npz", allow_pickle=False) as z:
             replay = dict(z)
@@ -609,11 +610,16 @@ class ViserWebApp:
             self.targets[i].position = row["sparse5_ref_pos"][i]
             self.measured[i].position = row["sparse5_meas_pos"][i]
         err = row["cmd_vs_measured"]
+        warnings = "".join(
+            f"  \n**{side.title()} finger contact lost during idle at {when:.2f} s**"
+            for side, when in zip(SIDES, row.get("idle_touch_loss_s", ()))
+            if when >= 0
+        )
         self.telemetry.content = (
             f"**{row['sim_time_s']:.2f} s** · {row.get('idle_ticks', 0)} idle ticks  \n"
             f"Pelvis {err['pelvis_pos_err_m'] * 1000:.1f} mm  \n"
             f"L palm {err['left_palm_err_m'] * 1000:.1f} mm · R palm {err['right_palm_err_m'] * 1000:.1f} mm  \n"
-            f"Torque saturation {row['torque_sat'] * 100:.1f}% · Self collision {row['self_coll'] * 100:.0f}%"
+            f"Torque saturation {row['torque_sat'] * 100:.1f}% · Self collision {row['self_coll'] * 100:.0f}%{warnings}"
         )
 
     def _stream(self):

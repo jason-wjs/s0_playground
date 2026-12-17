@@ -80,6 +80,27 @@ def _replace_placeholder(mspec, body, mount, robot):
     body.explicitinertial = True
 
 
+def configure_dex3_contacts(mspec: mj.MjSpec) -> None:
+    """Fit the exposed thumb shaft without colliding its joint housing with the palm."""
+    mspec.option.cone = mj.mjtCone.mjCONE_ELLIPTIC
+    mspec.option.impratio = 10
+    for side, sign in (("left", -1), ("right", 1)):
+        for body in mspec.bodies:
+            if not body.name.startswith(f"{side}_hand_"):
+                continue
+            for geom in body.geoms:
+                if not geom.contype or not geom.conaffinity:
+                    continue
+                # Enable the existing 5 mm torsional friction coefficient.
+                geom.condim = 4
+                if body.name == f"{side}_hand_thumb_1_link":
+                    # Local Y spans 6..54 mm in the open hand, including rounded ends.
+                    geom.type = mj.mjtGeom.mjGEOM_CAPSULE
+                    geom.size = [0.010, 0.014, 0]
+                    geom.pos = [-0.001, sign * 0.030, 0]
+                    geom.quat = [1, -1, 0, 0]
+
+
 def attach_real_hand_to_spec(
     mspec: mj.MjSpec, robot_spec: S0RobotSpec, hand_id: str
 ) -> dict[str, Any]:
@@ -185,14 +206,28 @@ def verify_attached_hand_invariants(
     }
 
 
+@dataclass
+class _GripRamp:
+    start_s: float
+    initial: np.ndarray
+    release_pose: np.ndarray | None
+
+
 class HandController:
     """Independent left and right joint-space PD, with torque limits in N m."""
 
-    def __init__(self, model: mj.MjModel, hand_id: str, attach_meta: dict):
+    def __init__(self, model: mj.MjModel, hand_id: str, attach_meta: dict, *, legacy_dex3=False):
         if attach_meta["hand_id"] != hand_id:
             raise ValueError("Attachment metadata does not match the requested hand")
         self.model = model
         self.hand = load_hand_manifest(hand_id)
+        self.smooth_grip = hand_id == "dex3_1" and not legacy_dex3
+        if self.smooth_grip:
+            # A normal closure need not drive both fingers to the power grasp limit.
+            for angles in self.hand.presets["close"].values():
+                for name, angle in angles.items():
+                    if "_index_" in name or "_middle_" in name:
+                        angles[name] = float(np.copysign(1.15, angle))
         self._fingers = {}
         self._mounts = {}
         self._targets = {}
@@ -205,7 +240,8 @@ class HandController:
             actuators.extend(model.actuator(n).id for n in attach_meta[f"{side}_actuator_names"])
             self._slices[side] = slice(start, len(joints))
             self._targets[side] = {
-                mode: [angles[side][n] for n in names] for mode, angles in self.hand.presets.items()
+                mode: np.array([angles[side][n] for n in names])
+                for mode, angles in self.hand.presets.items()
             }
             root = model.body(attach_meta[f"root_body_{side}"]).id
             self._fingers[side] = _subtree(model, root) - {root}
@@ -214,20 +250,30 @@ class HandController:
         self._v = model.jnt_dofadr[joints]
         self._act = np.asarray(actuators)
         self._target = np.zeros(len(joints))
+        self._modes: dict[str, str] = {}
+        self._ramps: dict[str, _GripRamp] = {}
+        self.reset()
+
+    def reset(self) -> None:
+        self._ramps.clear()
         for side in _SIDES:
             self.set_preset(side, "open")
 
-    def set_preset(self, side: str, mode: str) -> None:
-        """Hold retains the last commanded target, including a pinch."""
+    def _preset(self, side: str, mode: str) -> str:
         if side not in _SIDES:
             raise ValueError(f"Invalid hand side {side!r}")
-        if mode == "hold":
-            return
-        if mode == "closed":
-            mode = "close"
-        if mode not in self._targets[side]:
+        mode = {"closed": "close", "power": "power_grasp"}.get(mode, mode)
+        if mode != "hold" and mode not in self._targets[side]:
             raise ValueError(f"Unknown hand preset {mode!r}")
-        self._target[self._slices[side]] = self._targets[side][mode]
+        return mode
+
+    def set_preset(self, side: str, mode: str) -> None:
+        """Set an immediate low-level PD reference for initialization and direct tests."""
+        mode = self._preset(side, mode)
+        if mode != "hold":
+            self._ramps.pop(side, None)
+            self._modes[side] = mode
+            self._target[self._slices[side]] = self._targets[side][mode]
 
     def compute_pd_torques(self, data: mj.MjData) -> dict[int, float]:
         """Write only the hand controls and return torques indexed by actuator ID."""
@@ -237,8 +283,41 @@ class HandController:
         return dict(zip(self._act.tolist(), tau.tolist(), strict=True))
 
     def apply(self, data: mj.MjData, grip: dict[str, str]) -> None:
+        """Advance each hand independently, including a pending ramp on hold or omission."""
         for side, mode in grip.items():
-            self.set_preset(side, mode)
+            if not self.smooth_grip:
+                self.set_preset(side, mode)
+                continue
+            mode = self._preset(side, mode)
+            if mode == "hold" or mode == self._modes[side]:
+                continue
+            sl = self._slices[side]
+            self._modes[side] = mode
+            self._ramps[side] = _GripRamp(
+                data.time, self._target[sl].copy(),
+                data.qpos[self._q[sl]] if mode == "open" else None,
+            )
+
+        for side in tuple(self._ramps):
+            ramp = self._ramps[side]
+            dt = data.time - ramp.start_s + self.model.opt.timestep
+            initial = ramp.initial
+            target = self._targets[side][self._modes[side]]
+            duration = 0.30
+            if ramp.release_pose is not None:
+                # Unload the PD error against a blocked finger before extending it.
+                # Starting directly from the measured angle would step the torque.
+                if dt < 0.06:
+                    self._target[self._slices[side]] = initial + (ramp.release_pose - initial) * dt / 0.06
+                    continue
+                initial = ramp.release_pose
+                dt -= 0.06
+                duration -= 0.06
+            if dt >= duration - 1e-12:
+                self._target[self._slices[side]] = target
+                del self._ramps[side]
+            else:
+                self._target[self._slices[side]] = initial + (target - initial) * (dt / duration)
         self.compute_pd_torques(data)
 
     def get_finger_contact_force(self, data: mj.MjData, side: str, exclude_body_ids=None) -> float:

@@ -535,6 +535,7 @@ def build_codex_system_prompt(
     pitch_bounds_deg: tuple[float, float] = (-15, 29),
     pelvis_bounds_m: tuple[float, float] = (0.55, 0.80),
     timing: str | None = None,
+    dex3_pocket: bool = False,
 ) -> str:
     """Describe the active simulator. Defaults are for the native G1 MCP runner."""
     max_z = min(pelvis_bounds_m[1], MCP_PELVIS_Z_MAX_M)
@@ -550,6 +551,12 @@ def build_codex_system_prompt(
         grasp_tips = """
 - After closing fingers on an object (`grip: "power"` or `"pinch"`, `grip_at: "end"`, `wait_s: 0.25`), check the fresh image before lifting or transporting.
 - When placing an object, open the gripper, withdraw the hand cleanly away (`home: true` or lift >= 15 cm), and settle briefly (`wait_s >= 0.8`) so the object rests completely untouched."""
+        if dex3_pocket:
+            grasp_tips = """
+- Dex3 waypoints and palm_pos_O locate the grasp pocket, about 3 cm in front of the palm surface along palm_normal_O. Aim at the object's center for a wrap grasp. For surface contact, allow for this offset.
+- thumb_dir_O follows the distal thumb. The open thumb projects about 6 cm beyond the pocket along the palm normal. Approach with clearance. To support a broad object under a lip, form fists before moving inward.
+- Use closed for a moderate wrap, power for a tight fist, pinch for a small edge. A grip change takes 0.30 s from grip_at. With grip_at="end", set wait_s >= 0.4 and inspect the result before lifting.
+- Set the object down first. Open while stationary, then withdraw in a separate motion. Allow time to settle before reporting success."""
     else:
         hardware = "with bare wrists (hand=none, no actuated fingers)"
         grip = (

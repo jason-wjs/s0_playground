@@ -81,9 +81,11 @@ def test_verifier_negatives(scene_id):
     assert result["passed"] and result["false_positives"] == result["fpr"] == 0
 
 
-def test_b2_physical_solvability():
-    output = ROOT / "runs/web/baselines/b_web2_scenes.json"
-    report = run_b2_scene_solvability_benchmark(DEFAULT_POLICY, output_json=output)
+def test_b2_physical_solvability(tmp_path):
+    # This 8/8 reference is calibrated to the PDCal policy and the original virtual palm.
+    output = tmp_path / "b_web2_scenes.json"
+    report = run_b2_scene_solvability_benchmark(DEFAULT_POLICY, output_json=output, legacy_dex3=True)
+    assert report["legacy_dex3"]
     assert json.loads(output.read_text()) == report
     assert tuple(report["scenes"]) == tuple(SCENE_BY_ID)
     for scene_id, row in report["scenes"].items():
@@ -119,3 +121,18 @@ def test_b2_physical_solvability():
         assert row["negative"]["fpr"] == 0
     assert report["all_passed"] and report["passed_count"] == 8
     assert report["falls"] == report["false_positives"] == 0
+
+
+@pytest.mark.parametrize("idle_ticks", [0, 250])
+def test_v5_grasp_and_transport(idle_ticks):
+    policy = ROOT / "outputs/deploy/unitree_g1_s2_v5/policy_s2.yaml"
+    if not policy.is_file():
+        pytest.skip("Local G1 v5 deployment bundle unavailable")
+    report = run_b2_scene_solvability_benchmark(
+        policy, scenes=["home_floor_crouch_pick", "factory_bimanual_box"], unpaused_idle_ticks=idle_ticks
+    )
+    assert not report["legacy_dex3"]
+    assert report["all_passed"], report
+    assert report["falls"] == report["false_positives"] == 0
+    assert report["scenes"]["home_floor_crouch_pick"]["verifier"]["had_hand_lift"]
+    assert report["scenes"]["factory_bimanual_box"]["verifier"]["had_bimanual_lift"]

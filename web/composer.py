@@ -111,9 +111,13 @@ class ComposedWorld:
     hand_controller: "BareWrists | HandController"
     audit_info: dict
     seed: int
+    legacy_dex3: bool = False
 
 
-def compose_world(robot="unitree_g1", hand_id="none", scene="empty_sandbox", seed=0, closed_chain=None):
+def compose_world(
+    robot="unitree_g1", hand_id="none", scene="empty_sandbox", seed=0, closed_chain=None,
+    *, legacy_dex3=False,
+):
     spec = robot_spec(robot)
     if closed_chain is None:
         closed_chain = robot == "agibot_a3"
@@ -125,6 +129,10 @@ def compose_world(robot="unitree_g1", hand_id="none", scene="empty_sandbox", see
     _cameras(mspec, spec)
     if hand_id != "none":
         meta = attach_real_hand(mspec, spec, hand_id)
+    if hand_id == "dex3_1" and not legacy_dex3:
+        from .hand_adapter import configure_dex3_contacts
+
+        configure_dex3_contacts(mspec)
     scene = SCENES[scene] if isinstance(scene, str) else scene
     scene.build_spec(mspec, seed, spec)
     model = mspec.compile()
@@ -144,9 +152,9 @@ def compose_world(robot="unitree_g1", hand_id="none", scene="empty_sandbox", see
 
         audit.update(verify_attached_hand_invariants(model, spec, hand_id, meta))
         audit["distal_mass_kg"] = {side: row["mass_kg"] for side, row in audit["sides"].items()}
-        controller = HandController(model, hand_id, meta)
+        controller = HandController(model, hand_id, meta, legacy_dex3=legacy_dex3)
     return ComposedWorld(
-        model, spec, hand_id, closed_chain, scene, "web_head_cam", joints, controller, audit, seed
+        model, spec, hand_id, closed_chain, scene, "web_head_cam", joints, controller, audit, seed, legacy_dex3
     )
 
 
@@ -187,6 +195,8 @@ class BodyControl:
     def reset(self, data, seed):
         model, spec = self.world.model, self.world.robot_spec
         mj.mj_resetData(model, data)
+        if self.world.hand_id != "none":
+            self.world.hand_controller.reset()
         data.qpos[:3] = spec.init_pos
         data.qpos[3:7] = [1, 0, 0, 0]
         data.qpos[self.q] = self.default
@@ -233,7 +243,6 @@ class BodyControl:
         saturation = 0
         substeps = round(PHYSICS_HZ / CONTROL_HZ)
         lo, hi = model.actuator_ctrlrange.T
-        presets = {side: "power_grasp" if mode == "power" else mode for side, mode in grip.items()}
         for _ in range(substeps):
             raw = self.kp * (target - data.qpos[self.q]) - self.kd * data.qvel[self.v]
             tau = np.clip(raw, -self.limits, self.limits)
@@ -249,7 +258,7 @@ class BodyControl:
             for aid in self.extra:
                 j = model.actuator_trnid[aid, 0]
                 data.ctrl[aid] = -40 * data.qpos[model.jnt_qposadr[j]] - 4 * data.qvel[model.jnt_dofadr[j]]
-            self.world.hand_controller.apply(data, presets)
+            self.world.hand_controller.apply(data, grip)
             np.clip(data.ctrl, lo, hi, out=data.ctrl)
             mj.mj_step(model, data)
         mj.mj_forward(model, data)

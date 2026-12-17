@@ -7,6 +7,7 @@ import math
 import queue
 import threading
 import time
+from collections import deque
 from concurrent.futures import Future
 from copy import deepcopy
 from pathlib import Path
@@ -83,8 +84,11 @@ class WebSimSession:
         seed=None,
         policy_yaml=None,
         paused=True,
+        legacy_dex3=False,
     ):
-        self.world = world or compose_world(robot, hand_id, scene, seed or 0, closed_chain)
+        self.world = world or compose_world(
+            robot, hand_id, scene, seed or 0, closed_chain, legacy_dex3=legacy_dex3
+        )
         self.model = self.world.model
         self.data = mj.MjData(self.model)
         self.spec = self.world.robot_spec
@@ -94,6 +98,7 @@ class WebSimSession:
         self.paused = paused
         self.body = BodyControl(self.world)
         self.bids = [self.model.body(b).id for b in self.spec.sparse5_bodies]
+        self._robot_bodies = set(np.flatnonzero(self.model.body_rootid == self.bids[0]))
         self.robot_geoms = self.model.body_rootid[self.model.geom_bodyid] == self.bids[0]
         self._same_hand_sets = tuple(getattr(self.world.hand_controller, "_fingers", {}).values())
         self.policy_yaml = Path(policy_yaml).expanduser().resolve() if policy_yaml else None
@@ -133,14 +138,20 @@ class WebSimSession:
         )
         # Use the same virtual grasp centers as the G1 B1 command set. No added mass.
         self.hand_spec = None
-        if self.world.hand_id != "none":
+        self.dex3_pocket = self.world.hand_id == "dex3_1" and not self.world.legacy_dex3
+        if self.dex3_pocket or (self.world.hand_id == "none" and self.robot == "unitree_g1"):
+            from harness.env_adapter import DEX3_GRASP_POCKET_IN_WRIST
+
+            # The training virtual_palm site stays inside the hand. The DSL and its
+            # observations instead refer to the center of an enclosed object.
+            pocket = DEX3_GRASP_POCKET_IN_WRIST["left"]
+            self.hand_spec = {"palm_offset_m": pocket["pos"], "palm_quat_wxyz": pocket["quat"]}
+        elif self.world.hand_id != "none":
             mount = self.world.hand_controller.hand.supported_robots[self.robot]
             self.hand_spec = {
                 "palm_offset_m": mount["palm_offset_left"],
                 "palm_quat_wxyz": mount["palm_quat_wxyz"],
             }
-        elif self.robot == "unitree_g1":
-            self.hand_spec = {"palm_offset_m": [0.115, -0.047, 0]}
         self._renderer = None
         self._requests = queue.Queue()
         self._lock = threading.Lock()
@@ -162,6 +173,7 @@ class WebSimSession:
             robot=self.robot,
             hand_id=self.world.hand_id,
             grip_modes=self.grip_modes,
+            dex3_pocket=self.dex3_pocket,
             camera=self.world.head_cam_name,
             camera_tilt_deg=HEAD_TILT_DEG,
             pitch_bounds_deg=self.compiler.waist_pitch_bounds_deg,
@@ -273,6 +285,8 @@ class WebSimSession:
         self.idle_pelvis_drift_m = self.idle_palm_drift_m = 0.0
         self._idle_start = None
         self.idle_grip_drop = False
+        self._touch_history = {side: deque(maxlen=10) for side in SIDES}
+        self._last_touch_loss = np.full(2, -1.0)
         self.drift_windows = {}
         self.grip = dict.fromkeys(SIDES, "open")
         self._grip_change = dict.fromkeys(SIDES, 0)
@@ -326,9 +340,12 @@ class WebSimSession:
 
         # Project measured finger closure onto the requested preset, as in the B1 hold gate.
         for side, mode in self.grip.items():
-            if self.world.hand_id == "none" or mode != "closed" or self._seq - self._grip_change[side] < 25:
+            if self.world.hand_id == "none" or mode not in ("closed", "power", "pinch"):
                 continue
-            target = self.world.hand_controller.hand.presets["close"][side]
+            if self._seq - self._grip_change[side] < 25:
+                continue
+            preset = {"closed": "close", "power": "power_grasp", "pinch": "pinch"}[mode]
+            target = self.world.hand_controller.hand.presets[preset][side]
             angles = np.array([self.data.joint(name).qpos[0] for name in target])
             desired = np.array(list(target.values()))
             if angles @ desired < 0.35 * (desired @ desired):
@@ -338,6 +355,21 @@ class WebSimSession:
                 self.idle_pelvis_drift_m,
                 self.idle_palm_drift_m,
             )
+
+    def _monitor_finger_contact(self):
+        """Operator-only tactile warning. A loss of contact does not prove a drop."""
+        for index, side in enumerate(SIDES):
+            history = self._touch_history[side]
+            if self.grip[side] not in ("closed", "power", "pinch"):
+                history.clear()
+                continue
+            force = self.world.hand_controller.get_finger_contact_force(
+                self.data, side, exclude_body_ids=self._robot_bodies
+            )
+            history.append(force > 0.1)
+            # Require 100 ms of sustained pressure followed by 100 ms without it.
+            if self._idle_start is not None and list(history) == [True] * 5 + [False] * 5:
+                self._last_touch_loss[index] = self.data.time - 4 * DT
 
     def _tick(self, window, settle=False):
         d, b = self.data, self.body
@@ -369,6 +401,8 @@ class WebSimSession:
         )
         if settle:
             return
+        if self.dex3_pocket:
+            self._monitor_finger_contact()
         collision = False
         for c in d.contact:
             if c.dist >= -0.005 or not self.robot_geoms[c.geom].all():
@@ -402,6 +436,7 @@ class WebSimSession:
                 self._palms(self.sparse5_ref), self._palms(self.sparse5_meas), self.grip
             ),
             "idle_ticks": self.idle_ticks,
+            "idle_touch_loss_s": self._last_touch_loss.copy(),
             "fell": self.fell,
         }
 
@@ -617,6 +652,10 @@ class WebSimSession:
         for side in SIDES:
             pos, quat = start.palm_pose_O(side)
             normal, fingers, thumb = palm_axes_from_quat(quat, side)
+            if self.dex3_pocket:
+                # Distal thumb links point along local -Y (left) and +Y (right).
+                axis = self.data.body(f"{side}_hand_thumb_2_link").xmat.reshape(3, 3)[:, 1]
+                thumb = start.obs_frame.world_to_O_vec(-axis if side == "left" else axis)
             hands[side] = {
                 "palm_pos_O": pos.tolist(),
                 "palm_normal_O": normal.tolist(),

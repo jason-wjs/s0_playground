@@ -25,6 +25,7 @@ FIELDS = (
     "torque_sat",
     "self_coll",
     "idle_ticks",
+    "idle_touch_loss_s",
     "fell",
 )
 ERRORS = ("pelvis_pos_err_m", "pelvis_yaw_err_deg", "left_palm_err_m", "right_palm_err_m")
@@ -48,6 +49,7 @@ def _snapshot(session):
         "created_at": datetime.now(UTC).isoformat(),
         "robot": session.robot,
         "hand": world.hand_id,
+        "legacy_dex3": world.legacy_dex3,
         "scene_id": world.scene.scene_id,
         "scene_role": world.scene.role,
         "closed_chain": world.closed_chain,
@@ -97,6 +99,7 @@ def replay_episode_headless(episode_dir):
     with WebSimSession(
         robot=manifest["robot"],
         hand_id=manifest["hand"],
+        legacy_dex3=manifest.get("legacy_dex3", True),
         scene=manifest["scene_id"],
         closed_chain=manifest["closed_chain"],
         policy_yaml=manifest["tracker_yaml"],

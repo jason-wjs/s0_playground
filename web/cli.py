@@ -23,10 +23,16 @@ def main(argv=None):
     parser.add_argument(
         "--unpaused-idle-ticks", type=int, default=0, help="B-Web-2 idle ticks after each command"
     )
+    parser.add_argument(
+        "--legacy-dex3", action="store_true",
+        help="Reproduce B-Web-2 with the original palm site, contact solver and step grips",
+    )
     parser.add_argument("--scenes", help="Comma-separated B-Web-2 scene IDs (default: all)")
     parser.add_argument("--hold-s", type=float, default=5.0)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
+    if args.legacy_dex3 and not args.headless_scenes:
+        parser.error("--legacy-dex3 is only for --headless-scenes")
     baselines = Path("runs/web/baselines")
     if args.headless_hands:
         from .session import run_b1_hands_benchmark
@@ -67,6 +73,7 @@ def main(argv=None):
             output_json=output,
             unpaused_idle_ticks=args.unpaused_idle_ticks,
             scenes=selected,
+            legacy_dex3=args.legacy_dex3,
         )
         print("B-Web-2", "PASS" if report["all_passed"] else "FAIL", output)
         return 0 if report["all_passed"] else 1
