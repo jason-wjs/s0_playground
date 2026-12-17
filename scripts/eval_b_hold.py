@@ -194,7 +194,7 @@ def _resume(session, command, row):
     # Compiled paths include t=0 and may auto-stretch. Always measure at tick
     # 50 against the *endpoint*, even if the motion has yet to arrive.
     try:
-        _, traj = session._compile(command)
+        _, traj, _ = session._compile(command)
     except (TypeError, KeyError, ValueError) as exc:
         row.update(rejected=True, error=str(exc))
         return
