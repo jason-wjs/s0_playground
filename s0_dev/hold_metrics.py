@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import mujoco as mj
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -9,6 +10,24 @@ from s0_data.agent_synth.online import quat_angle_rad
 
 HZ = 50
 TAIL = 5 * HZ
+
+
+def _finite(session):
+    d = session.data
+    return bool(
+        np.isfinite(d.qpos).all()
+        and np.isfinite(d.qvel).all()
+        and np.isfinite(session.sparse5_meas).all()
+        and not any(
+            d.warning.number[i]
+            for i in (
+                mj.mjtWarning.mjWARN_BADQPOS,
+                mj.mjtWarning.mjWARN_BADQVEL,
+                mj.mjtWarning.mjWARN_BADQACC,
+                mj.mjtWarning.mjWARN_BADCTRL,
+            )
+        )
+    )
 
 
 class _GovernorProbe:

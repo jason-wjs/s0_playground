@@ -105,6 +105,13 @@ def main():
     probe.add_argument("--no-drift-feedback", action="store_true")
     probe.add_argument("--fixed-ref-npz", type=Path, help="replay recorded sparse5 references instead of DSL")
     probe.add_argument("--out", type=Path, help="also save the JSON report")
+    exp = sub.add_parser("explore", help="run local capability neighborhood scan (dev or heldout)")
+    exp.add_argument("--policy", type=Path, required=True)
+    exp.add_argument("--split", choices=("dev", "heldout"), required=True)
+    exp.add_argument("--out", type=Path, required=True)
+    exp.add_argument("--workers", type=int, default=8)
+    exp.add_argument("--slices", help="comma-separated subset of capability slices")
+    exp.add_argument("--legacy-dex3", action="store_true")
     check = sub.add_parser("preflight", help="validate inputs and freeze job.yaml")
     check.add_argument("job", type=Path)
     check.add_argument("--run-dir", type=Path)
@@ -145,6 +152,21 @@ def main():
                 out.write_text(data + "\n")
             print(data)
             return 0 if report["status"] == "completed" else 1
+        if action == "explore":
+            from .explore import run_explore
+
+            slices = None if args["slices"] is None else [s.strip() for s in args["slices"].split(",")]
+            report = run_explore(
+                args["policy"],
+                split=args["split"],
+                workers=args["workers"],
+                slices=slices,
+                legacy_dex3=args["legacy_dex3"],
+            )
+            args["out"].parent.mkdir(parents=True, exist_ok=True)
+            args["out"].write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+            print(f"{args['split']} {len(report['cases'])} cases in {report['wall_s']:.2f}s  {args['out']}")
+            return 0
         if action == "preflight":
             directory = preflight(args["job"], args["run_dir"])
             handoff(directory, frozen_job(directory, verify_inputs=False))
