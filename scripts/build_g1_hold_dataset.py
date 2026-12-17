@@ -36,6 +36,18 @@ from s0_data.agent_synth.online import (
 ROBOT = "unitree_g1"
 FPS = 50
 FAMILIES = ("standing", "reach", "lean", "crouch", "pull", "walk_turn", "resume", "floor_crouch", "sidestep")
+TARGETED_FAMILIES = ("cross_midline", "floor_crouch_roll", "crouch_resume_fast", "long_sidestep")
+FAMILY_SETS = {
+    "v5": FAMILIES,
+    "v6_targeted": TARGETED_FAMILIES,
+    # Cover all 13 families before repeating, with 8 targeted clips per 17.
+    "v6_full": FAMILIES[:5] + TARGETED_FAMILIES + FAMILIES[5:] + TARGETED_FAMILIES,
+}
+SEED_BASES = {
+    "v5": 1 << 40,
+    "v6_targeted": 1 << 41,
+    "v6_full": 1 << 42,
+}
 
 
 class Reject(ValueError):
@@ -251,10 +263,122 @@ def _sample_orientation(rng, side):
     return {"normal": normal.tolist(), "fingers": fingers.tolist()}
 
 
+def _sample_targeted(family, rng, side, sign):
+    u = rng.uniform
+    other = "right" if side == "left" else "left"
+
+    def reach(x, y, z, ori="inward", frame="O"):
+        return {"frame": frame, "waypoints": [{"pos": [x, y, z], "orientation": ori}]}
+
+    def single(x, y, z, ori="inward"):
+        return {side: reach(x, y, z, ori), other: {"home": True}}
+
+    def pitched(deg):
+        angle = np.deg2rad(deg)
+        return {"normal": [0, -sign, 0], "fingers": [np.cos(angle), 0, -np.sin(angle)]}
+
+    if family == "cross_midline":
+        commands = []
+        if rng.random() < 0.4:
+            commands.append(
+                {
+                    "duration_s": u(1.1, 1.6),
+                    "pelvis_z": u(0.70, 0.76),
+                    "torso_rpy_deg": [0, u(10, 20), 0],
+                    "hands": single(u(0.32, 0.42), sign * u(0.15, 0.25), u(0.66, 0.86), pitched(u(10, 35))),
+                }
+            )
+        # Yaw toward the opposite side as the active hand crosses the sagittal plane.
+        ori = "inward" if rng.random() < 0.7 else pitched(u(5, 30))
+        commands.append(
+            {
+                "duration_s": u(1.2, 1.8),
+                "pelvis_z": u(0.73, 0.79),
+                "torso_rpy_deg": [u(-6, 6), u(6, 22), -sign * u(12, 32)],
+                "hands": single(u(0.34, 0.50), -sign * u(-0.04, 0.18), u(0.80, 1.02), ori),
+            }
+        )
+        return commands
+
+    if family == "floor_crouch_roll":
+        variant = rng.random()
+        pregrasp = 0.5 <= variant < 0.8
+        # Positive roll lowers the right shoulder. Leave room for a lower second grasp.
+        roll = -sign * u(4, 16) if rng.random() < 0.7 else 0.0
+        z = u(0.365 if pregrasp else 0.33, 0.50)
+        x, y = u(0.24, 0.38), sign * u(0.18, 0.34)
+        crouch = {
+            "duration_s": u(1.3, 1.9),
+            "pelvis_z": u(0.545, 0.64),
+            "torso_rpy_deg": [roll, u(20, 30), u(-8, 8)],
+            "hands": single(x, y, z, pitched(u(25, 80))),
+        }
+        commands = [crouch]
+        if pregrasp:
+            x2 = np.clip(x + u(-0.04, 0.04), 0.24, 0.38)
+            y2 = sign * np.clip(abs(y) + u(-0.07, 0.07), 0.18, 0.34)
+            hands = single(x2, y2, z - u(0.015, 0.035), pitched(u(25, 80)))
+            hands[side]["grip"] = "power"
+            commands.append({**crouch, "duration_s": u(0.75, 1.1), "hands": hands})
+        elif variant >= 0.8:
+            commands.append(
+                {
+                    "duration_s": u(1.3, 1.8),
+                    "pelvis_z": u(0.76, 0.79),
+                    "torso_rpy_deg": [0, u(0, 6), 0],
+                    "hands": single(u(0.34, 0.44), sign * u(0.16, 0.26), u(0.88, 1.02)),
+                }
+            )
+        return commands
+
+    bimanual = rng.random() < 0.7
+    if family == "crouch_resume_fast":
+        z = u(0.62, 0.73)
+        hands = {
+            s: reach(u(0.32, 0.48), k * u(0.16, 0.26), z + u(0.06, 0.20))
+            for s, k in (("left", 1), ("right", -1))
+            if bimanual or s == side
+        }
+        return [
+            {
+                "duration_s": u(1.2, 1.8),
+                "pelvis_z": z,
+                "torso_rpy_deg": [u(-6, 6), u(16, 28), u(-8, 8)],
+                "hands": hands,
+            },
+            {
+                "duration_s": u(0.70, 0.95),
+                "wait_s": u(0.15, 0.25),
+                "pelvis_z": 0.76,
+                "torso_rpy_deg": [0, u(0, 6), 0],
+                "base_move": {"target_xy": [-u(0.10, 0.24), u(-0.08, 0.08)], "turn_deg": u(-15, 15)},
+            },
+        ]
+
+    assert family == "long_sidestep"
+    step_y = sign * u(0.50, 1.15)
+    hx, hy, hz = u(0.30, 0.42), u(0.10, 0.26), u(0.08, 0.22)
+    return [
+        {
+            "duration_s": float(np.clip(abs(step_y) / u(0.18, 0.32), 1.8, 5.2)),
+            "wait_s": u(0.2, 0.5),
+            "base_move": {"target_xy": [u(-0.08, 0.08), step_y], "turn_deg": u(-15, 15)},
+            "hands": {
+                s: reach(hx, k * hy, hz, frame="pelvis")
+                for s, k in (("left", 1), ("right", -1))
+                if bimanual or s == side
+            },
+        }
+    ]
+
+
 def sample_commands(family, rng):
     u = rng.uniform
     side = rng.choice(["left", "right"]).item()
     sign = 1 if side == "left" else -1
+
+    if family in TARGETED_FAMILIES:
+        return _sample_targeted(family, rng, side, sign)
 
     def hand(x, y, z, s=side, ori=None, frame="O"):
         return {
@@ -386,9 +510,20 @@ def sample_commands(family, rng):
     return commands
 
 
-def compile_task(family, commands, rng):
+def hand_spec(hand_profile):
+    if hand_profile == "virtual_palm":
+        return get_hand_spec(ROBOT, "dex3_1")
+    if hand_profile == "web_pocket":
+        from harness.env_adapter import DEX3_GRASP_POCKET_IN_WRIST
+
+        pocket = DEX3_GRASP_POCKET_IN_WRIST["left"]
+        return {"palm_offset_m": pocket["pos"], "palm_quat_wxyz": pocket["quat"]}
+    raise ValueError(f"Unknown hand profile {hand_profile!r}")
+
+
+def compile_task(family, commands, rng, hand_profile="virtual_palm"):
     compiler = OnlineSparse5Compiler()
-    hands = get_hand_spec(ROBOT, "dex3_1")
+    hands = hand_spec(hand_profile)
     start = OnlineStartState.from_nominal(ROBOT, hand_spec=hands, yaw_w=rng.uniform(-np.pi, np.pi))
     parts = []
     for i, cmd in enumerate(commands):
@@ -398,12 +533,19 @@ def compile_task(family, commands, rng):
         if i + 1 < len(commands):
             if family == "resume":
                 parts.append(np.repeat(raw[-1:], 3 * FPS, axis=0))
+            elif family == "crouch_resume_fast":
+                pause = int(rng.integers(4 * FPS, 6 * FPS + 1))
+                parts.append(np.repeat(raw[-1:], pause, axis=0))
             start = OnlineStartState.from_world(ROBOT, raw[-1, :, :3], raw[-1, :, 3:], hand_spec=hands)
-    hold = 2 * FPS if family == "resume" else int(rng.integers(3 * FPS, 6 * FPS + 1))
+    if family == "resume":
+        hold = 2 * FPS
+    else:
+        lo, hi = {"crouch_resume_fast": (2, 3), "long_sidestep": (2, 4)}.get(family, (3, 6))
+        hold = int(rng.integers(lo * FPS, hi * FPS + 1))
     return np.concatenate(parts).astype(np.float32), hold
 
 
-def solve(task):
+def solve(task, *, crouch_blend=False):
     """Warm-started soft-limit DLS. Each rotation residual and its Jacobian are in the world frame."""
     m, kp, spec = model()
     d = mj.MjData(m)
@@ -413,9 +555,9 @@ def solve(task):
     mid = 0.5 * (lo + hi)
     half_range = 0.5 * (hi - lo)
     # Keep waist & arm joints strictly inside 88% soft limits (avoiding w_joint_limit=-2.0 penalty);
-    # keep leg joints within 94% so deep floor crouches don't clip ankle/knee range into ground penetration.
+    # keep leg joints within 94% (v5) or 95% (v6 crouch blend) so deep floor crouches avoid toe penetration.
     is_upper = np.array([any(tok in n for tok in ("waist", "shoulder", "elbow", "wrist")) for n in spec.joint_names])
-    margin = np.where(is_upper, 0.88, 0.94)
+    margin = np.where(is_upper, 0.88, 0.95 if crouch_blend else 0.94)
     soft_lo = mid - margin * half_range
     soft_hi = mid + margin * half_range
     qpos = np.empty((len(task), m.nq))
@@ -423,7 +565,7 @@ def solve(task):
     error = np.zeros(39)
     # Position and orientation scales for pelvis (strong Z height tracking, free XY for COM balance),
     # torso, wrists, feet, then horizontal COM.
-    weights = np.array(
+    w_stand = np.array(
         [
             1.0, 1.0, 4.0,  # pelvis pos (x, y, z)
             0.3, 0.3, 0.3,  # pelvis ori
@@ -441,6 +583,12 @@ def solve(task):
         ],
         dtype=float,
     )
+    # Sparse5 tracks torso orientation only. At low heights let the pelvis shift
+    # back for balance while keeping the feet flat and both wrists on target.
+    w_crouch = w_stand.copy()
+    w_crouch[:12] = [0.08, 0.08, 4.0, 0.15, 0.15, 0.3, 0, 0, 0, 1.5, 1.5, 1.5]
+    w_crouch[24:36] = [8, 8, 16, 6, 6, 4] * 2
+    w_crouch[36:] = [2.2, 2.2, 0]
     damping = np.eye(m.nv) * 0.03**2
     wrist_j_idx = [i for i, n in enumerate(spec.joint_names) if "wrist" in n]
     posture_w = np.zeros(m.nv)
@@ -451,11 +599,19 @@ def solve(task):
     assert np.isin(m.geom_type[geoms], (mj.mjtGeom.mjGEOM_CAPSULE, mj.mjtGeom.mjGEOM_SPHERE)).all()
     radii, half = m.geom_size[geoms, :2].T
     peak = np.zeros(2)
+    stationary = np.zeros(len(task), dtype=bool)
+    max_iters = 12 if crouch_blend else 10
     for t, target in enumerate(task.astype(float)):
         if t and np.array_equal(task[t], task[t - 1]):
             qpos[t] = qpos[t - 1]
+            stationary[t] = True
             continue
-        for _ in range(10):
+        if crouch_blend:
+            alpha = float(np.clip((0.70 - target[0, 2]) / 0.12, 0.0, 1.0))
+            weights = (1.0 - alpha) * w_stand + alpha * w_crouch
+        else:
+            weights = w_stand
+        for _ in range(max_iters):
             mj.mj_kinematics(m, d)
             mj.mj_comPos(m, d)
             for j, body in enumerate(kp):
@@ -495,6 +651,7 @@ def solve(task):
             raise Reject("pelvis_z residual")
         qpos[t] = d.qpos
     v = velocities(qpos, FPS)
+    v[stationary] = 0
     v[-1] = 0
     return qpos, v, peak
 
@@ -509,16 +666,21 @@ def build_one(job):
             return None, Counter([str(e)])
         name = f"hold_{i:06}_{Path(entry['path']).stem}"
     else:
-        family = FAMILIES[i % len(FAMILIES)]
+        family_set = getattr(args, "family_set", "v5")
+        cycle = FAMILY_SETS[family_set]
+        family = cycle[i % len(cycle)]
+        hand_profile = getattr(args, "hand_profile", "virtual_palm")
+        crouch_blend = family_set != "v5"
+        seed_base = SEED_BASES[family_set]
         name = f"dual_{i:06}_{family}"
         for attempt in range(24):
-            # v4 uses 31-bit seeds plus retry offsets (0, 10007, 20014).
-            seed = (1 << 40) + (args.seed + i) * 32 + attempt
+            # v4 uses 31-bit seeds plus retry offsets (0, 10007, 20014); each family set gets its own namespace.
+            seed = seed_base + (args.seed + i) * 32 + attempt
             rng = np.random.default_rng(seed)
             commands = sample_commands(family, rng)
             try:
-                task, hold = compile_task(family, commands, rng)
-                q, v, peak = solve(task)
+                task, hold = compile_task(family, commands, rng, hand_profile)
+                q, v, peak = solve(task, crouch_blend=crouch_blend)
             except (CommandRejectedError, Reject) as e:
                 rejected[getattr(e, "reason", str(e))] += 1
                 continue
@@ -526,6 +688,7 @@ def build_one(job):
             arrays["r_task_sparse5"] = np.concatenate((task, np.repeat(task[-1:], hold, axis=0)))
             info = {
                 "family": family,
+                "hand_profile": hand_profile,
                 "format": "s0_npz",
                 "seed": seed,
                 "commands": commands,
@@ -543,6 +706,37 @@ def build_one(job):
     return dict(path=str(out), name=name, frames=len(arrays["qpos"]), **info), rejected
 
 
+def coverage_stats(clips):
+    """Measure accepted command targets in their local observation frames."""
+    min_z = None
+    max_roll = max_yaw = max_step_y = 0.0
+    crossed = 0
+    for clip in clips:
+        crosses = False
+        for cmd in clip["commands"]:
+            roll, _, yaw = cmd.get("torso_rpy_deg", (0, 0, 0))
+            max_roll = max(max_roll, abs(roll))
+            max_yaw = max(max_yaw, abs(yaw))
+            step_y = cmd.get("base_move", {}).get("target_xy", (0, 0))[1]
+            max_step_y = max(max_step_y, abs(step_y))
+            for side, hand in cmd.get("hands", {}).items():
+                if hand.get("frame", "O") != "O":
+                    continue
+                for wp in hand.get("waypoints", ()):
+                    _, y, z = wp["pos"]
+                    min_z = z if min_z is None else min(min_z, z)
+                    if (side == "right" and y > 0) or (side == "left" and y < 0):
+                        crosses = True
+        crossed += int(crosses)
+    return {
+        "min_O_frame_hand_z_m": min_z,
+        "max_abs_explicit_torso_roll_deg": max_roll,
+        "max_abs_explicit_torso_yaw_deg": max_yaw,
+        "max_abs_step_y_m": max_step_y,
+        "cross_midline_clips": crossed,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(required=True, dest="mode")
@@ -552,6 +746,8 @@ def main():
     tails.add_argument("--tail-max-s", type=float, default=8.0)
     dual = sub.add_parser("build-dual-ref")
     dual.add_argument("--num-clips", type=int, default=1500)
+    dual.add_argument("--hand-profile", choices=("virtual_palm", "web_pocket"), default="virtual_palm")
+    dual.add_argument("--family-set", choices=tuple(FAMILY_SETS), default="v5")
     for cmd, seed in ((tails, 42), (dual, 10000)):
         cmd.add_argument("--out-dir", type=Path, required=True)
         cmd.add_argument("--out-manifest", type=Path, required=True)
@@ -592,6 +788,8 @@ def main():
         "frames": sum(c["frames"] for c in clips),
         "families": Counter(c.get("family", "tail") for c in clips),
     }
+    if args.mode == "build-dual-ref":
+        stats.update(hand_profile=args.hand_profile, family_set=args.family_set, **coverage_stats(clips))
     summary.write_text(json.dumps(stats, indent=2) + "\n")
     print(json.dumps(stats))
     if not clips:
