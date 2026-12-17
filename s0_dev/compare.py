@@ -2,9 +2,10 @@
 
 import json
 from collections import Counter
+from itertools import product
 from pathlib import Path
 
-from .job import HIGHER, DevJob, manifest_records, number
+from .job import HIGHER, DevJob, manifest_records, number, policy_model, sha256
 
 
 def _require(ok, message):
@@ -194,10 +195,87 @@ def _dex(job, report, mode, parent, expected_checkpoints=None):
     return (hand["name"], hand["spec_sha256"], payload, ids), metrics, _gates(report["dex_gates"], REQUIRED_DEX_GATES)
 
 
+B_HOLD_FAST_SCENARIOS = (
+    "init_26s",
+    "t2_single_reach_15s",
+    "t3_lean25_biman_15s",
+    "t4_full_t10_crouch_15s",
+)
+B_HOLD_FULL_SCENARIOS = B_HOLD_FAST_SCENARIOS + ("long_60s_hold",)
+B_HOLD_PATHS = ("web_idle", "hw_timeout_hold")
+B_HOLD_FULL_CONDITIONS = ("none", "dex3_1", "dex3_1_load05kg")
+
+
+def _b_hold(job, report, mode, parent, expected_checkpoints=None):
+    _require(isinstance(report, dict) and report.get("suite") == "B-Hold", "Invalid B-Hold report")
+    _require(report["robot"] == job.robot == "unitree_g1" and not job.closed_chain, "Wrong B-Hold robot")
+    suite_mode = report["mode"]
+    _require(suite_mode in ("fast", "full") and (mode != "final" or suite_mode == "full"), "Wrong B-Hold mode")
+    policy = Path(report["policy_yaml"]).resolve()
+    _require((str(policy) == job.parent_policy["yaml_path"]) == parent, "Wrong B-Hold policy")
+    if expected_checkpoints is not None:
+        _require(str(policy) in expected_checkpoints, "Unrecorded B-Hold policy")
+    model = policy_model(policy, job.robot)
+    if expected_checkpoints is not None:
+        _require(str(model) in expected_checkpoints, "Unrecorded B-Hold model")
+    _require(
+        report.get("policy_yaml_sha256") == sha256(policy) and report.get("policy_sha256") == sha256(model),
+        "B-Hold policy hash mismatch",
+    )
+    cases = report.get("cases")
+    _require(isinstance(cases, list) and cases, "Missing B-Hold cases")
+    ids = [(r["scenario"], r["condition"], r["hold_path"], r["seed"]) for r in cases]
+    expected_ids = set(
+        product(
+            B_HOLD_FULL_SCENARIOS if suite_mode == "full" else B_HOLD_FAST_SCENARIOS,
+            B_HOLD_FULL_CONDITIONS if suite_mode == "full" else ("dex3_1",),
+            B_HOLD_PATHS,
+            (0, 1, 2) if suite_mode == "full" else (0,),
+        )
+    )
+    _require(len(set(ids)) == len(ids) == len(expected_ids) and set(ids) == expected_ids, "Incomplete B-Hold case matrix")
+    for r in cases:
+        _require(type(r.get("passed")) is bool, "Invalid B-Hold case verdict")
+        gates = r.get("gates")
+        _require(isinstance(gates, dict) and "all_passed" in gates, "Missing B-Hold case gates")
+        _require(all(type(v) is bool for v in gates.values()), "Non-boolean B-Hold case gate")
+        expected_case = all(v for k, v in gates.items() if k != "all_passed")
+        _require(gates["all_passed"] is expected_case and r["passed"] is expected_case, "Inconsistent B-Hold case gates")
+    passed = sum(r["passed"] for r in cases)
+    cases_all_passed = passed == len(cases)
+    _require(passed == report.get("passed_count"), "Invalid B-Hold passed_count")
+    if "cases_all_passed" in report:
+        _require(report["cases_all_passed"] is cases_all_passed, "Inconsistent B-Hold cases_all_passed")
+    _require(report.get("latency_skipped") is False, "B-Hold latency cannot be skipped")
+    latency = report.get("latency")
+    _require(isinstance(latency, dict), "Missing B-Hold latency report")
+    p95 = number(latency["p95_ms"], "p95_ms")
+    p99 = number(latency["p99_ms"], "p99_ms")
+    lat_p95_ok = latency.get("passed_p95_lt_10ms")
+    lat_p99_ok = latency.get("passed_p99_lt_20ms")
+    _require(lat_p95_ok is (p95 < 10) and lat_p99_ok is (p99 < 20), "Inconsistent B-Hold latency gates")
+    expected_all = cases_all_passed and lat_p95_ok and lat_p99_ok
+    _require(report.get("all_passed") is expected_all, "Inconsistent B-Hold all_passed summary")
+    metrics = {"b_hold_passed_count": passed, "b_hold_pass_rate_pct": 100 * passed / len(cases)}
+    t4 = [r for r in cases if r["scenario"] == "t4_full_t10_crouch_15s"]
+    for key, field, rows in (
+        ("max_palm_p2p_mm", "tail5s_palm_p2p_mm", cases),
+        ("max_palm_ori_err_deg", "final_palm_ori_err_deg", cases),
+        ("max_drift_palm_mm", "drift_palm_mm", cases),
+        ("t4_resume_palm_err_mm", "resume_1s_palm_err_mm", t4),
+        ("t4_resume_pelvis_err_mm", "resume_1s_pelvis_err_mm", t4),
+    ):
+        # Failed approaches may have no hold/resume measurements. Never turn null into zero.
+        values = [number(r[field], field) for r in rows if r[field] is not None]
+        if values:
+            metrics["b_hold_" + key] = max(values)
+    return (suite_mode, report["online_com_guard"], sorted(ids)), metrics, expected_all
+
+
 def baseline_metrics(job: DevJob, directory: Path) -> dict:
     """Capture available parent evidence even if no candidate has run yet."""
     metrics = {}
-    for filename, extract in (("benchmark.json", _benchmark), ("dex.json", _dex)):
+    for filename, extract in (("benchmark.json", _benchmark), ("dex.json", _dex), ("b_hold.json", _b_hold)):
         path = directory / filename
         if path.is_file():
             _, values, _ = extract(job, json.loads(path.read_text()), "dev", True)
@@ -212,6 +290,8 @@ def compare(
     *,
     parent_dex=None,
     candidate_dex=None,
+    parent_b_hold=None,
+    candidate_b_hold=None,
     final=False,
     candidate_bundle=None,
 ) -> dict:
@@ -223,6 +303,7 @@ def compare(
         for label, extract, left, right in (
             ("5D", _benchmark, parent_5d, candidate_5d),
             ("Dex", _dex, parent_dex, candidate_dex),
+            ("B-Hold", _b_hold, parent_b_hold, candidate_b_hold),
         ):
             if left is None and right is None:
                 continue

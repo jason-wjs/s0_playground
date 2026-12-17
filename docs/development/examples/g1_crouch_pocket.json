@@ -1,0 +1,116 @@
+{
+  "schema": "s0.motion_probe.v1",
+  "split": "dev",
+  "control_hz": 50,
+  "clock": "unpaused",
+  "robot": "unitree_g1",
+  "hand": "dex3_1",
+  "seed": 0,
+  "stack_lock": {
+    "stack_id": "web_g1_v5_legacy_dex3",
+    "policy_onnx_sha256": "5a0a7fcd6458d8f01e72eebdf7983744a6464b3e95b7308329056112a6a50ded",
+    "policy_yaml_sha256": "a5ff484f6e109412a148fc23df67e16f4d85bbe5772ee13075c075750f505ebd"
+  },
+  "source_log_sha256": "baa81bb21a281fed0ab51caad22e71b1603ac501943cf0e7b49d024b681579fb",
+  "initial_idle_ticks": 839,
+  "steps": [
+    {
+      "command": {
+        "torso_rpy_deg": [
+          0,
+          29,
+          0
+        ],
+        "duration_s": 1
+      },
+      "observe_at": 579,
+      "idle_ticks": 1059
+    },
+    {
+      "command": {
+        "duration_s": 1.5,
+        "wait_s": 0.25,
+        "hands": {
+          "right": {
+            "frame": "O",
+            "waypoints": [
+              {
+                "pos": [
+                  0.28,
+                  -0.327,
+                  0.398
+                ],
+                "orientation": {
+                  "normal": [
+                    0,
+                    1,
+                    0
+                  ],
+                  "fingers": [
+                    0,
+                    0,
+                    -1
+                  ]
+                },
+                "t_frac": 1
+              }
+            ],
+            "grip": "open",
+            "grip_at": "end"
+          },
+          "left": {
+            "home": true
+          }
+        },
+        "pelvis_z": 0.604,
+        "torso_rpy_deg": [
+          0,
+          25,
+          0
+        ]
+      },
+      "observe_at": 0,
+      "idle_ticks": 1003
+    },
+    {
+      "command": {
+        "duration_s": 1.1,
+        "wait_s": 0.25,
+        "hands": {
+          "right": {
+            "frame": "O",
+            "waypoints": [
+              {
+                "pos": [
+                  0.275,
+                  -0.307,
+                  0.365
+                ],
+                "orientation": {
+                  "normal": [
+                    0,
+                    1,
+                    0
+                  ],
+                  "fingers": [
+                    0.91,
+                    0,
+                    -0.41
+                  ]
+                },
+                "t_frac": 1
+              }
+            ],
+            "grip": "open",
+            "grip_at": "end"
+          },
+          "left": {
+            "home": true
+          }
+        }
+      },
+      "observe_at": 296,
+      "idle_ticks": 585
+    }
+  ]
+}

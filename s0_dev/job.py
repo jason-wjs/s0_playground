@@ -51,7 +51,7 @@ class DevJob:
     closed_chain: bool
     parent_policy: dict[str, str]
     splits: dict[str, str]
-    allowed_changes: dict[str, list[float]]
+    allowed_changes: dict[str, list[float | bool | str]]
     budget: Budget
     gates: dict[str, dict[str, float]]
 
@@ -61,34 +61,21 @@ class DevJob:
         return Path(self.splits[name]) if name in self.splits else None
 
 
-TRAIN_OPTIONS = {
+BOOL_TRAIN_OPTIONS = {"dual_ref", "v_clip_raw"}
+STRING_TRAIN_OPTIONS = {"act_lag"}
+ENUM_TRAIN_OPTIONS = {"wrist_frame": {"pelvis", "world"}, "stillness_mode": {"legacy", "v2"}}
+INT_TRAIN_OPTIONS = {"iterations", "seed", "lr_decay_iters", "ckpt_every"}
+POSITIVE_TRAIN_OPTIONS = {
     "iterations",
-    "seed",
     "lr",
     "lr_decay_iters",
     "ckpt_every",
-    "rate_ref",
-    "w_action_rate",
-    "synth_ratio",
-    "w_body_scale",
-    "w_root_xy_scale",
-    "wrist_frame",
-    "wrist_kernel",
-    "wrist_std",
-    "wrist_ori_kernel",
-    "wrist_ori_std",
-    "wrist_payload",
-    "payload_p0",
-    "wrist_payload_offset",
-    "future_pad_prob",
-    "kp_perturb_pos",
-    "kp_perturb_ori",
-    "act_lag",
+    "torso_ori_std",
+    "ankle_std",
+    "ankle_ori_std",
+    "stillness_gate_m",
+    "wrist_std_mult",
 }
-STRING_TRAIN_OPTIONS = {"act_lag"}
-ENUM_TRAIN_OPTIONS = {"wrist_frame": {"pelvis", "world"}}
-INT_TRAIN_OPTIONS = {"iterations", "seed", "lr_decay_iters", "ckpt_every"}
-POSITIVE_TRAIN_OPTIONS = {"iterations", "lr", "lr_decay_iters", "ckpt_every"}
 NONPOSITIVE_TRAIN_OPTIONS = {"w_action_rate"}
 NONNEGATIVE_TRAIN_OPTIONS = {
     "rate_ref",
@@ -105,10 +92,29 @@ NONNEGATIVE_TRAIN_OPTIONS = {
     "future_pad_prob",
     "kp_perturb_pos",
     "kp_perturb_ori",
-    "act_lag",
+    "w_root_pos",
+    "w_torso_ori",
+    "w_ankle",
+    "w_ankle_ori",
+    "w_foot_slip",
+    "w_stillness",
+    "stillness_floor",
+    "stillness_world_w",
+    "v_clip",
 }
-UNIT_INTERVAL_TRAIN_OPTIONS = {"synth_ratio", "payload_p0", "future_pad_prob"}
+UNIT_INTERVAL_TRAIN_OPTIONS = {"synth_ratio", "payload_p0", "future_pad_prob", "stillness_floor"}
+TRAIN_OPTIONS = (
+    BOOL_TRAIN_OPTIONS
+    | STRING_TRAIN_OPTIONS
+    | set(ENUM_TRAIN_OPTIONS)
+    | INT_TRAIN_OPTIONS
+    | POSITIVE_TRAIN_OPTIONS
+    | NONPOSITIVE_TRAIN_OPTIONS
+    | NONNEGATIVE_TRAIN_OPTIONS
+)
 HIGHER = {
+    "b_hold_passed_count",
+    "b_hold_pass_rate_pct",
     "mean_completion_pct",
     "lafan1_completion_pct",
     "agent_synth_completion_pct",
@@ -119,6 +125,11 @@ HIGHER = {
     "paired_delta_obj_vs_bare_arrival_25mm_pp",
 }
 LOWER = {
+    "b_hold_max_palm_p2p_mm",
+    "b_hold_max_palm_ori_err_deg",
+    "b_hold_t4_resume_palm_err_mm",
+    "b_hold_t4_resume_pelvis_err_mm",
+    "b_hold_max_drift_palm_mm",
     "action_rate_rms",
     "hf_action_energy_pct",
     "mean_body_pos_err_mm",
@@ -189,6 +200,15 @@ def load_job(path: Path) -> DevJob:
     if not isinstance(job.allowed_changes, dict) or job.allowed_changes.keys() - TRAIN_OPTIONS:
         raise ValueError("Unknown allowed_changes")
     for name, bounds in job.allowed_changes.items():
+        if name in BOOL_TRAIN_OPTIONS:
+            if (
+                not isinstance(bounds, list)
+                or not bounds
+                or not all(type(v) is bool for v in bounds)
+                or len(set(bounds)) != len(bounds)
+            ):
+                raise ValueError(f"Expected a nonempty subset of [false, true] for {name}")
+            continue
         if name in ENUM_TRAIN_OPTIONS:
             choices = ENUM_TRAIN_OPTIONS[name]
             if not isinstance(bounds, list) or not bounds or not all(isinstance(v, str) and v in choices for v in bounds):

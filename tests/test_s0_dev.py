@@ -865,3 +865,219 @@ def test_parse_manifest_dev_heldout_isolation_and_reserved_meta_keys(tmp_path):
     dump(ed_m, {"dev": [str(dev_clip)], "heldout_extra_dirs": [str(ho_extra_dir)]})
     dev_entries = parse_manifest(ed_m, split="dev")
     assert [e["path"] for e in dev_entries] == [str(dev_clip.resolve())]
+
+
+@pytest.fixture
+def g1_job(tmp_path):
+    source = setup_job(tmp_path, "unitree_g1")
+    raw = json.loads(source.read_text())
+    raw.update(robot="unitree_g1", gates={"targets": {"b_hold_passed_count": 1}})
+    return dump(source, raw)
+
+
+def test_g1_train_flags_and_bounds(g1_job, tmp_path):
+    raw = json.loads(g1_job.read_text())
+    weights = (
+        "w_root_pos",
+        "w_torso_ori",
+        "w_ankle",
+        "w_ankle_ori",
+        "w_foot_slip",
+        "w_stillness",
+        "stillness_world_w",
+        "v_clip",
+    )
+    scales = ("torso_ori_std", "ankle_std", "ankle_ori_std", "stillness_gate_m", "wrist_std_mult")
+    bounds = {
+        **{k: [0, 2] for k in weights},
+        **{k: [0.01, 1] for k in scales},
+        "stillness_floor": [0, 1],
+        "stillness_mode": ["v2"],
+        "dual_ref": [False, True],
+        "v_clip_raw": [False],
+    }
+    raw["allowed_changes"] = bounds
+    job = load_job(dump(g1_job, raw))
+    changes = dict.fromkeys((*weights, *scales, "stillness_floor"), 0.2)
+    argv = runner.build_commands(
+        job, tmp_path, "train", changes=dict(changes, dual_ref=True, v_clip_raw=False, stillness_mode="v2")
+    )[0]
+    assert "--dual_ref" in argv and "--no-v_clip_raw" in argv
+    assert argv[argv.index("--stillness_mode") + 1] == "v2"
+    for key in changes:
+        assert argv[argv.index("--" + key) + 1] == "0.2"
+    assert "--dual_ref" not in runner.build_commands(job, tmp_path, "train", changes={"dual_ref": False})[0]
+    for change in ({"dual_ref": 1}, {"v_clip_raw": True}, {"stillness_mode": "legacy"}, {"w_ankle": 3}):
+        with pytest.raises(ValueError):
+            runner.build_commands(job, tmp_path, "train", changes=change)
+    for invalid in (
+        {"dual_ref": [0, 1]},
+        {"v_clip_raw": []},
+        {"stillness_mode": ["v3"]},
+        {"stillness_floor": [0, 1.1]},
+        {"stillness_gate_m": [0, 1]},
+        {"w_stillness": [-1, 0]},
+    ):
+        with pytest.raises(ValueError):
+            load_job(dump(g1_job, raw | {"allowed_changes": invalid}))
+
+
+@pytest.fixture
+def hold_run(g1_job, tmp_path, monkeypatch):
+    from s0_dev.job import sha256
+
+    directory = preflight(g1_job, tmp_path / "run")
+    job = frozen_job(directory)
+    candidate = tmp_path / "candidate.yaml"
+    candidate.write_text(yaml.safe_dump({"robot": job.robot, "model_path": "candidate.onnx"}))
+    candidate.with_suffix(".onnx").write_bytes(b"candidate")
+
+    def execute(argv, log, timeout, *, on_spawn):
+        from itertools import product
+
+        from s0_dev.compare import (
+            B_HOLD_FAST_SCENARIOS,
+            B_HOLD_FULL_CONDITIONS,
+            B_HOLD_FULL_SCENARIOS,
+            B_HOLD_PATHS,
+        )
+
+        assert "scripts/eval_b_hold.py" in argv
+        policy = Path(argv[argv.index("--policy-yaml") + 1])
+        output = Path(argv[argv.index("--output") + 1])
+        suite_mode = argv[argv.index("--mode") + 1]
+        output.parent.mkdir(exist_ok=True)
+        passed = policy == candidate
+        scenarios = B_HOLD_FULL_SCENARIOS if suite_mode == "full" else B_HOLD_FAST_SCENARIOS
+        conditions = B_HOLD_FULL_CONDITIONS if suite_mode == "full" else ("dex3_1",)
+        seeds = (0, 1, 2) if suite_mode == "full" else (0,)
+        cases = []
+        for scenario, condition, hold_path, seed in product(scenarios, conditions, B_HOLD_PATHS, seeds):
+            is_fail = (not passed) and scenario == "t4_full_t10_crouch_15s"
+            ok = not is_fail
+            cases.append(
+                {
+                    "scenario": scenario,
+                    "condition": condition,
+                    "hold_path": hold_path,
+                    "seed": seed,
+                    "passed": ok,
+                    "gates": {"resume_1s_ok": ok, "all_passed": ok},
+                    "tail5s_palm_p2p_mm": 2 if ok else 5,
+                    "final_palm_ori_err_deg": 1.5,
+                    "drift_palm_mm": 6 if hold_path == "hw_timeout_hold" else 4,
+                    "resume_1s_palm_err_mm": None if scenario == "init_26s" else (10 if ok else 55),
+                    "resume_1s_pelvis_err_mm": None if scenario == "init_26s" else 18,
+                }
+            )
+        passed_count = sum(c["passed"] for c in cases)
+        dump(
+            output,
+            {
+                "suite": "B-Hold",
+                "robot": job.robot,
+                "mode": suite_mode,
+                "online_com_guard": "--online-com-guard" in argv,
+                "policy_yaml": str(policy),
+                "policy_yaml_sha256": sha256(policy),
+                "policy_sha256": sha256(policy.with_suffix(".onnx")),
+                "cases": cases,
+                "passed_count": passed_count,
+                "cases_all_passed": passed_count == len(cases),
+                "latency_skipped": False,
+                "latency": {
+                    "n": 1000,
+                    "mean_ms": 2.0,
+                    "p50_ms": 1.8,
+                    "p95_ms": 3.5,
+                    "p99_ms": 4.2,
+                    "passed_p95_lt_10ms": True,
+                    "passed_p99_lt_20ms": True,
+                },
+                "all_passed": passed_count == len(cases),
+            },
+        )
+        return 0 if passed_count == len(cases) else 1
+
+    monkeypatch.setattr(runner, "_execute", execute)
+    return directory, job, candidate
+
+
+def test_b_hold_gate_failure_is_evidence_and_final_runs_both(hold_run):
+    directory, job, candidate = hold_run
+    kwargs = {"hypothesis": "reduce resume lag", "primary_change": "policy", "online_com_guard": True}
+    assert runner.run_trial(directory, "parent", "eval_b_hold", **kwargs) == 1
+    assert reconstruct(directory).baseline == {
+        "b_hold_passed_count": 6,
+        "b_hold_pass_rate_pct": 75.0,
+        "b_hold_max_palm_p2p_mm": 5,
+        "b_hold_max_palm_ori_err_deg": 1.5,
+        "b_hold_max_drift_palm_mm": 6,
+        "b_hold_t4_resume_palm_err_mm": 55,
+        "b_hold_t4_resume_pelvis_err_mm": 18,
+    }
+    assert runner.run_trial(directory, "cand", "eval_b_hold", policy=candidate, **kwargs) == 0
+    report = compare_trials(directory, "cand", "parent", False)
+    assert report["verdict"] == "PASS"
+    assert report["improvements"]["b_hold_pass_rate_pct"] == 25.0
+    assert report["improvements"]["b_hold_max_palm_p2p_mm"] == 3
+    assert report["improvements"]["b_hold_t4_resume_palm_err_mm"] == 45
+    assert runner.run_trial(directory, "final", "eval_b_hold", mode="final", policy=candidate, **kwargs) == 1
+    assert compare_trials(directory, "final", None, True)["verdict"] == "PASS"
+    for name, mode in (("parent", "fast"), ("final/parent", "full"), ("final/candidate", "full")):
+        data = json.loads((directory / "trials" / name / "b_hold.json").read_text())
+        assert data["mode"] == mode and data["online_com_guard"]
+    with pytest.raises(ValueError):
+        runner.build_commands(job, directory, "eval_b_hold", mode="final", policy=candidate, b_hold_mode="fast")
+    with pytest.raises(ValueError):
+        runner.build_commands(job, directory, "eval_5d", online_com_guard=True)
+
+
+def test_b_hold_invalid_exit_or_artifact_is_insufficient(hold_run):
+    from s0_dev.cli import _evidence
+    from s0_dev.job import sha256
+
+    directory, job, candidate = hold_run
+    runner.run_trial(directory, "base", "eval_b_hold", hypothesis="check", primary_change="baseline")
+    base = directory / "trials/base"
+    trial_path, path = base / "trial.json", base / "b_hold.json"
+    trial, report = json.loads(trial_path.read_text()), json.loads(path.read_text())
+
+    def rejected():
+        with pytest.raises(ValueError):
+            _evidence(job, base, "dev", "parent")
+
+    for command in ("eval_5d", "eval_dex", "train", "export_onnx"):
+        dump(trial_path, trial | {"command": command})
+        rejected()
+    for code in (0, 2, -9, None):
+        dump(trial_path, trial | {"exit_code": code, "exit_codes": [code]})
+        rejected()
+    dump(trial_path, trial)
+    path.write_text("{}")
+    rejected()
+    for change in (
+        {"suite": "other"},
+        {"cases": []},
+        {"cases": report["cases"][:-1], "passed_count": report["passed_count"] - 1},
+        {"latency_skipped": True},
+        {"latency": None},
+        {"policy_sha256": "bad"},
+        {"policy_yaml_sha256": "bad"},
+    ):
+        dump(path, report | change)
+        dump(trial_path, trial | {"artifact_hashes": {path.name: sha256(path)}})
+        rejected()
+    # A process crashing with exit code 1 after writing an all_passed=True report must be rejected.
+    runner.run_trial(directory, "cand", "eval_b_hold", policy=candidate, hypothesis="ok", primary_change="policy")
+    cand_dir = directory / "trials/cand"
+    cand_trial = json.loads((cand_dir / "trial.json").read_text())
+    dump(cand_dir / "trial.json", cand_trial | {"exit_code": 1, "exit_codes": [1]})
+    with pytest.raises(ValueError):
+        _evidence(job, cand_dir, "dev", "candidate")
+    dump(trial_path, trial)
+    path.write_text("{")
+    dump(trial_path, trial | {"artifact_hashes": {path.name: sha256(path)}})
+    rejected()
+    path.unlink()
+    rejected()

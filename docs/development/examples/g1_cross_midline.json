@@ -1,0 +1,268 @@
+{
+  "schema": "s0.motion_probe.v1",
+  "split": "dev",
+  "control_hz": 50,
+  "clock": "unpaused",
+  "robot": "unitree_g1",
+  "hand": "dex3_1",
+  "seed": 0,
+  "stack_lock": {
+    "stack_id": "web_g1_v5_dex3",
+    "policy_onnx_sha256": "5a0a7fcd6458d8f01e72eebdf7983744a6464b3e95b7308329056112a6a50ded",
+    "policy_yaml_sha256": "a5ff484f6e109412a148fc23df67e16f4d85bbe5772ee13075c075750f505ebd"
+  },
+  "source_log_sha256": "78ed5b7db412315a5366e5fb29eff7bdfe24c066eb755aa9ac4b4c4128587a78",
+  "initial_idle_ticks": 874,
+  "steps": [
+    {
+      "command": {
+        "torso_rpy_deg": [
+          0,
+          29,
+          0
+        ],
+        "pelvis_z": 0.59,
+        "duration_s": 1.6
+      },
+      "observe_at": 720,
+      "idle_ticks": 935
+    },
+    {
+      "command": {
+        "duration_s": 1.5,
+        "hands": {
+          "right": {
+            "frame": "O",
+            "waypoints": [
+              {
+                "pos": [
+                  0.307,
+                  -0.322,
+                  0.38
+                ],
+                "orientation": {
+                  "normal": [
+                    0,
+                    1,
+                    0
+                  ],
+                  "fingers": [
+                    0.64,
+                    0,
+                    -0.77
+                  ]
+                },
+                "t_frac": 1
+              }
+            ],
+            "grip": "open",
+            "grip_at": "end"
+          },
+          "left": {
+            "home": true
+          }
+        },
+        "pelvis_z": 0.542,
+        "torso_rpy_deg": [
+          14,
+          29,
+          0
+        ],
+        "wait_s": 0.4
+      },
+      "observe_at": 0,
+      "idle_ticks": 391
+    },
+    {
+      "command": {
+        "duration_s": 0.85,
+        "hands": {
+          "right": {
+            "frame": "O",
+            "waypoints": [
+              {
+                "pos": [
+                  0.355,
+                  -0.201,
+                  0.357
+                ],
+                "orientation": {
+                  "normal": [
+                    0,
+                    1,
+                    0
+                  ],
+                  "fingers": [
+                    0.86,
+                    0,
+                    -0.51
+                  ]
+                },
+                "t_frac": 1
+              }
+            ],
+            "grip": "power",
+            "grip_at": "end"
+          },
+          "left": {
+            "home": true
+          }
+        },
+        "wait_s": 0.45
+      },
+      "observe_at": 0,
+      "idle_ticks": 180
+    },
+    {
+      "command": {
+        "duration_s": 1.3,
+        "hands": {
+          "right": {
+            "frame": "O",
+            "waypoints": [
+              {
+                "pos": [
+                  0.36,
+                  -0.22,
+                  0.63
+                ],
+                "orientation": {
+                  "normal": [
+                    0,
+                    1,
+                    0
+                  ],
+                  "fingers": [
+                    0.86,
+                    0,
+                    -0.51
+                  ]
+                },
+                "t_frac": 1
+              }
+            ],
+            "grip": "power",
+            "grip_at": "end"
+          },
+          "left": {
+            "home": true
+          }
+        },
+        "pelvis_z": 0.73,
+        "torso_rpy_deg": [
+          4,
+          17,
+          0
+        ]
+      },
+      "observe_at": 0,
+      "idle_ticks": 227
+    },
+    {
+      "command": {
+        "duration_s": 1.35,
+        "hands": {
+          "right": {
+            "frame": "O",
+            "waypoints": [
+              {
+                "pos": [
+                  0.4,
+                  -0.175,
+                  1.01
+                ],
+                "orientation": "inward",
+                "t_frac": 1
+              }
+            ],
+            "grip": "power",
+            "grip_at": "end"
+          },
+          "left": {
+            "home": true
+          }
+        },
+        "pelvis_z": 0.79,
+        "torso_rpy_deg": [
+          0,
+          10,
+          0
+        ]
+      },
+      "observe_at": 0,
+      "idle_ticks": 439
+    },
+    {
+      "command": {
+        "duration_s": 1.45,
+        "hands": {
+          "right": {
+            "frame": "O",
+            "waypoints": [
+              {
+                "pos": [
+                  0.42,
+                  0.124,
+                  0.95
+                ],
+                "orientation": "inward",
+                "t_frac": 1
+              }
+            ],
+            "grip": "power",
+            "grip_at": "end"
+          },
+          "left": {
+            "home": true
+          }
+        },
+        "torso_rpy_deg": [
+          0,
+          13,
+          24
+        ]
+      },
+      "observe_at": 0,
+      "idle_ticks": 502
+    }
+  ],
+  "grip_events": [
+    {
+      "tick": 2419,
+      "side": "right",
+      "grip": "power"
+    }
+  ],
+  "eval_slices": [
+    {
+      "start_tick": 874,
+      "end_tick": 955,
+      "idle_ticks": 935
+    },
+    {
+      "start_tick": 1890,
+      "end_tick": 1986,
+      "idle_ticks": 391
+    },
+    {
+      "start_tick": 2377,
+      "end_tick": 2442,
+      "idle_ticks": 180
+    },
+    {
+      "start_tick": 2622,
+      "end_tick": 2688,
+      "idle_ticks": 227
+    },
+    {
+      "start_tick": 2915,
+      "end_tick": 2984,
+      "idle_ticks": 439
+    },
+    {
+      "start_tick": 3423,
+      "end_tick": 3496,
+      "idle_ticks": 502
+    }
+  ]
+}

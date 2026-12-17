@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from .compare import compare, write_report
+from .compare import _b_hold, compare, write_report
 from .job import frozen_job, preflight, safe_id, sha256
 from .ledger import append_event, handoff, locked
 from .runner import COMMANDS, run_trial
@@ -16,7 +16,9 @@ from .runner import COMMANDS, run_trial
 
 def _evidence(job, directory, mode, role):
     trial = json.loads((directory / "trial.json").read_text())
-    if trial.get("exit_code") != 0 or trial["mode"] != mode:
+    is_hold = trial["command"] == "eval_b_hold"
+    allowed_codes = (0, 1) if is_hold else (0,)
+    if type(trial.get("exit_code")) is not int or trial["exit_code"] not in allowed_codes or trial["mode"] != mode:
         raise ValueError(f"Unsuccessful trial or wrong mode: {directory.name}")
     if not trial["command"].startswith("eval_"):
         raise ValueError("Expected an evaluation trial")
@@ -26,7 +28,28 @@ def _evidence(job, directory, mode, role):
         if sha256(Path(path)) != digest:
             raise ValueError(f"Changed deployment input: {path}")
     prefix = role + "/" if mode == "final" else ""
-    evidence = {}
+    evidence = {"candidate_bundle": set(trial["input_hashes"])} if role == "candidate" else {}
+    if is_hold:
+        name = prefix + "b_hold.json"
+        path = directory / name
+        if not path.is_file() or sha256(path) != trial.get("artifact_hashes", {}).get(name):
+            raise ValueError(f"Missing or changed report: {path}")
+        inputs = None if mode == "final" and role == "parent" else trial["input_hashes"]
+        exit_codes = trial.get("exit_codes")
+        if mode == "final":
+            if not isinstance(exit_codes, list) or len(exit_codes) != 2:
+                raise ValueError("Missing per-subprocess B-Hold exit codes")
+            sub_code = exit_codes[0 if role == "parent" else 1]
+        else:
+            sub_code = exit_codes[0] if isinstance(exit_codes, list) and exit_codes else trial.get("exit_code")
+        try:
+            _, _, all_passed = _b_hold(job, json.loads(path.read_text()), mode, role == "parent", inputs)
+        except (KeyError, TypeError, OSError, yaml.YAMLError) as exc:
+            raise ValueError(f"Invalid B-Hold report: {exc}") from exc
+        expected_code = 0 if all_passed else 1
+        if type(sub_code) is not int or sub_code != expected_code:
+            raise ValueError(f"B-Hold exit code {sub_code!r} disagrees with all_passed={all_passed}")
+        return {**evidence, f"{role}_b_hold": path}
     for kind, name in (("5d", "benchmark.json"), ("dex", "dex.json")):
         path = directory / (prefix + name)
         digest = trial["artifact_hashes"].get(prefix + name)
@@ -35,8 +58,6 @@ def _evidence(job, directory, mode, role):
             if sha256(path) != digest:
                 raise ValueError(f"Changed report: {path}")
             evidence[f"{role}_{kind}"] = path
-    if role == "candidate":
-        evidence["candidate_bundle"] = set(trial["input_hashes"].keys())
     return evidence
 
 
@@ -80,6 +101,10 @@ def main():
     probe.add_argument("--policy", type=Path, required=True)
     probe.add_argument("--legacy-dex3", action="store_true", help="use the original Web hand profile")
     probe.add_argument("--candidate", action="store_true", help="allow a different policy than the source")
+    probe.add_argument("--condition", choices=("dex3_1", "none", "dex3_1_load05kg"), default="dex3_1")
+    probe.add_argument("--no-drift-feedback", action="store_true")
+    probe.add_argument("--fixed-ref-npz", type=Path, help="replay recorded sparse5 references instead of DSL")
+    probe.add_argument("--out", type=Path, help="also save the JSON report")
     check = sub.add_parser("preflight", help="validate inputs and freeze job.yaml")
     check.add_argument("job", type=Path)
     check.add_argument("--run-dir", type=Path)
@@ -103,6 +128,8 @@ def main():
     run.add_argument("--gpus", type=int, default=1)
     run.add_argument("--fast-proxy", action="store_true")
     run.add_argument("--with-dex", action="store_true", help="also run Dex in this eval_5d trial")
+    run.add_argument("--b-hold-mode", choices=("fast", "full"), help="default fast in dev, full in final")
+    run.add_argument("--online-com-guard", action="store_true")
     comp.add_argument("--final", action="store_true")
     args = vars(parser.parse_args())
     action = args.pop("action")
@@ -110,8 +137,13 @@ def main():
         if action == "probe":
             from .probe import probe as run_probe
 
+            out = args.pop("out")
             report = run_probe(**args)
-            print(json.dumps(report, indent=2, allow_nan=False))
+            data = json.dumps(report, indent=2, allow_nan=False)
+            if out:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(data + "\n")
+            print(data)
             return 0 if report["status"] == "completed" else 1
         if action == "preflight":
             directory = preflight(args["job"], args["run_dir"])

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .compare import baseline_metrics
 from .job import (
+    BOOL_TRAIN_OPTIONS,
     ENUM_TRAIN_OPTIONS,
     INT_TRAIN_OPTIONS,
     DevJob,
@@ -23,7 +24,7 @@ from .job import (
 )
 from .ledger import State, append_event, handoff, locked, reconstruct
 
-COMMANDS = ("train", "export_onnx", "eval_5d", "eval_dex")
+COMMANDS = ("train", "export_onnx", "eval_5d", "eval_dex", "eval_b_hold")
 HANDS = {"agibot_a3": "omnihand_std", "unitree_h2": "inspire_rh56", "unitree_g1": "dex3_1"}
 
 
@@ -41,10 +42,15 @@ def guard(job: DevJob, state: State, command: str, mode: str, argv: list[str]) -
         ):
             raise ValueError("Training budget exhausted")
     if mode == "final":
-        if command not in ("eval_5d", "eval_dex") or "--fast-proxy" in argv:
+        if not command.startswith("eval_") or "--fast-proxy" in argv:
             raise ValueError("Final requires full evaluation without --fast-proxy")
         if state.final_evals_used >= job.budget.max_final_evaluations:
             raise ValueError("Final evaluation budget exhausted")
+    if command == "eval_b_hold":
+        if job.robot != "unitree_g1" or job.closed_chain:
+            raise ValueError("B-Hold requires open-chain unitree_g1")
+        if mode == "final" and "full" not in argv:
+            raise ValueError("Final B-Hold requires full mode")
     if command in ("eval_5d", "eval_dex"):
         if ("--closed-chain" in argv) != job.closed_chain or (
             job.robot == "agibot_a3" and "--closed-chain" not in argv
@@ -97,6 +103,14 @@ def _train(job, directory, checkpoint, resume, changes, *, gpus=1, motion_cache=
         if name not in job.allowed_changes:
             raise ValueError(f"Unapproved change: {name}")
         bounds = job.allowed_changes[name]
+        if name in BOOL_TRAIN_OPTIONS:
+            if type(value) is not bool or value not in bounds:
+                raise ValueError(f"{name} requires an approved boolean")
+            if value:
+                argv.append(f"--{name}")
+            elif name == "v_clip_raw":
+                argv.append("--no-v_clip_raw")
+            continue
         if name in ENUM_TRAIN_OPTIONS:
             if not isinstance(value, str) or value not in bounds:
                 raise ValueError(f"{name} {value!r} not in approved choices {bounds}")
@@ -133,11 +147,15 @@ def build_commands(
     changes=None,
     fast_proxy=False,
     with_dex=False,
+    b_hold_mode=None,
+    online_com_guard=False,
     gpus=1,
     motion_cache=None,
 ):
     if command not in COMMANDS or ((fast_proxy or with_dex) and command != "eval_5d"):
         raise ValueError("Invalid command or evaluation flags")
+    if command != "eval_b_hold" and (b_hold_mode is not None or online_com_guard):
+        raise ValueError("--b-hold-mode and --online-com-guard require eval_b_hold")
     if (changes or resume or motion_cache) and command != "train":
         raise ValueError("--set, --resume and --motion-cache are training options")
     if (policy and command in ("train", "export_onnx")) or (checkpoint and command.startswith("eval_")):
@@ -178,6 +196,26 @@ def build_commands(
         bundles = [(parent, directory / "parent"), (candidate, directory / "candidate")]
     commands = []
     for bundle, output in bundles:
+        if command == "eval_b_hold":
+            suite_mode = b_hold_mode or ("full" if mode == "final" else "fast")
+            if job.robot != "unitree_g1" or job.closed_chain or suite_mode not in ("fast", "full"):
+                raise ValueError("B-Hold requires open-chain unitree_g1 and fast or full mode")
+            if mode == "final" and suite_mode != "full":
+                raise ValueError("Final B-Hold requires full mode")
+            args = [
+                sys.executable,
+                "scripts/eval_b_hold.py",
+                *common,
+                "--policy-yaml",
+                str(bundle),
+                "--mode",
+                suite_mode,
+                "--output",
+                str(output / "b_hold.json"),
+            ]
+            if online_com_guard:
+                args.append("--online-com-guard")
+            commands.append(args)
         if command == "eval_5d":
             args = [
                 sys.executable,
@@ -227,7 +265,7 @@ def _execute(argv, log, timeout, *, on_spawn=None):
     env.setdefault("PM_COMPACT_MOTION", "1")
     env.setdefault("PM_LAZY_FK", "1")
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    if any("eval_benchmark.py" in a or "suite_dex_baseline.py" in a for a in argv):
+    if any(Path(a).name in ("eval_benchmark.py", "suite_dex_baseline.py", "eval_b_hold.py") for a in argv):
         env.setdefault("OMP_NUM_THREADS", "1")
         env.setdefault("OPENBLAS_NUM_THREADS", "1")
     with subprocess.Popen(
@@ -304,7 +342,7 @@ def run_trial(
             "git_head": _git("rev-parse", "HEAD"),
             "git_dirty": bool(_git("status", "--porcelain")),
         }
-        manifest = job.manifest(mode, synth=True) if command.startswith("eval_") else None
+        manifest = job.manifest(mode, synth=True) if command in ("eval_5d", "eval_dex") else None
         if manifest:
             _, rows = manifest_records(manifest, role="dev" if mode == "dev" else "heldout")
             if not all(Path(row["path"]).is_file() for row in rows):
@@ -326,8 +364,10 @@ def run_trial(
         )
     started = time.monotonic()
     code = None
+    exit_codes = []
     try:
         with (directory / "output.log").open("wb") as log:
+            gate_failure = False
             for argv in commands:
                 code = None
                 code = _execute(
@@ -342,14 +382,29 @@ def run_trial(
                         hostname=socket.gethostname(),
                     ),
                 )
+                exit_codes.append(code)
+                if command == "eval_b_hold" and code == 1:
+                    out_path = Path(argv[argv.index("--output") + 1])
+                    try:
+                        valid_gate_fail = out_path.is_file() and json.loads(out_path.read_text()).get("all_passed") is False
+                    except (OSError, ValueError):
+                        valid_gate_fail = False
+                    if valid_gate_fail:
+                        # A legitimate failed parent gate must not skip the candidate in a paired final trial.
+                        gate_failure = True
+                        continue
+                    break
                 if code:
                     break
+            if code == 0 and gate_failure:
+                code = 1
         return code
     finally:
         elapsed = time.monotonic() - started
         usage = {"wall_s": elapsed, "gpu_hours": elapsed * gpus / 3600}
         baseline = {}
-        if code == 0 and mode == "dev" and job.parent_policy["yaml_path"] in inputs:
+        completed = code == 0 or (command == "eval_b_hold" and code == 1)
+        if completed and mode == "dev" and job.parent_policy["yaml_path"] in inputs:
             try:
                 baseline = baseline_metrics(job, directory)
             except (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError, OverflowError) as exc:
@@ -360,6 +415,7 @@ def run_trial(
                 "interrupted" if code is None else "finish",
                 trial_id=trial_id,
                 exit_code=code,
+                exit_codes=exit_codes,
                 baseline=baseline,
                 **usage,
             )
@@ -369,6 +425,9 @@ def run_trial(
             if p.is_file() and p != trial_file and p.suffix in (".json", ".pt", ".yaml", ".onnx")
         }
         trial_file.write_text(
-            json.dumps({**metadata, **usage, "exit_code": code, "artifact_hashes": artifacts}, indent=2)
+            json.dumps(
+                {**metadata, **usage, "exit_code": code, "exit_codes": exit_codes, "artifact_hashes": artifacts},
+                indent=2,
+            )
         )
         handoff(run_dir, job)
