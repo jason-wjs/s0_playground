@@ -75,6 +75,11 @@ def compare_trials(run_dir, trial_id, parent_trial, final):
 def main():
     parser = argparse.ArgumentParser(prog="s0-dev", description="Freeze, run and compare local development trials.")
     sub = parser.add_subparsers(dest="action", required=True)
+    probe = sub.add_parser("probe", help="diagnose a G1 dev motion in the empty sandbox")
+    probe.add_argument("case_path", type=Path)
+    probe.add_argument("--policy", type=Path, required=True)
+    probe.add_argument("--legacy-dex3", action="store_true", help="use the original Web hand profile")
+    probe.add_argument("--candidate", action="store_true", help="allow a different policy than the source")
     check = sub.add_parser("preflight", help="validate inputs and freeze job.yaml")
     check.add_argument("job", type=Path)
     check.add_argument("--run-dir", type=Path)
@@ -102,6 +107,12 @@ def main():
     args = vars(parser.parse_args())
     action = args.pop("action")
     try:
+        if action == "probe":
+            from .probe import probe as run_probe
+
+            report = run_probe(**args)
+            print(json.dumps(report, indent=2, allow_nan=False))
+            return 0 if report["status"] == "completed" else 1
         if action == "preflight":
             directory = preflight(args["job"], args["run_dir"])
             handoff(directory, frozen_job(directory, verify_inputs=False))

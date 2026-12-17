@@ -2,6 +2,43 @@
 
 Use one job per approved question on one host. A diagnosis ends with a reproducible failure, exclusions and the cheapest discriminating experiment. An optimization ends with a locked candidate or a decision to retain the parent. Neither grants hardware or publication approval.
 
+## Reproduce a G1 control failure
+
+Use a [development motion probe](examples/g1_crouch.json) before starting a training job.
+This example replays the accepted commands through the first oscillating hold of a Web floor pickup.
+Run from the repository root with a local G1 v5 bundle.
+
+```bash
+uv run s0-dev probe docs/development/examples/g1_crouch.json \
+  --policy outputs/deploy/unitree_g1_s2_v5/policy_s2.yaml --legacy-dex3
+```
+
+The original Web hand profile exhibits about 6.2 mm of palm motion at 5 Hz on step 3.
+Omit `--legacy-dex3` to check the current grasp pocket. It rejects step 2 at the reach limit.
+For a separate counterfactual, change only the step 2 right waypoint X from 0.30 to 0.28 m in a copy.
+Keep rejected commands and falls in the denominator.
+
+**Exchange with humanoid-robot-dev.** HRD owns native resets, object contacts, task replay and data admission.
+S0 reissues the supplied commands from a fresh G1 Dex3 reset in an empty Web sandbox. The command compiler
+uses the evolving measured pose, so compiled references and execution lengths can differ between policies.
+This diagnostic cannot establish task success, reconstruct contacts or qualify a policy for release.
+
+- Export only development data. Use `schema=s0.motion_probe.v1`, `split=dev`, `robot=unitree_g1`,
+  `hand=dex3_1`, `control_hz=50`, `clock` (`paused` or `unpaused`), integer `seed` and a source
+  `stack_lock` with `stack_id`, `policy_onnx_sha256` and `policy_yaml_sha256`. Keep the full native lock
+  upstream. Use `--candidate` only for a deliberate bundle change. Compare the case hash, hand profile,
+  runtime file digests and simulator versions before attributing a change to weights.
+- Each step contains the original DSL `command` and `idle_ticks` **after** execution. Count physics control
+  ticks from telemetry. Keep explicit `wait_s` inside the command. The runner disables the wall clock and
+  advances each idle tick explicitly. Paused cases require zero idle ticks.
+- Optional `initial_idle_ticks` defaults to zero. Optional `observe_at` counts idle ticks from the start of
+  the **preceding** gap until capture of the observation frame, defaulting to dispatch time. Supply the
+  prefix from reset. A probe cannot reference observations from before the preceding command.
+- JSON output includes end-of-command position errors. For holds of at least 150 ticks, `tail_3s` measures
+  the largest single-axis excursion of either palm and the dominant non-DC frequency on that axis.
+  A frequency alone cannot establish oscillation. Exit 0 means completed, 1 means interrupted or rejected,
+  and 2 indicates a CLI or input error. The formal B-Hold gates remain separate.
+
 ## Freeze the question
 
 Start from [A3](examples/a3_s2_v4_job.yaml) or [H2](examples/h2_s2_v4_job.yaml). Copy it locally and replace example paths and proposed thresholds before approval. Run from the repository root. Job paths resolve from the working directory, clip paths from the manifest directory or its `data_root`. Supply the actual parent YAML and matching ONNX. Training from weights also needs a trusted `.pt`.
