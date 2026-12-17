@@ -108,7 +108,7 @@ class TrackingSim:
     def __init__(self, sim_cfg: SimulationCfg, num_envs: int, robot: RobotSpec, motion: MotionLib, mdp: MDP,
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, div_k: int = 0,
-                 div_tau: float = 0.5, synth_ratio: float = 0.0):  # fmt: skip
+                 div_tau: float = 0.5, synth_ratio: float = 0.0, aux_dr: bool = False):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
@@ -117,7 +117,7 @@ class TrackingSim:
         self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
         self.scene.initialize(mj_model=self.sim.mj_model, model=self.sim.model, data=self.sim.data)
         self.robot = self.scene["robot"]
-        assert list(self.robot.joint_names) == list(robot.joint_names), self.robot.joint_names
+        assert list(self.robot.joint_names) == list(robot.joint_names + robot.auxiliary_joint_names), self.robot.joint_names
         self.N = num_envs
         self.J = robot.num_joints
         self.spec = robot
@@ -127,7 +127,18 @@ class TrackingSim:
         self.max_episode_steps = max_episode_steps if not eval_mode else 10**9
         self.reset_noise = reset_noise and not eval_mode
         dev = self.device
-        self.default_q = self.robot.data.default_joint_pos[0].clone()
+        self.pol_idx = slice(0, self.J)
+        self.aux_idx = slice(self.J, self.robot.num_joints)
+        self.default_q = self.robot.data.default_joint_pos[0, self.pol_idx].clone()
+        self.aux_dr = aux_dr and bool(robot.auxiliary_joint_names)
+        if robot.auxiliary_joint_names:
+            self.aux_default = self.robot.data.default_joint_pos[:, self.aux_idx].clone()
+            self.aux_target = self.aux_default.clone()
+            self.aux_goal = self.aux_default.clone()
+            self.aux_start = self.aux_default.clone()
+            self.aux_elapsed = torch.zeros(self.N, 1, device=dev)
+            self.aux_hold = torch.zeros(self.N, 1, device=dev)
+            self.aux_lo, self.aux_hi = self.robot.data.joint_pos_limits[:, self.aux_idx].unbind(-1)
         self.alpha = torch.tensor(robot.action_scale_list(), device=dev)
 
         # ---- sim context xi (layout in partymimic.dr; paper setup: friction, joint offsets, com offset) ----
@@ -235,7 +246,7 @@ class TrackingSim:
         # free joint velocity: world-frame linear velocity of the root origin, angular velocity in the root frame
         w = (R @ root_v[:, 3:6].unsqueeze(-1)).squeeze(-1)
         d = self.robot.data
-        return (p, R, root_v[:, :3].clone(), w, d.joint_pos.clone(), d.joint_vel.clone())
+        return (p, R, root_v[:, :3].clone(), w, d.joint_pos[:, self.pol_idx].clone(), d.joint_vel[:, self.pol_idx].clone())
 
     # ------------------------------------------------------------------ reset
     def sample_frames(self, n: int, gate: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
@@ -315,6 +326,14 @@ class TrackingSim:
         pose = torch.cat((p + self.scene.env_origins[env_ids], mat_to_quat(R)), -1)
         self.robot.write_root_link_pose_to_sim(pose, env_ids=env_ids)
         self.robot.write_root_link_velocity_to_sim(torch.cat((v, w), -1), env_ids=env_ids)
+        if self.spec.auxiliary_joint_names:
+            neutral = self.aux_default[env_ids]
+            for t in (self.aux_start, self.aux_target, self.aux_goal):
+                t[env_ids] = neutral
+            self.aux_elapsed.index_fill_(0, env_ids, 0)
+            self.aux_hold.index_fill_(0, env_ids, 0)
+            q = torch.cat((q, neutral), -1)
+            qd = torch.cat((qd, torch.zeros_like(neutral)), -1)
         self.robot.write_joint_position_to_sim(q, env_ids=env_ids)
         self.robot.write_joint_velocity_to_sim(qd, env_ids=env_ids)
         self.robot.set_joint_position_target(q, env_ids=env_ids)
@@ -390,6 +409,13 @@ class TrackingSim:
         pose = torch.cat((p + self.scene.env_origins, mat_to_quat(R)), -1)
         qpos[:, qa] = torch.where(d1, pose, qpos[:, qa])
         qvel[:, va] = torch.where(d1, torch.cat((v, quat_apply_inverse(pose[:, 3:7], w)), -1), qvel[:, va])
+        if self.spec.auxiliary_joint_names:
+            for t in (self.aux_start, self.aux_target, self.aux_goal):
+                t.copy_(torch.where(d1, self.aux_default, t))
+            self.aux_elapsed.masked_fill_(d1, 0)
+            self.aux_hold.masked_fill_(d1, 0)
+            q = torch.cat((q, self.aux_default), -1)
+            qd = torch.cat((qd, torch.zeros_like(self.aux_default)), -1)
         qpos[:, idx.joint_q_adr] = torch.where(d1, q, qpos[:, idx.joint_q_adr])
         qvel[:, idx.joint_v_adr] = torch.where(d1, qd, qvel[:, idx.joint_v_adr])
         ed.joint_pos_target.copy_(torch.where(d1, q, ed.joint_pos_target))
@@ -505,6 +531,22 @@ class TrackingSim:
             return out
         return self.step_tail(out)
 
+    def _advance_auxiliary(self):
+        # Fixed-size, in-place state for CUDA graph replay. Hold time starts on arrival.
+        choose = self.aux_hold <= 0
+        goal = self.aux_lo + torch.rand_like(self.aux_goal) * (self.aux_hi - self.aux_lo)
+        self.aux_goal.copy_(torch.where(choose, goal, self.aux_goal))
+        self.aux_start.copy_(torch.where(choose, self.aux_target, self.aux_start))
+        self.aux_elapsed.copy_(torch.where(choose, 0.0, self.aux_elapsed) + CONTROL_DT)
+        # Cubic smoothstep has peak slope 1.5. Use one duration for both axes.
+        travel = (self.aux_goal - self.aux_start).abs().amax(dim=-1, keepdim=True)
+        duration = (1.5 * travel / 3.0).clamp_min(0.15)  # max speed 3 rad/s
+        u = (self.aux_elapsed / duration).clamp_max(1.0)
+        self.aux_target.copy_(torch.lerp(self.aux_start, self.aux_goal, u.square() * (3 - 2 * u)))
+        arrived = u >= 1.0
+        hold = 0.25 + 1.25 * torch.rand_like(self.aux_hold)
+        self.aux_hold.copy_(torch.where(choose, hold, self.aux_hold - arrived * CONTROL_DT))
+
     def step_core(self, a: torch.Tensor) -> dict:
         """The step up to the episode ends: no host synchronization (pushes aside), so it can be captured in a CUDA
         graph (train.py --collect_graph). The simulator wrapper rebinds f, ep_step and a_prev."""
@@ -518,15 +560,19 @@ class TrackingSim:
         a_prev = self.a_prev.clone()
         ep_step = self.ep_step.clone()
         target = self.default_q + xi[:, 1 : 1 + self.J] + self.alpha * a
+        if self.spec.auxiliary_joint_names:
+            if self.aux_dr:
+                self._advance_auxiliary()
+            self.robot.set_joint_position_target(self.aux_target, joint_ids=self.aux_idx)
         lagged = self.randomize and self.lag_hi > 0
         if lagged:
             lag = torch.randint(self.lag_lo, self.lag_hi + 1, (self.N,), device=self.device)
             lag = torch.where(ep_step == 0, 0, lag).unsqueeze(-1)
         else:
-            self.robot.set_joint_position_target(target)
+            self.robot.set_joint_position_target(target, joint_ids=self.pol_idx)
         for k in range(DECIMATION):
             if lagged:
-                self.robot.set_joint_position_target(torch.where(k < lag, self.prev_target, target))
+                self.robot.set_joint_position_target(torch.where(k < lag, self.prev_target, target), joint_ids=self.pol_idx)
             self.scene.write_data_to_sim()
             if self.grip is not None:
                 self.grip.substep(PHYSICS_DT)
@@ -534,7 +580,7 @@ class TrackingSim:
             self.scene.update(PHYSICS_DT)
             if self.pipe.stateful:
                 gyro, accel = self._imu_site() if self.spec.sensing.imu is not None else (None, None)
-                self._obs_state = self.pipe.filter_update(self._obs_state, self.robot.data.joint_vel, gyro, accel, self.xi,
+                self._obs_state = self.pipe.filter_update(self._obs_state, self.robot.data.joint_vel[:, self.pol_idx], gyro, accel, self.xi,
                                                           PHYSICS_DT, noise=self.randomize)  # fmt: skip
         if lagged:
             self.prev_target.copy_(target)

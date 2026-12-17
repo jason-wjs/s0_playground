@@ -25,7 +25,7 @@ from .job import (
 from .ledger import State, append_event, handoff, locked, reconstruct
 
 COMMANDS = ("train", "export_onnx", "eval_5d", "eval_dex", "eval_b_hold")
-HANDS = {"agibot_a3": "omnihand_std", "unitree_h2": "inspire_rh56", "unitree_g1": "dex3_1"}
+HANDS = {"agibot_a3": "omnihand_std", "unitree_h2": "inspire_rh56", "unitree_g1": "dex3_1", "unitree_g1_plus": "dex3_1"}
 
 
 def guard(job: DevJob, state: State, command: str, mode: str, argv: list[str]) -> None:
@@ -47,8 +47,8 @@ def guard(job: DevJob, state: State, command: str, mode: str, argv: list[str]) -
         if state.final_evals_used >= job.budget.max_final_evaluations:
             raise ValueError("Final evaluation budget exhausted")
     if command == "eval_b_hold":
-        if job.robot != "unitree_g1" or job.closed_chain:
-            raise ValueError("B-Hold requires open-chain unitree_g1")
+        if job.robot not in ("unitree_g1", "unitree_g1_plus") or job.closed_chain:
+            raise ValueError("B-Hold requires open-chain G1 or G1+")
         if mode == "final" and "full" not in argv:
             raise ValueError("Final B-Hold requires full mode")
     if command in ("eval_5d", "eval_dex"):
@@ -151,7 +151,15 @@ def build_commands(
     online_com_guard=False,
     gpus=1,
     motion_cache=None,
+    pd_source="policy",
+    effort_source="policy",
+    neck_mode="neutral_pd",
+    allow_cross_robot=False,
 ):
+    if not command.startswith("eval_") and (
+        pd_source != "policy" or effort_source != "policy" or neck_mode != "neutral_pd" or allow_cross_robot
+    ):
+        raise ValueError("Controller options require an evaluation command")
     if command not in COMMANDS or ((fast_proxy or with_dex) and command != "eval_5d"):
         raise ValueError("Invalid command or evaluation flags")
     if command != "eval_b_hold" and (b_hold_mode is not None or online_com_guard):
@@ -191,6 +199,9 @@ def build_commands(
     if (command == "eval_dex" or with_dex) and not synth:
         raise ValueError(f"Missing {mode} synthetic manifest")
     common = ["--robot", job.robot] + (["--closed-chain"] if job.closed_chain else [])
+    common += ["--pd-source", pd_source, "--effort-source", effort_source, "--neck-mode", neck_mode]
+    if allow_cross_robot or job.allow_cross_robot:
+        common.append("--allow-cross-robot")
     bundles = [(candidate, directory)]
     if mode == "final":
         bundles = [(parent, directory / "parent"), (candidate, directory / "candidate")]
@@ -198,8 +209,8 @@ def build_commands(
     for bundle, output in bundles:
         if command == "eval_b_hold":
             suite_mode = b_hold_mode or ("full" if mode == "final" else "fast")
-            if job.robot != "unitree_g1" or job.closed_chain or suite_mode not in ("fast", "full"):
-                raise ValueError("B-Hold requires open-chain unitree_g1 and fast or full mode")
+            if job.robot not in ("unitree_g1", "unitree_g1_plus") or job.closed_chain or suite_mode not in ("fast", "full"):
+                raise ValueError("B-Hold requires open-chain G1 or G1+ and fast or full mode")
             if mode == "final" and suite_mode != "full":
                 raise ValueError("Final B-Hold requires full mode")
             args = [
@@ -313,7 +324,7 @@ def run_trial(
         inputs[str(ckpt)] = sha256(ckpt)
     if command.startswith("eval_"):
         bundle = Path(options.get("policy") or job.parent_policy["yaml_path"]).resolve()
-        model = policy_model(bundle, job.robot)
+        model = policy_model(bundle, job.robot, allow_cross_robot=job.allow_cross_robot or options.get("allow_cross_robot", False))
         inputs = {str(bundle): sha256(bundle), str(model): sha256(model)}
     with locked(run_dir):
         state = reconstruct(run_dir, recover=True)

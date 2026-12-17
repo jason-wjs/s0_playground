@@ -178,7 +178,7 @@ def synthesize_locomotion(
     pos[:, 0, 2] = nom.z0 + dz
     # Per-robot kinematic leg reserve from MJCF standing knee angle (A3 stands
     # nearly straight-leg so reserve is ~1.005 vs G1's bent-knee ~1.06).
-    reserve = {"unitree_g1": 1.06, "agibot_a3": 1.005, "unitree_h2": 1.018}.get(prof.name, 1.02)
+    reserve = {"unitree_g1": 1.06, "unitree_g1_plus": 1.06, "agibot_a3": 1.005, "unitree_h2": 1.018}.get(prof.name, 1.02)
     neutral = np.linalg.norm(nom.pos[4:] - nom.pos[0], axis=1)
     leg_max = neutral * reserve
     planar_sq = np.sum((xy[:, None] - foot[:, :, :2]) ** 2, axis=2)

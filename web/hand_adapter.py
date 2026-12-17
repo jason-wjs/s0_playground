@@ -124,6 +124,10 @@ def attach_real_hand_to_spec(
         frame = body.add_frame(pos=mount[f"mount_pos_{side}"], quat=mount[f"mount_quat_{side}"])
         child = mj.MjSpec.from_file(str(_HANDS / hand_id / getattr(hand, f"{side}_xml")))
         child.option.timestep = mspec.option.timestep
+        if mount.get("palm_profile") == "web_pocket":
+            # The G1+ profile uses the grasp pocket as its virtual TCP. The
+            # identity flange puts this marker directly in the wrist frame.
+            child.site(f"{side}_virtual_palm").pos = mount[f"palm_offset_{side}"]
         mspec.attach(child, prefix="", frame=frame)
         joints = getattr(hand, f"joints_{side}")
         meta[f"root_body_{side}"] = getattr(hand, f"root_body_{side}")

@@ -245,6 +245,7 @@ def test_run_b_hold_skip_latency_cannot_claim_all_passed(monkeypatch, tmp_path):
             self.tracker_sha256 = "a" * 64
             self.yaml_sha256 = "b" * 64
             self.compiler = SimpleNamespace(enable_com_balance=False)
+            self.body = SimpleNamespace(metadata=dict, stats=SimpleNamespace(report=dict))
 
         def __enter__(self):
             return self

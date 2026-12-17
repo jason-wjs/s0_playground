@@ -17,6 +17,9 @@ _TAU = np.linspace(0.0, 1.0, 33)
 @lru_cache(maxsize=32)
 def load_motion_prior(robot: str) -> dict:
     """Load once per morphology. Missing assets use a generic, scale-free gait."""
+    if robot == "unitree_g1_plus":
+        # Same leg geometry and standing pose. Reuse the measured G1 gait fit.
+        return dict(load_motion_prior("unitree_g1"), robot=robot, source_robot="unitree_g1")
     path = _ASSETS / robot / "motion_prior.json"
     if Path(robot).name == robot and path.is_file():
         return json.loads(path.read_text(encoding="utf-8"))

@@ -178,6 +178,7 @@ def run_tier1_suite(
     task_names: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run all (or selected) SparseToBody Tier-1 tasks and return structured pass/fail report."""
+    evaluator.configure(policy)
     standing_kp = evaluator.get_standing_keypoints()
     tasks = generate_tier1_tasks(evaluator.spec, standing_kp, fps=evaluator.control_freq_hz)
     if task_names:
@@ -224,7 +225,7 @@ def run_tier1_suite(
         }
 
     return {
-        "robot": evaluator.spec.name,
+        **evaluator.metadata(),
         "closed_chain": evaluator.closed_chain,
         "wrist_payload_kg": float(wrist_payload_kg),
         "all_passed": num_passed == len(tasks) and len(tasks) > 0,

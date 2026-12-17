@@ -112,6 +112,12 @@ def main():
     exp.add_argument("--workers", type=int, default=8)
     exp.add_argument("--slices", help="comma-separated subset of capability slices")
     exp.add_argument("--legacy-dex3", action="store_true")
+    from s0_bridge.sim2sim.control import add_control_args
+
+    for command in (probe, exp):
+        add_control_args(command)
+        command.add_argument("--robot", choices=("unitree_g1", "unitree_g1_plus"),
+                             default=None if command is probe else "unitree_g1")
     check = sub.add_parser("preflight", help="validate inputs and freeze job.yaml")
     check.add_argument("job", type=Path)
     check.add_argument("--run-dir", type=Path)
@@ -124,6 +130,7 @@ def main():
         cmd.add_argument("trial_id")
         cmd.add_argument("--parent-trial")
     run.add_argument("command", choices=COMMANDS)
+    add_control_args(run)
     run.add_argument("--mode", choices=("dev", "final"), default="dev")
     run.add_argument("--hypothesis", required=True)
     run.add_argument("--primary-change", required=True)
@@ -162,6 +169,8 @@ def main():
                 workers=args["workers"],
                 slices=slices,
                 legacy_dex3=args["legacy_dex3"],
+                robot=args["robot"], pd_source=args["pd_source"], effort_source=args["effort_source"],
+                neck_mode=args["neck_mode"], allow_cross_robot=args["allow_cross_robot"],
             )
             args["out"].parent.mkdir(parents=True, exist_ok=True)
             args["out"].write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")

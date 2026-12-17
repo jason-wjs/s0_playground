@@ -1872,7 +1872,7 @@ def _synthesize_motion_pass(
 
     s5_pos_O = np.stack([pel_pos, torso_pos, lw_pos, rw_pos, lf_pos, rf_pos], axis=1)
     s5_quat_O = np.stack([pel_quat, torso_quat, lw_quat, rw_quat, lf_quat, rf_quat], axis=1)
-    if enable_com_balance and prof.name == "unitree_g1" and not base_active and cmd.ankles is None:
+    if enable_com_balance and prof.name in ("unitree_g1", "unitree_g1_plus") and not base_active and cmd.ankles is None:
         dx = _g1_hip_shift(s5_pos_O, s5_quat_O, s_u)
         s5_pos_O[:, :2, 0] += dx[:, None]
         # Keep explicit pelvis-relative paths and home endpoints attached to

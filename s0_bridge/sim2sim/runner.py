@@ -33,6 +33,7 @@ from s0_bridge.agent_api.schema import AgentFeedback
 from s0_bridge.agent_api.transport import Sparse5AgentServer
 from s0_bridge.runtime.math_utils import quat_normalize, quat_slerp, tilt_angle_rad
 from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig, Sparse5RuntimePolicy
+from s0_bridge.sim2sim.control import JointControl, add_control_args, control_options, install_motors
 from s0_bridge.sim2sim.suite_tier1 import run_tier1_suite
 
 GROUND_FRICTION = (1.0, 0.005, 0.0001)
@@ -52,7 +53,7 @@ class _ParallelChain:
     eq_ids: tuple[int, int]
 
 
-def _build_eval_model(spec: S0RobotSpec, *, closed_chain: bool = False) -> mujoco.MjModel:
+def _build_eval_model(spec: S0RobotSpec, *, closed_chain: bool = False, neck_mode: str = "neutral_pd") -> mujoco.MjModel:
     if closed_chain:
         if spec.eval_mjcf_path is None:
             raise ValueError(f"[{spec.name}] No eval_mjcf defined in robot.yaml for --closed-chain")
@@ -76,25 +77,7 @@ def _build_eval_model(spec: S0RobotSpec, *, closed_chain: bool = False) -> mujoc
                 g.friction = list(GROUND_FRICTION)
 
     if not closed_chain:
-        # Match training/validator reflected armature and frictionloss on every actuated hinge joint
-        for j_elem in mspec.joints:
-            if j_elem.type == mujoco.mjtJoint.mjJNT_HINGE and j_elem.name in spec.joint_names:
-                grp = spec.actuator_for_joint(j_elem.name)
-                j_elem.armature = grp.armature
-                if grp.frictionloss > 0:
-                    j_elem.frictionloss = grp.frictionloss
-        # Replace actuators with direct torque motors so exact PD + effort limits run at 500 Hz
-        for act in list(mspec.actuators):
-            mspec.delete(act)
-        for j in spec.joint_names:
-            grp = spec.actuator_for_joint(j)
-            a = mspec.add_actuator()
-            a.name = f"motor_{j}"
-            a.target = j
-            a.trntype = mujoco.mjtTrn.mjTRN_JOINT
-            a.gainprm[0] = 1.0
-            a.ctrlrange = [-grp.effort_limit, grp.effort_limit]
-            a.ctrllimited = True
+        install_motors(mspec, spec, neck_mode)
 
     model = mspec.compile()
     model.opt.timestep = 1.0 / PHYSICS_HZ
@@ -318,7 +301,7 @@ def load_sparse5_motion_npz(
     return _resample_kp(kp, fps, target_fps)
 
 
-class Sim2SimEvaluator:
+class Sim2SimEvaluator(JointControl):
     """Headless CPU MuJoCo evaluator (500 Hz physics, 50 Hz control, fixed Coulomb friction)."""
 
     def __init__(
@@ -330,6 +313,10 @@ class Sim2SimEvaluator:
         physics_freq_hz: float = PHYSICS_HZ,
         hand_spec: HandSpec | None = None,
         object_payload_kg: float = 0.0,
+        pd_source: str = "policy",
+        effort_source: str = "policy",
+        neck_mode: str = "neutral_pd",
+        allow_cross_robot: bool = False,
     ) -> None:
         self.spec = spec
         self.closed_chain = closed_chain
@@ -339,7 +326,9 @@ class Sim2SimEvaluator:
         self.hand_spec = hand_spec
         self.object_payload_kg = float(object_payload_kg)
 
-        self.model = _build_eval_model(spec, closed_chain=closed_chain)
+        model = _build_eval_model(spec, closed_chain=closed_chain, neck_mode=neck_mode)
+        super().__init__(model, spec, neck_mode=neck_mode, pd_source=pd_source,
+                         effort_source=effort_source, allow_cross_robot=allow_cross_robot)
         self.model.opt.timestep = 1.0 / self.physics_freq_hz
         self.data = mujoco.MjData(self.model)
         self._base_inertia_snapshot: dict[str, np.ndarray] = {
@@ -360,30 +349,16 @@ class Sim2SimEvaluator:
 
         self.J = spec.num_joints
         self.default_qpos = np.array(spec.default_joint_pos_list(), dtype=np.float32)
-        self.kp = np.array(spec.kp_list(), dtype=np.float32)
-        self.kd = np.array(spec.kd_list(), dtype=np.float32)
-        self.effort_limit = np.array(spec.effort_limit_list(), dtype=np.float32)
-
-        # Map spec.joint_names -> MuJoCo qposadr, dofadr, direct actuator id
-        self.j_qposadr = np.zeros(self.J, dtype=np.int64)
-        self.j_dofadr = np.zeros(self.J, dtype=np.int64)
-        self.j_act_id = np.full(self.J, -1, dtype=np.int64)
-        for i, jname in enumerate(spec.joint_names):
-            jid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, jname)
-            if jid < 0:
-                raise KeyError(f"[{spec.name}] Joint {jname!r} missing from MuJoCo model")
-            self.j_qposadr[i] = int(self.model.jnt_qposadr[jid])
-            self.j_dofadr[i] = int(self.model.jnt_dofadr[jid])
-            for aid in range(self.model.nu):
-                if self.model.actuator_trnid[aid, 0] == jid:
-                    self.j_act_id[i] = aid
-                    break
+        self.j_qposadr = self.model.jnt_qposadr[self.body_ids]
+        self.j_dofadr = self.model.jnt_dofadr[self.body_ids]
+        self.j_act_id = self.body_act
 
         # Closed-chain parallel mechanisms & passive neck/head joints (if any)
         self.parallel_chains = _detect_parallel_chains(self.model, spec) if closed_chain else []
         self._jac1 = np.zeros((3, self.model.nv), dtype=np.float64)
         self._jac2 = np.zeros((3, self.model.nv), dtype=np.float64)
         used_acts = {int(a) for a in self.j_act_id if a >= 0}
+        used_acts.update(self.aux_direct)
         for ch in self.parallel_chains:
             used_acts.update(ch.motor_act_ids)
         self._extra_hold_acts: list[tuple[int, int, int]] = []
@@ -404,6 +379,15 @@ class Sim2SimEvaluator:
         self._action_queue: deque[np.ndarray] = deque()
         self.last_step_blowup: bool = False
 
+    @property
+    def effort_limit(self):
+        return self.limits
+
+    def control_gains(self, policy):
+        if policy is not self.policy:
+            self.configure(policy)
+        return self.kp, self.kd, self.limits
+
     def _subtree_bodies(self, root_bid: int) -> set[int]:
         out = {root_bid}
         for b in range(1, self.model.nbody):
@@ -423,6 +407,7 @@ class Sim2SimEvaluator:
         joint_pos: np.ndarray | None = None,
     ) -> None:
         self._action_queue.clear()
+        self.reset_control()
         self.last_step_blowup = False
         mujoco.mj_resetData(self.model, self.data)
         self.data.qpos[0:3] = self.spec.init_pos if root_pos is None else np.asarray(root_pos, dtype=np.float64)
@@ -614,6 +599,7 @@ class Sim2SimEvaluator:
                     if abs(tau_m[k_m]) >= 0.99 * max(abs(lo), abs(hi)):
                         sat_count += 1
 
+            self.apply_auxiliary(self.data, tau_raw, qd)
             # Passive head/neck actuators held at 0 rad in closed-chain eval model
             for aid, qadr, dadr in self._extra_hold_acts:
                 lo, hi = self.model.actuator_ctrlrange[aid]
@@ -648,9 +634,7 @@ class Sim2SimEvaluator:
         traj = np.asarray(ref_traj, dtype=np.float32)
         T = int(traj.shape[0])
         W = policy.W if policy is not None else 10
-        kp = policy.cfg.joint_kp if policy is not None else self.kp
-        kd = policy.cfg.joint_kd if policy is not None else self.kd
-        eff = policy.cfg.effort_limit if policy is not None else self.effort_limit
+        kp, kd, eff = self.control_gains(policy)
 
         self.reset()
         if policy is not None:
@@ -673,7 +657,7 @@ class Sim2SimEvaluator:
             if policy is not None:
                 q, qd = self.read_joint_state()
                 quat_wxyz, angvel_b = self.read_root_imu()
-                q_target, _ = policy.step(q, qd, quat_wxyz, angvel_b, ref_win)
+                q_target, _ = policy.step(q, qd, quat_wxyz, angvel_b, ref_win, input_in_target_order=True)
             else:
                 q_target = self.default_qpos
 
@@ -706,6 +690,8 @@ class Sim2SimEvaluator:
             completed += 1
 
         return {
+            **self.metadata(),
+            **self.stats.report(),
             "completed_steps": int(completed),
             "total_steps": int(T),
             "completion_ratio": round(float(completed) / float(max(1, T)), 4),
@@ -731,9 +717,7 @@ class Sim2SimEvaluator:
     ) -> dict[str, Any]:
         """Run closed-loop sim2sim driven by live Agent ZMQ commands via ``AgentCommandGovernor``."""
         W = policy.W if policy is not None else 10
-        kp = policy.cfg.joint_kp if policy is not None else self.kp
-        kd = policy.cfg.joint_kd if policy is not None else self.kd
-        eff = policy.cfg.effort_limit if policy is not None else self.effort_limit
+        kp, kd, eff = self.control_gains(policy)
 
         self.reset()
         if policy is not None:
@@ -766,7 +750,7 @@ class Sim2SimEvaluator:
                 if policy is not None:
                     q, qd = self.read_joint_state()
                     quat_wxyz, angvel_b = self.read_root_imu()
-                    q_target, _ = policy.step(q, qd, quat_wxyz, angvel_b, ref_win, hold=governor.last_hold)
+                    q_target, _ = policy.step(q, qd, quat_wxyz, angvel_b, ref_win, hold=governor.last_hold, input_in_target_order=True)
                 else:
                     q_target = self.default_qpos
 
@@ -810,6 +794,8 @@ class Sim2SimEvaluator:
                         time.sleep(rem)
 
         return {
+            **self.metadata(),
+            **self.stats.report(),
             "completed_steps": int(completed),
             "total_steps": int(max_steps),
             "completion_ratio": round(float(completed) / float(max(1, max_steps)), 4),
@@ -843,6 +829,7 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Exit non-zero if Tier-1 fails (all_passed=false) or robot falls in npz/zmq mode.",
     )
+    add_control_args(parser)
     args = parser.parse_args(argv)
 
     policy: Sparse5RuntimePolicy | None = None
@@ -852,12 +839,13 @@ def main(argv: list[str] | None = None) -> None:
             parser.error("--policy <policy.yaml> is required unless --pd-only is set")
         cfg = Sparse5PolicyConfig.from_yaml(args.policy)
         robot_name = robot_name or cfg.robot
-        policy = Sparse5RuntimePolicy(cfg)
     elif robot_name is None:
         parser.error("--robot is required when --pd-only is set")
 
     spec = get_robot_spec(robot_name)
-    evaluator = Sim2SimEvaluator(spec, closed_chain=args.closed_chain)
+    if not args.pd_only:
+        policy = Sparse5RuntimePolicy(cfg, target_joint_names=spec.joint_names)
+    evaluator = Sim2SimEvaluator(spec, closed_chain=args.closed_chain, **control_options(args))
 
     if args.mode == "npz":
         if args.motion is None:

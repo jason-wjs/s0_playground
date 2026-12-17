@@ -54,6 +54,7 @@ class DevJob:
     allowed_changes: dict[str, list[float | bool | str]]
     budget: Budget
     gates: dict[str, dict[str, float]]
+    allow_cross_robot: bool = False
 
     def manifest(self, mode: str, synth: bool = False) -> Path | None:
         split = {"dev": "dev", "final": "heldout"}[mode]
@@ -61,7 +62,7 @@ class DevJob:
         return Path(self.splits[name]) if name in self.splits else None
 
 
-BOOL_TRAIN_OPTIONS = {"dual_ref", "v_clip_raw"}
+BOOL_TRAIN_OPTIONS = {"dual_ref", "v_clip_raw", "aux_dr", "init_reset_wm"}
 STRING_TRAIN_OPTIONS = {"act_lag"}
 ENUM_TRAIN_OPTIONS = {"wrist_frame": {"pelvis", "world"}, "stillness_mode": {"legacy", "v2"}}
 INT_TRAIN_OPTIONS = {"iterations", "seed", "lr_decay_iters", "ckpt_every"}
@@ -176,8 +177,10 @@ def load_job(path: Path) -> DevJob:
     except (KeyError, TypeError) as exc:
         raise ValueError(f"Invalid job schema: {exc}") from exc
     safe_id(job.job_id)
-    if job.task_type not in ("diagnose", "optimize") or job.robot not in ("unitree_g1", "agibot_a3", "unitree_h2"):
+    if job.task_type not in ("diagnose", "optimize") or job.robot not in ("unitree_g1", "unitree_g1_plus", "agibot_a3", "unitree_h2"):
         raise ValueError("Invalid task_type or robot")
+    if type(job.allow_cross_robot) is not bool or (job.allow_cross_robot and job.robot != "unitree_g1_plus"):
+        raise ValueError("allow_cross_robot is only supported on unitree_g1_plus")
     if type(job.closed_chain) is not bool or (job.robot == "agibot_a3" and not job.closed_chain):
         raise ValueError("closed_chain must be boolean and true for agibot_a3")
     for paths, required, optional in (
@@ -248,9 +251,17 @@ def load_job(path: Path) -> DevJob:
     return job
 
 
-def policy_model(path: Path, robot: str) -> Path:
+def policy_model(path: Path, robot: str, *, allow_cross_robot=False) -> Path:
     config = yaml.safe_load(path.read_text())
-    if not isinstance(config, dict) or config.get("robot") != robot or not config.get("model_path"):
+    if not isinstance(config, dict) or not config.get("model_path"):
+        raise ValueError(f"Invalid policy or wrong robot: {path}")
+    if allow_cross_robot and robot == "unitree_g1_plus" and config.get("robot") == "unitree_g1":
+        from s0_assets.registry import get_robot_spec
+
+        spec = get_robot_spec(robot)
+        if tuple(config.get("joint_names", ())) != spec.joint_names or tuple(config.get("sparse5_bodies", ())) != spec.sparse5_bodies:
+            raise ValueError("G1 to G1+ policy order mismatch")
+    elif config.get("robot") != robot:
         raise ValueError(f"Invalid policy or wrong robot: {path}")
     model = (path.parent / config["model_path"]).resolve(strict=True)
     if model.suffix != ".onnx" or not model.is_file():
@@ -483,7 +494,7 @@ def preflight(job_path: Path, run_dir: Path | None = None) -> Path:
     job = load_job(job_path)
     run_dir = Path(run_dir) if run_dir else Path("runs/development") / job.job_id
     paths = job.parent_policy
-    if policy_model(Path(paths["yaml_path"]), job.robot) != Path(paths["onnx_path"]):
+    if policy_model(Path(paths["yaml_path"]), job.robot, allow_cross_robot=job.allow_cross_robot) != Path(paths["onnx_path"]):
         raise ValueError("Parent YAML model_path differs from onnx_path")
     hashes = {key: sha256(Path(path)) for key, path in paths.items()}
     hashes.update(check_split_isolation(job.splits))

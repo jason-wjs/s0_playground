@@ -63,6 +63,11 @@ class S0RobotSpec:
     nconmax: int = 128
     self_collision: bool = True
     sim2real: dict[str, Any] = field(default_factory=dict)
+    auxiliary_joint_names: tuple[str, ...] = ()
+
+    @property
+    def all_joint_names(self) -> tuple[str, ...]:
+        return self.joint_names + self.auxiliary_joint_names
 
     @property
     def num_joints(self) -> int:
@@ -77,8 +82,14 @@ class S0RobotSpec:
         return (self.root_dir / self.mjcf_source).resolve()
 
     def default_joint_pos_list(self) -> list[float]:
+        return self._default_positions(self.joint_names)
+
+    def default_auxiliary_joint_pos_list(self) -> list[float]:
+        return self._default_positions(self.auxiliary_joint_names)
+
+    def _default_positions(self, names: tuple[str, ...]) -> list[float]:
         out: list[float] = []
-        for j in self.joint_names:
+        for j in names:
             val = 0.0
             for pat, v in self.default_joint_pos.items():
                 if re.fullmatch(pat, j):
@@ -104,6 +115,15 @@ class S0RobotSpec:
     def effort_limit_list(self) -> list[float]:
         return [self.actuator_for_joint(j).effort_limit for j in self.joint_names]
 
+    def auxiliary_kp_list(self) -> list[float]:
+        return [self.actuator_for_joint(j).stiffness for j in self.auxiliary_joint_names]
+
+    def auxiliary_kd_list(self) -> list[float]:
+        return [self.actuator_for_joint(j).damping for j in self.auxiliary_joint_names]
+
+    def auxiliary_effort_limit_list(self) -> list[float]:
+        return [self.actuator_for_joint(j).effort_limit for j in self.auxiliary_joint_names]
+
     def build_mjlab_entity_cfg(self):
         """Build an mjlab EntityCfg matching this spec (for PartyMimic / mjlab GPU sim)."""
         from mjlab.actuator import BuiltinPositionActuatorCfg
@@ -122,16 +142,22 @@ class S0RobotSpec:
             spec = mujoco.MjSpec.from_file(mjcf)
             for act in list(spec.actuators):
                 spec.delete(act)
+            # The official G1+ demo scene includes its own floor and keyframes.
+            # mjlab adds a terrain and an initial keyframe from robot.yaml.
+            if self.auxiliary_joint_names:
+                for key in list(spec.keys):
+                    spec.delete(key)
+                for geom in list(spec.worldbody.geoms):
+                    if geom.type == mujoco.mjtGeom.mjGEOM_PLANE:
+                        spec.delete(geom)
             if not self_col:
                 for geom in spec.geoms:
                     if geom.contype or geom.conaffinity:
                         geom.contype, geom.conaffinity = 0, 1
-            for j in spec.joints:
-                if j.type == mujoco.mjtJoint.mjJNT_HINGE:
-                    for grp in acts_spec:
-                        if re.fullmatch(grp.pattern, j.name) and grp.frictionloss > 0:
-                            j.frictionloss = grp.frictionloss
-                            break
+            for name in self.all_joint_names:
+                group = self.actuator_for_joint(name)
+                if group.frictionloss > 0:
+                    spec.joint(name).frictionloss = group.frictionloss
             return spec
 
         acts = tuple(
@@ -169,7 +195,8 @@ def load_robot_yaml(yaml_path: Path) -> S0RobotSpec:
     root_dir = yaml_path.parent
 
     joint_names = tuple(raw["joint_names"])
-    hw_joints = tuple(raw.get("hardware_joint_names", joint_names))
+    auxiliary = tuple(raw.get("auxiliary_joint_names", ()))
+    hw_joints = tuple(raw.get("hardware_joint_names", joint_names + auxiliary))
 
     act_groups: list[ActuatorGroup] = []
     for item in raw["actuators"]:
@@ -221,6 +248,7 @@ def load_robot_yaml(yaml_path: Path) -> S0RobotSpec:
         mjcf_source=str(raw["mjcf"]),
         eval_mjcf_path=(root_dir / eval_mjcf).resolve() if eval_mjcf else None,
         joint_names=joint_names,
+        auxiliary_joint_names=auxiliary,
         hardware_joint_names=hw_joints,
         tracked_bodies=tuple(raw["tracked_bodies"]),
         sparse5_bodies=tuple(raw["sparse5_bodies"]),

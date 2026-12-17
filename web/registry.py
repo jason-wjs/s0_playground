@@ -15,6 +15,7 @@ from .scenes.empty_sandbox import EmptySandbox
 ROOT = Path(__file__).resolve().parents[1]
 HANDS = {
     "unitree_g1": ("none", "dex3_1", "brainco_revo2", "inspire_rh56"),
+    "unitree_g1_plus": ("none", "dex3_1"),
     "agibot_a3": ("none", "omnihand_std"),
     "unitree_h2": ("none", "inspire_rh56"),
 }
@@ -85,7 +86,7 @@ def discover_trackers(deploy_root=None, *, policy_yaml=None, robot=None) -> list
             name = (
                 raw.get("robot_name")
                 or raw.get("robot")
-                or next((r for r in ROBOTS if r in str(path.parent)), None)
+                or next((r for r in sorted(ROBOTS, key=len, reverse=True) if r in str(path.parent)), None)
             )
             if name in ROBOTS and (robot is None or name == robot):
                 label = path.relative_to(root) if path.is_relative_to(root) else path

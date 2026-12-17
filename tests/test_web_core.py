@@ -33,7 +33,7 @@ def test_discovery(tmp_path, monkeypatch):
         assert POLICY in [t.yaml_path for t in discover_trackers()]
     monkeypatch.setenv("S0_DEPLOY_ROOT", str(tmp_path))
     assert discover_trackers(tmp_path / "missing") == []
-    for name in ("unitree_g1_s2_v3", "agibot_a3_s2_v3_prior", "unitree_h2_s2_v3", "unitree_g1_s2_v4"):
+    for name in ("unitree_g1_s2_v3", "unitree_g1_plus_s2_v1", "agibot_a3_s2_v3_prior", "unitree_h2_s2_v3", "unitree_g1_s2_v4"):
         folder = tmp_path / name
         folder.mkdir()
         (folder / "policy_s2.yaml").write_text("{}")
@@ -45,7 +45,7 @@ def test_discovery(tmp_path, monkeypatch):
     custom.write_text("robot_name: agibot_a3\nmodel_path: custom.onnx")
     (tmp_path / "custom.onnx").touch()
     assert discover_trackers(custom)[0].robot == "agibot_a3"
-    assert len(discover_trackers(policy_yaml=custom)) == 5
+    assert len(discover_trackers(policy_yaml=custom)) == 6
     assert {"debug", "dev"}.issubset({s.role for s in SCENES.values()})
     assert {s.role for s in SCENES.values()}.issubset({"debug", "dev", "heldout"})
     assert all(available_hands(robot)["none"] for robot in ROBOTS)

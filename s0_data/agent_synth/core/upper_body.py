@@ -8,6 +8,7 @@ from .palm import load_palm_envelope, palm_poses
 # Measured torso->shoulder_pitch offsets in torso local frame (left side; right mirrors Y).
 _LEFT_SHOULDER_IN_TORSO: dict[str, tuple[float, float, float]] = {
     "unitree_g1": (0.0040, 0.1002, 0.2478),
+    "unitree_g1_plus": (0.0040, 0.1071, 0.2614),
     "agibot_a3": (0.0303, 0.1482, 0.2838),
     "unitree_h2": (0.0031, 0.1100, 0.3601),
 }

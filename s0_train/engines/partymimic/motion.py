@@ -95,7 +95,7 @@ ECHO_G1_ISAACLAB_JOINTS: tuple[str, ...] = (
     "right_wrist_yaw_joint",
 )
 
-_G1_NAMES = frozenset(("unitree_g1", "g1", "g1mj"))
+_G1_NAMES = frozenset(("unitree_g1", "g1", "g1mj", "unitree_g1_plus", "g1_plus", "g1p", "g1_pl"))
 
 
 def sparse5_bodies(tracked: tuple[str, ...], explicit: tuple[str, ...] | None = None) -> list[int]:

@@ -43,6 +43,7 @@ from s0_assets.hands import (
 )
 from s0_assets.registry import S0RobotSpec, get_robot_spec
 from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig, Sparse5RuntimePolicy
+from s0_bridge.sim2sim.control import add_control_args, control_options
 from s0_bridge.sim2sim.runner import Sim2SimEvaluator, load_sparse5_motion_npz
 
 _WRENCH_FORCE_N = 12.0
@@ -156,15 +157,13 @@ def _step_and_check(
     disturbance_fn: Callable[[int, mujoco.MjModel, mujoco.MjData], None] | None = None,
 ) -> tuple[np.ndarray, float, bool]:
     """Execute one 50 Hz control tick and return ``(q_target, torque_sat, failed)``."""
-    kp_gain = policy.cfg.joint_kp if policy is not None else evaluator.kp
-    kd_gain = policy.cfg.joint_kd if policy is not None else evaluator.kd
-    eff_lim = policy.cfg.effort_limit if policy is not None else evaluator.effort_limit
+    kp_gain, kd_gain, eff_lim = evaluator.control_gains(policy)
 
     if policy is not None:
         q, qd = evaluator.read_joint_state()
         quat_wxyz, angvel_b = evaluator.read_root_imu()
         try:
-            q_target, _ = policy.step(q, qd, quat_wxyz, angvel_b, ref_win)
+            q_target, _ = policy.step(q, qd, quat_wxyz, angvel_b, ref_win, input_in_target_order=True)
         except Exception:
             return evaluator.default_qpos.copy(), 0.0, True
         if not np.all(np.isfinite(q_target)):
@@ -315,6 +314,7 @@ def run_loaded_reach_hold(
         )
 
         return {
+            **evaluator.stats.report(),
             "completed": completed,
             "steps": len(q_targets),
             "total_steps": n_trans,
@@ -452,6 +452,7 @@ def run_wrist_3d_wrench_suite(
             per_trial.append(
                 {
                     "trial": name,
+                    **evaluator.stats.report(),
                     "completed": completed,
                     "peak_palm_dev_mm": round(peak_palm_dev_m * 1000.0, 2) if completed else None,
                     "recovery_palm_err_mm": round(float(np.mean(rec_errs_m)) * 1000.0, 2) if rec_errs_m else None,
@@ -823,6 +824,7 @@ def run_paired_arrival_suite(
                 per_clip.append(
                     {
                         "name": task["name"],
+                        **evaluator.stats.report(),
                         "completed": completed,
                         "arrived_15mm": arrived_15mm,
                         "arrived_25mm": arrived_25mm,
@@ -1022,7 +1024,7 @@ def run_dex_baseline_suite(
         }
 
     report: dict[str, Any] = {
-        "robot": spec.name,
+        **evaluator.metadata(),
         "closed_chain": bool(evaluator.closed_chain),
         "policy": str(Path(policy_path).expanduser().resolve()) if policy_path is not None else None,
         "hand": {
@@ -1100,6 +1102,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--robot", type=str, required=True)
     parser.add_argument("--hand", type=str, required=True)
     parser.add_argument("--policy", type=Path, required=True, help="Exported policy YAML or ONNX bundle")
+    add_control_args(parser)
     parser.add_argument("--closed-chain", action="store_true")
     parser.add_argument("--object-payload-kg", type=float, default=None)
     parser.add_argument("--clips-dir", type=Path, default=None, help="Optional directory of unseen agent_synth .npz clips")
@@ -1110,9 +1113,9 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     spec = get_robot_spec(args.robot)
     hand_spec = get_hand_spec(spec.name, args.hand)
-    evaluator = Sim2SimEvaluator(spec, closed_chain=args.closed_chain)
+    evaluator = Sim2SimEvaluator(spec, closed_chain=args.closed_chain, **control_options(args))
     pcfg = _load_policy_config(args.policy)
-    policy = Sparse5RuntimePolicy(pcfg, expected_robot=spec.name, intra_op_num_threads=1)
+    policy = Sparse5RuntimePolicy(pcfg, target_joint_names=spec.joint_names, intra_op_num_threads=1)
 
     clips: list[Path] | None = None
     if args.clips_dir is not None:

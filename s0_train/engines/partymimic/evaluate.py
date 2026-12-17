@@ -102,6 +102,9 @@ clip_of = torch.arange(N, device=dev) % C
 @torch.no_grad()
 def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     a_ = ck["args"]
+    ckpt_robot = a_.get("robot") or ck.get("robot")
+    if ckpt_robot and get_robot(str(ckpt_robot)).name != robot.name:
+        raise ValueError(f"Checkpoint robot {ckpt_robot!r} does not match --robot {robot.name!r}")
     K, Hh = a_["goal_frames"], a_["hist"]
     assert a_.get("interface", "joint") == motion.interface, "checkpoint and the run's args.json differ in --interface"
     networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None

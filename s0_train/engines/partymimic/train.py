@@ -30,6 +30,10 @@ parser.add_argument("--resume", type=str, default=None, help="last.pt of a run t
 parser.add_argument("--init", type=str, default=None,
                     help="last.pt whose world model, policy and critic start this run (fine-tuning, e.g. on a few clips); "
                          "optimizers, learning-rate control and reset statistics start fresh")
+parser.add_argument("--init_reset_wm", action="store_true",
+                    help="with --init, load only policy and normalizers from last.pt or ckpt_*.pt")
+parser.add_argument("--collect_graph", action=ON, default=True, help="capture collection as a CUDA graph")
+parser.add_argument("--aux_dr", action="store_true", help="randomize auxiliary neck motion independently of the policy")
 parser.add_argument("--iterations", type=int, default=12000)
 parser.add_argument("--ckpt_every", type=int, default=2000)
 parser.add_argument("--ckpt_minutes", type=float, default=0.0, help="also checkpoint every n minutes of training wall-clock (full state: last.pt, for --resume)")
@@ -295,6 +299,8 @@ if args.kp_skip is None:
 if args.kp_aux is None:
     args.kp_aux = 1.0 if args.interface == "sparse5" else 0.0
 assert args.interface == "sparse5" or not (args.kp_skip or args.kp_aux > 0), "--kp_skip / --kp_aux: --interface sparse5 only"
+if args.init_reset_wm and not args.init:
+    parser.error("--init_reset_wm requires --init")
 assert not (args.resume and args.init), "--resume or --init"
 if args.reset_alloc != "none" and args.start_alloc != "none" and args.reset_alloc != args.start_alloc:
     raise ValueError(
@@ -648,6 +654,12 @@ if args.resume:
     else:
         print(f"--resume: no control state in {args.resume}; LR trigger and reset statistics restart", flush=True)
     # a warm restart either way: the replay buffer, simulator state and random streams are not saved
+    del ck
+elif args.init_reset_wm:
+    ck = torch.load(args.init, map_location=dev, weights_only=False)
+    check_pruned(ck.get("args", {}), what=args.init)
+    networks.init_policy_only(ck, pi, pi_l, pi_avg)
+    print(f"--init_reset_wm: policy and normalizers from {args.init}, fresh WM and critic", flush=True)
     del ck
 elif args.init:
     ck = torch.load(args.init, map_location=dev, weights_only=False)
@@ -1239,7 +1251,9 @@ sim_cfg = make_sim(robot)
 mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(mdp.termination), torch.compile(mdp.obs)
 motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
-                  max_episode_steps=args.max_episode_steps, div_k=args.div_k, div_tau=args.div_tau, synth_ratio=args.synth_ratio)
+                  max_episode_steps=args.max_episode_steps, div_k=args.div_k, div_tau=args.div_tau, synth_ratio=args.synth_ratio,
+                  aux_dr=args.aux_dr)
+print(f"robot: {robot.name}, policy={J}, auxiliary={robot.auxiliary_joint_names}, aux_dr={env.aux_dr}", flush=True)
 env.set_act_lag(*ACT_LAG)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}
 PROFILE = os.environ.get("PM_PROFILE") == "1"  # time the physics substep and the phases of an iteration
@@ -1356,7 +1370,7 @@ def collect_graphed_step():
         CG.update(obs_hist=obs_hist.clone(), f=env.f.clone(), ep_step=env.ep_step.clone(), a_prev=env.a_prev.clone())
         env.f, env.ep_step, env.a_prev = CG["f"], CG["ep_step"], CG["a_prev"]
     CG["calls"] += 1
-    if CG["calls"] <= 3:  # warmup on the default stream (Warp's own stream orders with it implicitly)
+    if not args.collect_graph or CG["calls"] <= 3:  # warmup on the default stream (Warp's own stream orders with it implicitly)
         out = _collect_core()
     elif "graph" not in CG:
         torch.cuda.synchronize()

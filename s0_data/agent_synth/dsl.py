@@ -14,7 +14,7 @@ Architecture:
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Sequence
 
 import numpy as np
@@ -308,7 +308,15 @@ _BUILTIN_PROFILES: dict[str, MorphologyProfile] = {
     ),
 }
 
+_BUILTIN_PROFILES["unitree_g1_plus"] = replace(
+    _BUILTIN_PROFILES["unitree_g1"], name="unitree_g1_plus", total_mass_kg=35.31
+)
+
 _ROBOT_ALIASES: dict[str, str] = {
+    "unitree_g1_plus": "unitree_g1_plus",
+    "g1_plus": "unitree_g1_plus",
+    "g1p": "unitree_g1_plus",
+    "g1_pl": "unitree_g1_plus",
     "unitree_g1": "unitree_g1",
     "g1": "unitree_g1",
     "g1mj": "unitree_g1",
@@ -322,7 +330,7 @@ _ROBOT_ALIASES: dict[str, str] = {
 
 
 def _make_default_nominal_poses() -> dict[str, NominalPose]:
-    """Measured MuJoCo FK grounded standing 6-keypoint poses for G1, A3, and H2."""
+    """Measured MuJoCo FK grounded standing 6-keypoint poses."""
     return {
         "unitree_g1": NominalPose(
             pos=np.array(
@@ -349,6 +357,26 @@ def _make_default_nominal_poses() -> dict[str, NominalPose]:
             ),
             sole_z_offset=(0.0354, 0.0354),
             inner_foot_clearance=0.0808,
+        ),
+        "unitree_g1_plus": NominalPose(
+            pos=np.array([
+                [0.0, 0.0, 0.757022],
+                [-0.003964, 0.0, 0.801022],
+                [0.100813, 0.222128, 0.742738],
+                [0.100813, -0.222128, 0.742738],
+                [-0.001418, 0.118506, 0.035324],
+                [-0.001418, -0.118506, 0.035324],
+            ]),
+            quat=np.array([
+                [1.0, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.916785, 0.089638, 0.386421, 0.046360],
+                [0.916785, -0.089638, 0.386421, -0.046360],
+                [0.9999955, 0.0, -0.003, 0.0],
+                [0.9999955, 0.0, -0.003, 0.0],
+            ]),
+            sole_z_offset=(0.035324, 0.035324),
+            inner_foot_clearance=0.0815,
         ),
         "agibot_a3": NominalPose(
             pos=np.array(

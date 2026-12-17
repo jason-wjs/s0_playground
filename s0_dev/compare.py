@@ -59,6 +59,44 @@ def _gates(gates, required: set[str]):
     return gates["all_passed"]
 
 
+def _control_identity(job: DevJob, container: dict):
+    keys = ("pd_source", "effort_source", "neck_mode")
+    has_any = any(k in container for k in keys)
+    if job.robot == "unitree_g1_plus" or has_any:
+        for k in keys:
+            _require(k in container and isinstance(container[k], str), f"Missing control metadata {k!r}")
+        pd_source = container["pd_source"]
+        effort_source = container["effort_source"]
+        neck_mode = container["neck_mode"]
+    else:
+        pd_source, effort_source, neck_mode = "policy", "policy", "neutral_pd"
+    _require(pd_source in ("policy", "robot"), f"Invalid pd_source {pd_source!r}")
+    _require(effort_source in ("policy", "robot"), f"Invalid effort_source {effort_source!r}")
+    _require(neck_mode in ("locked", "neutral_pd", "sweep", "step"), f"Invalid neck_mode {neck_mode!r}")
+    if job.robot == "unitree_g1_plus":
+        expected_aux = [] if neck_mode == "locked" else ["neck_pitch_joint", "neck_yaw_joint"]
+        if "auxiliary_joint_names" in container:
+            _require(list(container["auxiliary_joint_names"]) == expected_aux, "Inconsistent auxiliary_joint_names for neck_mode")
+    if pd_source == "robot" and "kp" in container and "kd" in container:
+        from s0_assets.registry import get_robot_spec
+        spec = get_robot_spec(job.robot)
+        _require(
+            len(container["kp"]) == spec.num_joints
+            and all(abs(float(a) - float(b)) <= 1e-4 for a, b in zip(container["kp"], spec.kp_list(), strict=True))
+            and all(abs(float(a) - float(b)) <= 1e-4 for a, b in zip(container["kd"], spec.kd_list(), strict=True)),
+            "Resolved PD gains do not match robot spec for pd_source='robot'",
+        )
+    if effort_source == "robot" and "effort_limit" in container:
+        from s0_assets.registry import get_robot_spec
+        spec = get_robot_spec(job.robot)
+        _require(
+            len(container["effort_limit"]) == spec.num_joints
+            and all(abs(float(a) - float(b)) <= 1e-4 for a, b in zip(container["effort_limit"], spec.effort_limit_list(), strict=True)),
+            "Resolved effort limits do not match robot spec for effort_source='robot'",
+        )
+    return (pd_source, effort_source, neck_mode)
+
+
 def _identity(job, report):
     _require(report["robot"] == job.robot, "Robot mismatch")
     _require(
@@ -128,7 +166,8 @@ def _benchmark(job, report, mode, parent, expected_checkpoints=None):
     required_gates = set(REQUIRED_5D_GATES)
     if "lafan1" in subsets:
         required_gates.add("lafan1_completion_pct")
-    identity = (proxy, counts, synth_count, row.get("hand"), number(latency["effective_ms"], "effective_ms"))
+    control_id = _control_identity(job, row)
+    identity = (proxy, counts, synth_count, row.get("hand"), number(latency["effective_ms"], "effective_ms"), control_id)
     return identity, metrics, _gates(row["hard_gates"], required_gates)
 
 
@@ -192,7 +231,8 @@ def _dex(job, report, mode, parent, expected_checkpoints=None):
     number(paired["paired_delta_hand_vs_bare_arrival_25mm_pp"], "hand delta")
     delta = "paired_delta_obj_vs_bare_arrival_25mm_pp"
     metrics[delta] = number(paired[delta], delta)
-    return (hand["name"], hand["spec_sha256"], payload, ids), metrics, _gates(report["dex_gates"], REQUIRED_DEX_GATES)
+    control_id = _control_identity(job, report)
+    return (hand["name"], hand["spec_sha256"], payload, ids, control_id), metrics, _gates(report["dex_gates"], REQUIRED_DEX_GATES)
 
 
 B_HOLD_FAST_SCENARIOS = (
@@ -208,14 +248,14 @@ B_HOLD_FULL_CONDITIONS = ("none", "dex3_1", "dex3_1_load05kg")
 
 def _b_hold(job, report, mode, parent, expected_checkpoints=None):
     _require(isinstance(report, dict) and report.get("suite") == "B-Hold", "Invalid B-Hold report")
-    _require(report["robot"] == job.robot == "unitree_g1" and not job.closed_chain, "Wrong B-Hold robot")
+    _require(report["robot"] == job.robot and job.robot in ("unitree_g1", "unitree_g1_plus") and not job.closed_chain, "Wrong B-Hold robot")
     suite_mode = report["mode"]
     _require(suite_mode in ("fast", "full") and (mode != "final" or suite_mode == "full"), "Wrong B-Hold mode")
     policy = Path(report["policy_yaml"]).resolve()
     _require((str(policy) == job.parent_policy["yaml_path"]) == parent, "Wrong B-Hold policy")
     if expected_checkpoints is not None:
         _require(str(policy) in expected_checkpoints, "Unrecorded B-Hold policy")
-    model = policy_model(policy, job.robot)
+    model = policy_model(policy, job.robot, allow_cross_robot=job.allow_cross_robot or report.get("cross_robot_eval") is True)
     if expected_checkpoints is not None:
         _require(str(model) in expected_checkpoints, "Unrecorded B-Hold model")
     _require(
@@ -269,7 +309,8 @@ def _b_hold(job, report, mode, parent, expected_checkpoints=None):
         values = [number(r[field], field) for r in rows if r[field] is not None]
         if values:
             metrics["b_hold_" + key] = max(values)
-    return (suite_mode, report["online_com_guard"], sorted(ids)), metrics, expected_all
+    control_id = _control_identity(job, report)
+    return (suite_mode, report["online_com_guard"], sorted(ids), control_id), metrics, expected_all
 
 
 def baseline_metrics(job: DevJob, directory: Path) -> dict:

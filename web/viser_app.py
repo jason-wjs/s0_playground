@@ -541,6 +541,10 @@ class ViserWebApp:
             seed=int(self.seed.value),
             paused=self.clock.value == "Paused",
             policy_yaml=path,
+            neck_mode=self.session.world.neck_mode,
+            pd_source=self.session.body.pd_source,
+            effort_source=self.session.body.effort_source,
+            allow_cross_robot=self.session.body.allow_cross_robot,
         )
         self.session.close()
         with self._view_lock:

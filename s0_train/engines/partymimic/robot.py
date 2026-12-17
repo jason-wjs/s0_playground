@@ -53,6 +53,7 @@ class RobotSpec:
     njmax: int = 500
     nconmax: int = 128
     mirror_sign: tuple[float, ...] | None = None
+    auxiliary_joint_names: tuple[str, ...] = ()
 
     @property
     def num_joints(self) -> int:
@@ -101,6 +102,7 @@ def get_robot(name: str) -> RobotSpec:
         name=s0.name,
         mjcf_path=str(s0.mjcf_path),
         joint_names=s0.joint_names,
+        auxiliary_joint_names=s0.auxiliary_joint_names,
         tracked_bodies=s0.tracked_bodies,
         sparse5_bodies=s0.sparse5_bodies,
         foot_bodies=s0.foot_bodies,

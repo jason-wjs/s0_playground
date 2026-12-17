@@ -21,8 +21,8 @@ def validate(case, *, allow_heldout=False):
     splits = ("dev", "heldout") if allow_heldout else ("dev",)
     if not isinstance(case, dict) or case.get("schema") != "s0.motion_probe.v1" or case.get("split") not in splits:
         raise ValueError("Expected an s0.motion_probe.v1 development case")
-    if case.get("robot") != "unitree_g1" or case.get("hand") not in ("dex3_1", "none"):
-        raise ValueError("Expected unitree_g1 with dex3_1 or none")
+    if case.get("robot") not in ("unitree_g1", "unitree_g1_plus") or case.get("hand") not in ("dex3_1", "none"):
+        raise ValueError("Expected G1 or G1+ with dex3_1 or none")
     if case.get("control_hz") != 50 or case.get("clock") not in ("paused", "unpaused"):
         raise ValueError("Specify control_hz=50 and clock=paused or unpaused")
     lock = case.get("stack_lock")
@@ -307,6 +307,11 @@ def probe(
     condition="dex3_1",
     no_drift_feedback=False,
     fixed_ref_npz=None,
+    robot=None,
+    pd_source="policy",
+    effort_source="policy",
+    neck_mode="neutral_pd",
+    allow_cross_robot=False,
 ):
     import mujoco
     import onnxruntime
@@ -325,6 +330,8 @@ def probe(
         fixed = _fixed_plan(case, ref_path)
     lock = case["stack_lock"]
     with WebSimSession(
+        robot=robot or case["robot"], pd_source=pd_source, effort_source=effort_source,
+        neck_mode=neck_mode, allow_cross_robot=allow_cross_robot,
         hand_id="none" if condition == "none" else "dex3_1",
         policy_yaml=policy,
         seed=case["seed"],
@@ -341,6 +348,7 @@ def probe(
     files = (
         "web/session.py",
         "web/composer.py",
+        "s0_bridge/sim2sim/control.py",
         "web/hand_adapter.py",
         "s0_data/agent_synth/online.py",
         "harness/env_adapter.py",
@@ -350,6 +358,9 @@ def probe(
         "s0_dev/hold_metrics.py",
     )
     return {
+        **session.body.metadata(),
+        **session.body.stats.report(),
+        "source_robot": case["robot"],
         "case_sha256": hashlib.sha256(raw).hexdigest(),
         "source_stack_id": lock["stack_id"],
         "candidate": candidate,

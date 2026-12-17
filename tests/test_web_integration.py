@@ -252,10 +252,11 @@ def test_b_web1_hand_matrix(tracker, tmp_path, monkeypatch):
     output = tmp_path / "hands.json"
     report = run_b1_hands_benchmark(output_json=output)
     assert json.loads(output.read_text()) == report
-    assert report["all_passed"] and len(report["pairs"]) == 5
+    assert report["all_passed"] and len(report["pairs"]) == 6
     pairs = {(r["robot"], r["hand"]): r for r in report["pairs"]}
     assert set(pairs) == {
         ("unitree_g1", "dex3_1"),
+        ("unitree_g1_plus", "dex3_1"),
         ("unitree_g1", "brainco_revo2"),
         ("unitree_g1", "inspire_rh56"),
         ("agibot_a3", "omnihand_std"),

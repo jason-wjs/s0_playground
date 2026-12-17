@@ -184,7 +184,8 @@ class XiLayout:
                     else [next(n for n in robot.tracked_bodies if "_wrist_" in n and n.startswith(s)) for s in ("left", "right")]
                 )
                 wrist_excl = tuple(wn)
-            excl = (robot.com_body, *c.link_mass_exclude, *wrist_excl)
+            aux_bodies = [m.body(m.joint(j).bodyid[0]).name for j in robot.auxiliary_joint_names]
+            excl = (robot.com_body, *c.link_mass_exclude, *wrist_excl, *aux_bodies)
             self.link_bodies = [m.body(b).name for b in range(1, m.nbody)
                                 if not any(re.fullmatch(p, m.body(b).name) for p in excl)]  # fmt: skip
             add("link_mass", [sum(c.link_mass_range) / 2] * len(self.link_bodies),
@@ -257,8 +258,8 @@ class DomainRandomizer:
             sel = [i for i, n in enumerate(geom_names) if re.fullmatch(c.torsion_geoms, n)]
             assert sel, f"torsion DR: no robot geom matches {c.torsion_geoms!r}"
             self.torsion_geoms = ent.indexing.geom_ids[sel]
-        self.dof_ids = ent.indexing.joint_v_adr
-        assert list(ent.joint_names) == list(robot.joint_names), "xi's per-joint slices index the entity's joints"
+        self.dof_ids = ent.indexing.joint_v_adr[env.pol_idx]
+        assert list(ent.joint_names[env.pol_idx]) == list(robot.joint_names), "xi's per-joint slices index the entity's joints"
 
         # mjlab dr terms used per episode, with their resolved entity configs
         self._terms: list[tuple] = []
@@ -272,14 +273,25 @@ class DomainRandomizer:
             alpha = (math.log(c.link_mass_range[0]) / 2, math.log(c.link_mass_range[1]) / 2)
             self._terms.append((dr.pseudo_inertia, cfg, dict(alpha_range=alpha)))
             self.link_body_ids = ent.indexing.body_ids[[ent.body_names.index(b) for b in layout.link_bodies]]
+        if c.pd_gain_scale:
+            # mjlab randomizes actuator groups, so keep auxiliary groups out of both DR and xi.
+            self.policy_acts = {}
+            for i, act in enumerate(ent.actuators):
+                targets = set(act.target_names)
+                if targets.intersection(robot.joint_names):
+                    assert targets.issubset(robot.joint_names), "Split mixed policy/auxiliary actuator groups"
+                    self.policy_acts[i] = act
         for act_ids, kp, kd in c.pd_gain_scale:
-            cfg = SceneEntityCfg("robot", actuator_ids=list(act_ids))
+            ids = [i for i in act_ids if i in self.policy_acts]
+            if not ids:
+                continue
+            cfg = SceneEntityCfg("robot", actuator_ids=ids)
             self._terms.append((dr.pd_gains, cfg, dict(kp_range=kp, kd_range=kd, operation="scale")))
         if c.armature_range is not None:
-            cfg = SceneEntityCfg("robot", joint_names=(".*",))
+            cfg = SceneEntityCfg("robot", joint_names=robot.joint_names)
             self._terms.append((dr.joint_armature, cfg, dict(ranges=c.armature_range, operation="scale", shared_random=False)))
         if c.damping_range is not None:
-            cfg = SceneEntityCfg("robot", joint_names=(".*",))
+            cfg = SceneEntityCfg("robot", joint_names=robot.joint_names)
             self._terms.append((dr.joint_damping, cfg, dict(ranges=c.damping_range, operation="scale", shared_random=False)))
         fields = {"geom_friction"}
         if c.com_mass_range is None and not eval_mode:
@@ -397,7 +409,7 @@ class DomainRandomizer:
             kp = torch.ones(n, self.J, device=dev)
             kd = torch.ones(n, self.J, device=dev)
             gain, bias = sim.get_default_field("actuator_gainprm"), sim.get_default_field("actuator_biasprm")
-            for act in env.robot.actuators:  # position actuators: mjlab's dr.pd_gains scales gainprm[0], biasprm[1, 2]
+            for act in self.policy_acts.values():  # position actuators: mjlab's dr.pd_gains scales gainprm[0], biasprm[1, 2]
                 u = act.global_ctrl_ids
                 kp[:, act.target_ids] = sim.model.actuator_gainprm[env_ids[:, None], u, 0] / gain[u, 0]
                 kd[:, act.target_ids] = sim.model.actuator_biasprm[env_ids[:, None], u, 2] / bias[u, 2]

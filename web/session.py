@@ -85,9 +85,15 @@ class WebSimSession:
         policy_yaml=None,
         paused=True,
         legacy_dex3=False,
+        neck_mode=None,
+        pd_source="policy",
+        effort_source="policy",
+        allow_cross_robot=False,
     ):
+        if world is not None and neck_mode is not None and world.neck_mode != neck_mode:
+            raise ValueError("Requested neck mode differs from the composed world")
         self.world = world or compose_world(
-            robot, hand_id, scene, seed or 0, closed_chain, legacy_dex3=legacy_dex3
+            robot, hand_id, scene, seed or 0, closed_chain, legacy_dex3=legacy_dex3, neck_mode=neck_mode or "neutral_pd"
         )
         self.model = self.world.model
         self.data = mj.MjData(self.model)
@@ -96,7 +102,8 @@ class WebSimSession:
         self.task_prompt = self.world.scene.default_prompt
         self.seed = self.world.seed if seed is None else seed
         self.paused = paused
-        self.body = BodyControl(self.world)
+        self.body = BodyControl(self.world, pd_source=pd_source, effort_source=effort_source,
+                                allow_cross_robot=allow_cross_robot)
         self.bids = [self.model.body(b).id for b in self.spec.sparse5_bodies]
         self._robot_bodies = set(np.flatnonzero(self.model.body_rootid == self.bids[0]))
         self.robot_geoms = self.model.body_rootid[self.model.geom_bodyid] == self.bids[0]
@@ -114,13 +121,11 @@ class WebSimSession:
                 raise ValueError("Expected 50 Hz tracker with matching Sparse5 bodies")
             self.policy = Sparse5RuntimePolicy(
                 cfg,
-                expected_robot=self.robot,
                 target_joint_names=self.spec.joint_names,
                 intra_op_num_threads=1,
             )
             self.window = self.policy.W
-            self.body.kp = self.policy.target_kp
-            self.body.kd = self.policy.target_kd
+            self.body.configure(self.policy)
         low, high = np.degrees(self.model.joint("waist_pitch_joint").range)
         self.compiler = OnlineSparse5Compiler(
             waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high)))
@@ -139,7 +144,7 @@ class WebSimSession:
         # Use the same virtual grasp centers as the G1 B1 command set. No added mass.
         self.hand_spec = None
         self.dex3_pocket = self.world.hand_id == "dex3_1" and not self.world.legacy_dex3
-        if self.dex3_pocket or (self.world.hand_id == "none" and self.robot == "unitree_g1"):
+        if self.dex3_pocket or (self.world.hand_id == "none" and self.robot in ("unitree_g1", "unitree_g1_plus")):
             from harness.env_adapter import DEX3_GRASP_POCKET_IN_WRIST
 
             # The training virtual_palm site stays inside the hand. The DSL and its

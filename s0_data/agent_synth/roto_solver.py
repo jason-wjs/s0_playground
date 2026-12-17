@@ -43,7 +43,7 @@ import re
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -83,6 +83,7 @@ from s0_data.agent_synth.dsl import (
 
 ROTO_ROBOT_MAP: dict[str, str] = {
     "unitree_g1": "unitree_g1",
+    "unitree_g1_plus": "unitree_g1",  # shared foot slots only, see build_robot_context
     "agibot_a3": "a3_ultra_t3d0",
     "unitree_h2": str(REPO_ROOT / "s0_assets" / "unitree_h2" / "roto"),
 }
@@ -217,7 +218,15 @@ def build_robot_context(robot: str, ground_margin: float = 0.001) -> RobotRotoCo
     roto_arg = ROTO_ROBOT_MAP[canon]
     prof = get_robot_profile(canon)
     roto_robot = load_robot(roto_arg)
-    model = roto.kin.load_model(roto_robot.model_path)
+    if canon == "unitree_g1_plus":
+        # The G1 sole and foot frames are unchanged. Solve and audit on G1+,
+        # including its shoulder locations and both auxiliary neck joints.
+        roto_arg = str(_training_mjcf(canon).with_name("roto.xml"))
+        model = roto.kin.load_model(roto_arg)
+        roto_robot = replace(roto_robot, model_path=roto_arg, bind_qpos=model.qpos0.copy(),
+                             rest_qpos=model.qpos0[None].copy())
+    else:
+        model = roto.kin.load_model(roto_robot.model_path)
 
     # Verify all 6 sparse5 bodies exist in the roto MJCF
     for bname in prof.sparse5_bodies:

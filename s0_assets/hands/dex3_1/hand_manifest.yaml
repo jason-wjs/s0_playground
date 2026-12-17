@@ -21,6 +21,22 @@ supported_robots:
     palm_offset_right: [0.11, 0.01, 0]
     palm_quat_wxyz: [1, 0, 0, 0]
     expected_hand_mass_kg: 0.68
+  unitree_g1_plus:
+    attach_mode: replace_distal
+    target_body_left: left_wrist_yaw_link
+    target_body_right: right_wrist_yaw_link
+    mount_pos_left: [0, 0, 0]
+    mount_quat_left: [1, 0, 0, 0]
+    mount_pos_right: [0, 0, 0]
+    mount_quat_right: [1, 0, 0, 0]
+    flange_mass_kg: 0.085
+    flange_com_m: [0.02, 0.0, 0.0]
+    flange_diag_inertia: [4.5e-05, 4.5e-05, 4.5e-05]
+    palm_profile: web_pocket
+    palm_offset_left: [0.115, -0.047, 0]
+    palm_offset_right: [0.115, 0.047, 0]
+    palm_quat_wxyz: [1, 0, 0, 0]
+    expected_hand_mass_kg: 0.68
 root_body_left: left_hand_palm_link
 joints_left:
 - left_hand_thumb_0_joint

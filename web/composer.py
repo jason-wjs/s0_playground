@@ -7,6 +7,7 @@ import mujoco as mj
 import numpy as np
 
 from s0_assets.registry import S0RobotSpec
+from s0_bridge.sim2sim.control import JointControl, install_motors
 from s0_bridge.sim2sim.runner import (
     CONTROL_HZ,
     GROUND_FRICTION,
@@ -42,7 +43,7 @@ def attach_real_hand(mspec, robot_spec, hand_id):
     return attach_real_hand_to_spec(mspec, robot_spec, hand_id)
 
 
-def _physics(mspec, spec, closed):
+def _physics(mspec, spec, closed, neck_mode):
     planes = [g for g in mspec.worldbody.geoms if g.type == mj.mjtGeom.mjGEOM_PLANE]
     if not planes:
         planes.append(
@@ -59,22 +60,7 @@ def _physics(mspec, spec, closed):
         plane.friction = GROUND_FRICTION
     if closed:
         return
-    for actuator in list(mspec.actuators):
-        mspec.delete(actuator)
-    for name in spec.joint_names:
-        joint = mspec.joint(name)
-        group = spec.actuator_for_joint(name)
-        joint.armature = group.armature
-        if group.frictionloss > 0:
-            joint.frictionloss = group.frictionloss
-        motor = mspec.add_actuator(
-            name=f"motor_{name}",
-            target=name,
-            trntype=mj.mjtTrn.mjTRN_JOINT,
-            ctrllimited=True,
-            ctrlrange=[-group.effort_limit, group.effort_limit],
-        )
-        motor.gainprm[0] = 1
+    install_motors(mspec, spec, neck_mode)
 
 
 def _cameras(mspec, spec):
@@ -112,11 +98,12 @@ class ComposedWorld:
     audit_info: dict
     seed: int
     legacy_dex3: bool = False
+    neck_mode: str = "neutral_pd"
 
 
 def compose_world(
     robot="unitree_g1", hand_id="none", scene="empty_sandbox", seed=0, closed_chain=None,
-    *, legacy_dex3=False,
+    *, legacy_dex3=False, neck_mode="neutral_pd",
 ):
     spec = robot_spec(robot)
     if closed_chain is None:
@@ -125,7 +112,7 @@ def compose_world(
     if xml is None:
         raise ValueError(f"No closed-chain MJCF for {robot}")
     mspec = mj.MjSpec.from_file(str(xml))
-    _physics(mspec, spec, closed_chain)
+    _physics(mspec, spec, closed_chain, neck_mode)
     _cameras(mspec, spec)
     if hand_id != "none":
         meta = attach_real_hand(mspec, spec, hand_id)
@@ -154,22 +141,20 @@ def compose_world(
         audit["distal_mass_kg"] = {side: row["mass_kg"] for side, row in audit["sides"].items()}
         controller = HandController(model, hand_id, meta, legacy_dex3=legacy_dex3)
     return ComposedWorld(
-        model, spec, hand_id, closed_chain, scene, "web_head_cam", joints, controller, audit, seed, legacy_dex3
+        model, spec, hand_id, closed_chain, scene, "web_head_cam", joints, controller, audit, seed, legacy_dex3, neck_mode
     )
 
 
-class BodyControl:
+class BodyControl(JointControl):
     """Sim2Sim control for the 29 body joints, excluding scene and distal DOFs."""
 
-    def __init__(self, world):
+    def __init__(self, world, **options):
         self.world = world
         model, spec = world.model, world.robot_spec
+        super().__init__(model, spec, neck_mode=world.neck_mode, **options)
         self.q = model.jnt_qposadr[world.body_joint_ids]
         self.v = model.jnt_dofadr[world.body_joint_ids]
         self.default = np.array(spec.default_joint_pos_list(), np.float32)
-        self.kp = np.array(spec.kp_list(), np.float32)
-        self.kd = np.array(spec.kd_list(), np.float32)
-        self.limits = np.array(spec.effort_limit_list(), np.float32)
         self.ankles = np.array(
             [
                 spec.joint_names.index(f"{side}_ankle_{axis}_joint")
@@ -181,19 +166,19 @@ class BodyControl:
         self.feet = [model.body(name).id for name in spec.sparse5_bodies[4:]]
         self.chains = _detect_parallel_chains(model, spec) if world.closed_chain else []
         self.jacs = np.zeros((2, 3, model.nv))
-        motors = {j: a for a, j in enumerate(model.actuator_trnid[:, 0])}
-        self.serial = np.array([i for i, j in enumerate(world.body_joint_ids) if j in motors])
-        self.direct = np.array([motors[world.body_joint_ids[i]] for i in self.serial])
+        self.serial = np.flatnonzero(self.body_act >= 0)
+        self.direct = self.body_act[self.serial]
         self.extra = [
             i
             for i in range(model.nu)
-            if i not in self.direct
+            if i not in self.direct and i not in self.aux_direct
             and not any(i in ch.motor_act_ids for ch in self.chains)
             and not model.actuator(i).name.startswith("motor_")
         ]
 
     def reset(self, data, seed):
         model, spec = self.world.model, self.world.robot_spec
+        self.reset_control()
         mj.mj_resetData(model, data)
         if self.world.hand_id != "none":
             self.world.hand_controller.reset()
@@ -258,6 +243,7 @@ class BodyControl:
             for aid in self.extra:
                 j = model.actuator_trnid[aid, 0]
                 data.ctrl[aid] = -40 * data.qpos[model.jnt_qposadr[j]] - 4 * data.qvel[model.jnt_dofadr[j]]
+            self.apply_auxiliary(data, raw, data.qvel[self.v])
             self.world.hand_controller.apply(data, grip)
             np.clip(data.ctrl, lo, hi, out=data.ctrl)
             mj.mj_step(model, data)

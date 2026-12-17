@@ -38,12 +38,12 @@ def _add_ground_and_actuators(spec_obj: S0RobotSpec) -> mujoco.MjModel:
         g.friction = [1.0, 0.005, 0.0001]
     # Apply per-joint armature & frictionloss and add position/velocity PD actuators
     for j in mspec.joints:
-        if j.type == mujoco.mjtJoint.mjJNT_HINGE and j.name in spec_obj.joint_names:
+        if j.type == mujoco.mjtJoint.mjJNT_HINGE and j.name in spec_obj.all_joint_names:
             grp = spec_obj.actuator_for_joint(j.name)
             j.armature = grp.armature
             if grp.frictionloss > 0:
                 j.frictionloss = grp.frictionloss
-    for j in spec_obj.joint_names:
+    for j in spec_obj.all_joint_names:
         grp = spec_obj.actuator_for_joint(j)
         a = mspec.add_actuator()
         a.name = f"pd_{j}"
@@ -57,6 +57,19 @@ def _add_ground_and_actuators(spec_obj: S0RobotSpec) -> mujoco.MjModel:
         a.forcerange = [-grp.effort_limit, grp.effort_limit]
         a.forcelimited = True
     m = mspec.compile()
+    hinges = set(np.flatnonzero(m.jnt_type == mujoco.mjtJoint.mjJNT_HINGE))
+    passive = hinges.difference(m.actuator_trnid[:, 0])
+    if passive:
+        raise AssertionError(f"Passive hinges: {[m.joint(i).name for i in passive]}")
+    free_jnts = np.flatnonzero(m.jnt_type == mujoco.mjtJoint.mjJNT_FREE)
+    for fj in free_jnts:
+        adr = int(m.jnt_dofadr[fj])
+        if np.any(m.dof_damping[adr : adr + 6] != 0.0) or np.any(m.dof_frictionloss[adr : adr + 6] != 0.0):
+            raise AssertionError(
+                f"[{spec_obj.name}] Free joint {m.joint(fj).name!r} has non-zero damping/frictionloss: "
+                f"damping={m.dof_damping[adr : adr + 6].tolist()}, "
+                f"frictionloss={m.dof_frictionloss[adr : adr + 6].tolist()}"
+            )
     m.opt.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
     m.opt.timestep = 0.002
     return m
@@ -72,11 +85,11 @@ def validate_robot(name: str, sim_steps: int = 100) -> dict:
         for i in range(m_raw.njnt)
         if m_raw.jnt_type[i] == mujoco.mjtJoint.mjJNT_HINGE
     ]
-    if tuple(mj_hinge_joints) != spec.joint_names:
+    if tuple(mj_hinge_joints) != spec.all_joint_names:
         raise AssertionError(
             f"[{spec.name}] Joint order mismatch!\n"
             f"  MJCF ({len(mj_hinge_joints)}): {mj_hinge_joints}\n"
-            f"  YAML ({len(spec.joint_names)}): {list(spec.joint_names)}"
+            f"  YAML ({len(spec.all_joint_names)}): {list(spec.all_joint_names)}"
         )
 
     # 2. Body existence & moving-body check (required by PartyMimic Kinematics)
@@ -106,10 +119,10 @@ def validate_robot(name: str, sim_steps: int = 100) -> dict:
     # 3. FK standing check & self-collision check
     m = _add_ground_and_actuators(spec)
     d = mujoco.MjData(m)
-    q0 = np.array(spec.default_joint_pos_list(), dtype=np.float64)
+    q0 = np.array(spec.default_joint_pos_list() + spec.default_auxiliary_joint_pos_list(), dtype=np.float64)
     d.qpos[0:3] = spec.init_pos
     d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
-    d.qpos[7 : 7 + spec.num_joints] = q0
+    d.qpos[7 : 7 + len(q0)] = q0
     mujoco.mj_forward(m, d)
 
     # Measure foot min z & settle robot onto ground plane
@@ -128,21 +141,29 @@ def validate_robot(name: str, sim_steps: int = 100) -> dict:
     wrist_xy = [float(np.linalg.norm(d.xpos[wid, :2] - d.xpos[pelvis_id, :2])) for wid in wrist_ids]
 
     # Count robot-robot self-collisions at standing pose
-    ground_gid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, "s0_ground")
-    self_contacts = []
-    for c_i in range(d.ncon):
-        c = d.contact[c_i]
-        if c.geom1 != ground_gid and c.geom2 != ground_gid and c.dist < -0.005:
-            g1 = m.geom(c.geom1).name or f"geom{c.geom1}"
-            g2 = m.geom(c.geom2).name or f"geom{c.geom2}"
-            self_contacts.append((g1, g2, round(float(c.dist), 4)))
+    ground_gids = set(np.flatnonzero(m.geom_type == mujoco.mjtGeom.mjGEOM_PLANE))
+
+    def self_contacts():
+        for c in d.contact:
+            if c.geom1 not in ground_gids and c.geom2 not in ground_gids and c.dist < -0.005:
+                g1 = m.geom(c.geom1).name or f"geom{c.geom1}"
+                g2 = m.geom(c.geom2).name or f"geom{c.geom2}"
+                yield g1, g2, round(float(c.dist), 4)
+
+    initial_contacts = list(self_contacts())
+
+    def step_checked():
+        mujoco.mj_step(m, d)
+        contact = next(self_contacts(), None)
+        if contact:
+            raise AssertionError(f"[{spec.name}] Self-collision during standing validation: {contact}")
 
     # 4. Run control steps (50 Hz, 10 x 2ms substeps) of PD standing
     d.ctrl[:] = q0
     max_tilt = 0.0
     for _ in range(sim_steps):
         for _ in range(10):  # 10 * 2ms = 20ms
-            mujoco.mj_step(m, d)
+            step_checked()
         if not np.all(np.isfinite(d.qpos)) or not np.all(np.isfinite(d.qvel)):
             raise RuntimeError(f"[{spec.name}] NaN/Inf during PD standing validation!")
         # Gravity projection z in pelvis frame
@@ -173,12 +194,14 @@ def validate_robot(name: str, sim_steps: int = 100) -> dict:
             mujoco.mj_resetData(m, d)
             d.qpos[0:3] = spec.init_pos
             d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
-            d.qpos[7 : 7 + spec.num_joints] = q0
+            d.qpos[7 : 7 + len(q0)] = q0
             d.ctrl[:] = q0
             mujoco.mj_forward(m, d)
             clr = audit_hand_envelope_clearance(m, d, spec, hspec)
+            if clr["collision"]:
+                raise AssertionError(f"[{spec.name}] Mounted hand {hname!r} collision: {clr}")
             for _ in range(10):
-                mujoco.mj_step(m, d)
+                step_checked()
             if not np.all(np.isfinite(d.qpos)) or not np.all(np.isfinite(d.qvel)):
                 raise RuntimeError(f"[{spec.name}] NaN/Inf with mounted hand {hname!r}!")
             hands_report[hname] = {
@@ -192,6 +215,7 @@ def validate_robot(name: str, sim_steps: int = 100) -> dict:
     report = {
         "robot": spec.name,
         "num_joints": spec.num_joints,
+        "auxiliary_joint_names": spec.auxiliary_joint_names,
         "total_mass_kg": round(total_mass, 3),
         "init_pelvis_z": round(pelvis_z_raw, 4),
         "final_pelvis_z": round(final_pelvis_z, 4),
@@ -199,10 +223,10 @@ def validate_robot(name: str, sim_steps: int = 100) -> dict:
         "final_foot_link_z": [round(z, 4) for z in final_foot_z],
         "wrist_horiz_dist": [round(x, 4) for x in wrist_xy],
         "max_tilt_deg": round(float(np.degrees(max_tilt)), 2),
-        "self_collisions_gt_5mm": self_contacts,
+        "self_collisions_gt_5mm": initial_contacts,
         "eval_closed_chain": eval_closed_chain_ok,
         "hands": hands_report,
-        "passed": len(self_contacts) == 0 and final_pelvis_z > 0.5 * spec.morphology.standing_pelvis_z_m and max_tilt < 0.6,
+        "passed": not initial_contacts and final_pelvis_z > 0.5 * spec.morphology.standing_pelvis_z_m and max_tilt < 0.6,
     }
     if not report["passed"]:
         raise AssertionError(f"[{spec.name}] Standing validation failed: {json.dumps(report, indent=2)}")

@@ -353,7 +353,13 @@ def evaluate_pt_checkpoint(
     ck = torch.load(str(ckpt_path), map_location=device, weights_only=False)
     a_ = ck.get("args", {})
     ckpt_robot = a_.get("robot") or ck.get("robot")
-    eff_robot = ckpt_robot or robot_name
+    if robot_name and ckpt_robot:
+        if get_robot_spec(str(robot_name)).name != get_robot_spec(str(ckpt_robot)).name:
+            raise ValueError(
+                f"Checkpoint robot {ckpt_robot!r} does not match requested --robot {robot_name!r}; "
+                "cross-robot evaluation is only supported via MuJoCo Sim2Sim ONNX/YAML with --allow-cross-robot"
+            )
+    eff_robot = robot_name or ckpt_robot
     if not eff_robot:
         raise ValueError(f"Cannot resolve robot for checkpoint {ckpt_path}; pass --robot")
     robot = get_robot(str(eff_robot))
@@ -686,7 +692,7 @@ def _eval_sim2sim_stillness(evaluator: Any, policy: Any) -> dict[str, Any]:
         q_s, qd_s = evaluator.read_joint_state()
         quat_s, angvel_b = evaluator.read_root_imu()
         try:
-            q_target, _ = policy.step(q_s, qd_s, quat_s, angvel_b, ref_win)
+            q_target, _ = policy.step(q_s, qd_s, quat_s, angvel_b, ref_win, input_in_target_order=True)
         except Exception:
             completed, failure_code = False, "POLICY_ERR"
             break
@@ -694,7 +700,7 @@ def _eval_sim2sim_stillness(evaluator: Any, policy: Any) -> dict[str, Any]:
             completed, failure_code = False, "POLICY_ERR"
             break
 
-        evaluator._apply_pd_and_step(q_target, policy.cfg.joint_kp, policy.cfg.joint_kd, policy.cfg.effort_limit, step_idx=t)
+        evaluator._apply_pd_and_step(q_target, *evaluator.control_gains(policy), step_idx=t)
         mujoco.mj_forward(evaluator.model, evaluator.data)
 
         q_finite = bool(np.all(np.isfinite(evaluator.data.qpos)) and np.all(np.isfinite(evaluator.data.qvel)))
@@ -1004,6 +1010,7 @@ def _rollout_sim2sim_clip(
     kp_errs_mm: list[float] = []
     kp_ori_errs_deg: list[float] = []
     recovery_kp_errs_mm: list[float] = []
+    tracking_errors = []
     sat_ratios: list[float] = []
     q_targets: list[np.ndarray] = []
     self_coll_flags: list[bool] = []
@@ -1029,7 +1036,7 @@ def _rollout_sim2sim_clip(
         q_s, qd_s = evaluator.read_joint_state()
         quat_s, angvel_b = evaluator.read_root_imu()
         try:
-            q_target, _ = policy.step(q_s, qd_s, quat_s, angvel_b, ref_win)
+            q_target, _ = policy.step(q_s, qd_s, quat_s, angvel_b, ref_win, input_in_target_order=True)
         except Exception:
             if not fell:
                 fell, failure_code, t_fail = True, "POLICY_ERR", int(t)
@@ -1041,9 +1048,7 @@ def _rollout_sim2sim_clip(
 
         sat = evaluator._apply_pd_and_step(
             q_target,
-            policy.cfg.joint_kp,
-            policy.cfg.joint_kd,
-            policy.cfg.effort_limit,
+            *evaluator.control_gains(policy),
             wrist_payload_kg=wrist_payload_kg,
             disturbance_fn=disturbance_fn,
             step_idx=t,
@@ -1108,6 +1113,11 @@ def _rollout_sim2sim_clip(
 
                 if math.isfinite(b_err):
                     body_errs_mm.append(b_err)
+                    tracking_errors.append((
+                        1000 * np.linalg.norm(sim_p - r_p),
+                        _rot_angle_deg_np(ref_kp_anc_R[1], sim_kp_R[1]),
+                        1000 * np.linalg.norm(ref_kp_anc_p[2:4] - sim_kp_p[2:4], axis=-1).mean(),
+                    ))
                 if math.isfinite(k_err):
                     kp_errs_mm.append(k_err)
                     if post_disturb_start_step is not None and t >= post_disturb_start_step:
@@ -1181,6 +1191,9 @@ def _rollout_sim2sim_clip(
         "completed": not fell,
         "progress": float(completed_steps) / float(n_steps),
         "body_pos_err_mm": float(np.mean(body_errs_mm)) if body_errs_mm else None,
+        "pelvis_pos_err_mm": float(np.mean([x[0] for x in tracking_errors])) if tracking_errors else None,
+        "torso_ori_err_deg": float(np.mean([x[1] for x in tracking_errors])) if tracking_errors else None,
+        "wrist_pos_err_mm": float(np.mean([x[2] for x in tracking_errors])) if tracking_errors else None,
         "kp_pos_err_mm": float(np.mean(kp_errs_mm)) if kp_errs_mm else None,
         "kp_ori_err_deg": float(np.mean(kp_ori_errs_deg)) if kp_ori_errs_deg else None,
         "failure_code": failure_code,
@@ -1268,7 +1281,7 @@ def _eval_sim2sim_disturbance_test(
             q_s, qd_s = evaluator.read_joint_state()
             quat_s, angvel_b = evaluator.read_root_imu()
             try:
-                q_target, _ = policy.step(q_s, qd_s, quat_s, angvel_b, ref_win)
+                q_target, _ = policy.step(q_s, qd_s, quat_s, angvel_b, ref_win, input_in_target_order=True)
             except Exception:
                 stand_fell = True
                 break
@@ -1277,9 +1290,7 @@ def _eval_sim2sim_disturbance_test(
                 break
             evaluator._apply_pd_and_step(
                 q_target,
-                policy.cfg.joint_kp,
-                policy.cfg.joint_kd,
-                policy.cfg.effort_limit,
+                *evaluator.control_gains(policy),
                 wrist_payload_kg=0.0,  # payload already in model.body_mass
                 disturbance_fn=push_stand,
                 step_idx=t,
@@ -1548,6 +1559,10 @@ def evaluate_sim2sim_checkpoint(
     *,
     robot_name: str | None = None,
     closed_chain: bool = False,
+    neck_mode: str = "neutral_pd",
+    pd_source: str = "policy",
+    effort_source: str = "policy",
+    allow_cross_robot: bool = False,
     hand_name: str | None = None,
     object_payload_kg: float | None = None,
     run_dex_baseline: bool = False,
@@ -1573,13 +1588,20 @@ def evaluate_sim2sim_checkpoint(
     if ckpt_path.suffix.lower() == ".onnx":
         cfg = dataclasses.replace(cfg, model_path=ckpt_path.expanduser().resolve())
 
-    eff_robot = cfg.robot or robot_name
+    eff_robot = robot_name or cfg.robot
     if not eff_robot:
         raise ValueError(f"Cannot resolve robot for checkpoint {ckpt_path}; pass --robot")
     spec = get_robot_spec(str(eff_robot))
     hand_spec = get_hand_spec(spec.name, hand_name) if hand_name else None
-    policy = Sparse5RuntimePolicy(cfg, expected_robot=spec.name)
-    evaluator = Sim2SimEvaluator(spec, closed_chain=closed_chain, hand_spec=hand_spec)
+    from s0_bridge.sim2sim.control import ControlStats
+
+    policy = Sparse5RuntimePolicy(cfg, target_joint_names=spec.joint_names)
+    evaluator = Sim2SimEvaluator(
+        spec, closed_chain=closed_chain, hand_spec=hand_spec, neck_mode=neck_mode,
+        pd_source=pd_source, effort_source=effort_source, allow_cross_robot=allow_cross_robot,
+    )
+    evaluator.configure(policy)
+    main_stats = ControlStats(evaluator.names)
 
     # Reference FK model (open-chain training MJCF matching tracked_bodies / sparse5_bodies)
     ref_model = mujoco.MjModel.from_xml_path(str(spec.mjcf_path))
@@ -1639,6 +1661,7 @@ def evaluate_sim2sim_checkpoint(
             kp_in_tracked=kp_in_tracked,
             z_stand_feet=z_stand_feet,
         )
+        main_stats.merge(evaluator.stats)
         internal = rec.pop("_internal")
         total_rate_sq += internal["rate_sq_sum"]
         total_rate_cnt += internal["rate_count"]
@@ -1802,7 +1825,14 @@ def evaluate_sim2sim_checkpoint(
         if not r["completed"]
     ]
 
+    tracking = {}
+    for key in ("pelvis_pos_err_mm", "torso_ori_err_deg", "wrist_pos_err_mm"):
+        values = [row[key] for row in per_clip if row[key] is not None]
+        tracking[key] = float(np.mean(values)) if values else None
     res: dict[str, Any] = {
+        **tracking,
+        **evaluator.metadata(),
+        **main_stats.report(),
         "backend": "mujoco_sim2sim_closed_chain" if closed_chain else "mujoco_sim2sim",
         "robot": spec.name,
         "iter": parse_iter_from_name(ckpt_path),
@@ -2099,6 +2129,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-batch-envs", type=int, default=256, help="Max GPU envs per batch for .pt eval")
     parser.add_argument("--max-clips-per-subset", type=int, default=None, help="Optional cap on clips per subset")
     parser.add_argument("--fast-proxy", action="store_true", help="Deterministic balanced screening slice (~25 clips: max 6/subset + up to 8 LAFAN1)")
+    from s0_bridge.sim2sim.control import add_control_args
+
+    add_control_args(parser)
     parser.add_argument("--closed-chain", action="store_true", help="Use closed-chain MJCF in MuJoCo Sim2Sim (e.g. AgiBot A3)")
     parser.add_argument("--hand", type=str, default=None, help="Optional dexterous hand inertia profile (e.g. dex3_1, omnihand_std, inspire_rh56)")
     parser.add_argument("--object-payload-kg", type=float, default=None, help="Optional grasped object payload (kg/hand) for --dex-baseline")
@@ -2116,6 +2149,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
+    from s0_bridge.sim2sim.control import control_options
+
     args = build_parser().parse_args(argv)
 
     if args.from_json is not None:
@@ -2154,6 +2189,8 @@ def main(argv: list[str] | None = None) -> None:
 
         suffix = ckpt_path.suffix.lower()
         if suffix == ".pt":
+            if args.pd_source != "policy" or args.effort_source != "policy" or args.neck_mode != "neutral_pd" or args.allow_cross_robot:
+                raise ValueError("Control overrides and cross-robot evaluation require an exported YAML/ONNX bundle")
             if args.hand is not None or args.dex_baseline or args.object_payload_kg is not None:
                 raise ValueError(
                     "--hand, --object-payload-kg, and --dex-baseline are only supported for CPU MuJoCo "
@@ -2177,6 +2214,7 @@ def main(argv: list[str] | None = None) -> None:
                 entries,
                 robot_name=args.robot,
                 closed_chain=args.closed_chain,
+                **control_options(args),
                 hand_name=args.hand,
                 object_payload_kg=args.object_payload_kg,
                 run_dex_baseline=bool(args.dex_baseline),
@@ -2213,6 +2251,11 @@ def main(argv: list[str] | None = None) -> None:
             "per_subset": res["per_subset"],
         }
         for opt_key in (
+            "pelvis_pos_err_mm", "torso_ori_err_deg", "wrist_pos_err_mm",
+            "policy_robot", "cross_robot_eval", "pd_source", "effort_source", "neck_mode",
+            "joint_names", "kp", "kd", "effort_limit", "action_scale", "auxiliary_joint_names",
+            "auxiliary_kp", "auxiliary_kd", "auxiliary_effort_limit",
+            "torque_saturation_pct", "velocity_saturation_pct", "neck_tracking",
             "tier1_stillness_completed",
             "tier1_stillness_contact_steps",
             "torque_sat_pct",

@@ -10,6 +10,20 @@ from .mdp import inv_dim, invariant_features
 from .rotations import mm3, mv3, so3_exp, yaw_mat
 
 
+def init_policy_only(checkpoint, pi, pi_l, pi_avg):
+    """Seed the actor and its EMA from an exported or full PartyMimic checkpoint.
+
+    Both formats store the evaluation weights, including obs_norm and goal_norm,
+    under pi. No optimizer, learner statistics or training counters are restored.
+    """
+    state = checkpoint["pi"]
+    pi.load_state_dict(state)
+    pi_l.load_state_dict(state)
+    if pi_avg is not None:
+        pi_avg.module.load_state_dict(checkpoint.get("pi_ema", state))
+        pi_avg.n_averaged.fill_(1)
+
+
 def mlp(inp: int, hidden: list[int], out: int, act=nn.ELU, layer_norm: bool = False) -> nn.Sequential:
     layers, d = [], inp
     for h in hidden:

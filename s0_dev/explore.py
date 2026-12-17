@@ -430,18 +430,18 @@ def _aggregate(rows):
     }
 
 
-def _session(policy_yaml, legacy_dex3):
+def _session(policy_yaml, legacy_dex3, options):
     from web.session import WebSimSession
 
     # Both conditions use the same hand model. The load is a hold-only external force.
     return WebSimSession(
-        robot="unitree_g1", hand_id="dex3_1", policy_yaml=policy_yaml, legacy_dex3=legacy_dex3, paused=True
+        **options, hand_id="dex3_1", policy_yaml=policy_yaml, legacy_dex3=legacy_dex3, paused=True
     )
 
 
-def _init_worker(policy_yaml, legacy_dex3):
+def _init_worker(policy_yaml, legacy_dex3, options):
     global _worker_session
-    _worker_session = _session(policy_yaml, legacy_dex3)
+    _worker_session = _session(policy_yaml, legacy_dex3, options)
     atexit.register(_worker_session.close)
 
 
@@ -449,10 +449,14 @@ def _evaluate(case, session=None):
     if session is None:
         session = _worker_session
     row = session._call(partial(_run_case, session, case))
-    return session.tracker_sha256, session.yaml_sha256, row
+    row.update(session.body.stats.report())
+    return session.tracker_sha256, session.yaml_sha256, row, session.body.metadata()
 
 
-def run_explore(policy_yaml, *, split, workers=8, slices=None, legacy_dex3=False):
+def run_explore(policy_yaml, *, split, workers=8, slices=None, legacy_dex3=False, robot="unitree_g1",
+                pd_source="policy", effort_source="policy", neck_mode="neutral_pd", allow_cross_robot=False):
+    options = dict(robot=robot, pd_source=pd_source, effort_source=effort_source,
+                   neck_mode=neck_mode, allow_cross_robot=allow_cross_robot)
     start = time.monotonic()
     selected = set(SLICES if slices is None else slices)
     if workers < 1 or not selected or not selected.issubset(SLICES):
@@ -460,22 +464,23 @@ def run_explore(policy_yaml, *, split, workers=8, slices=None, legacy_dex3=False
     policy_yaml = Path(policy_yaml).expanduser().resolve(strict=True)
     cases = [case for case in build_cases(split) if case.slice in selected]
     if workers == 1:
-        with _session(policy_yaml, legacy_dex3) as session:
+        with _session(policy_yaml, legacy_dex3, options) as session:
             results = [_evaluate(case, session) for case in cases]
     else:
         with ProcessPoolExecutor(
             max_workers=min(workers, len(cases)),
             mp_context=multiprocessing.get_context("spawn"),
             initializer=_init_worker,
-            initargs=(policy_yaml, legacy_dex3),
+            initargs=(policy_yaml, legacy_dex3, options),
         ) as pool:
             results = list(pool.map(_evaluate, cases))
-    bundles = {(onnx, yaml) for onnx, yaml, _ in results}
+    bundles = {(onnx, yaml) for onnx, yaml, _, _ in results}
     if len(bundles) != 1:
         raise RuntimeError("Workers loaded different policy bundles")
     onnx, yaml = bundles.pop()
-    rows = [row for _, _, row in results]
+    rows = [row for _, _, row, _ in results]
     return {
+        **results[0][3],
         "schema": "s0.capability_explore.v1",
         "split": split,
         "policy_yaml": str(policy_yaml),
@@ -495,6 +500,10 @@ def run_explore(policy_yaml, *, split, workers=8, slices=None, legacy_dex3=False
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    from s0_bridge.sim2sim.control import add_control_args, control_options
+
+    add_control_args(parser)
+    parser.add_argument("--robot", choices=("unitree_g1", "unitree_g1_plus"), default="unitree_g1")
     parser.add_argument("--policy", type=Path, required=True)
     parser.add_argument("--split", choices=("dev", "heldout"), required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -504,7 +513,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     slices = None if args.slices is None else [s.strip() for s in args.slices.split(",")]
     report = run_explore(
-        args.policy, split=args.split, workers=args.workers, slices=slices, legacy_dex3=args.legacy_dex3
+        args.policy, split=args.split, workers=args.workers, slices=slices, legacy_dex3=args.legacy_dex3,
+        robot=args.robot, **control_options(args)
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")

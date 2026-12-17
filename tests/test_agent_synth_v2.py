@@ -418,7 +418,7 @@ def test_s0_synth_cli_splits_stability_resume_and_legacy_stage(tmp_path: Path) -
     assert resumed_by_stem["synth_unitree_g1_static_balance_0001"] is True
     assert resumed_by_stem["synth_unitree_g1_static_balance_0002"] is False
 
-    # Strict resume invalidation: changing seed MUST re-solve (not return resumed=True)!
+    # A seed change must fail closed until an explicit overwrite, then re-solve.
     argv_seed_change = [
         "--robot",
         "unitree_g1",
@@ -433,7 +433,9 @@ def test_s0_synth_cli_splits_stability_resume_and_legacy_stage(tmp_path: Path) -
         "--seed",
         "999",
     ]
-    synth_gen.main(argv_seed_change)
+    with pytest.raises(subprocess.CalledProcessError):
+        synth_gen.main(argv_seed_change)
+    synth_gen.main([*argv_seed_change, "--overwrite"])
     summary_seed = json.loads(summary_p.read_text(encoding="utf-8"))
     assert summary_seed["ok"] == 1
     assert summary_seed["records"][0].get("resumed") is not True

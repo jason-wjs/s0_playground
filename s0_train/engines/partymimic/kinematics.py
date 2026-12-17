@@ -29,6 +29,9 @@ class Kinematics:
             if m.body_jntnum[b] == 0:
                 continue  # fixed links are merged visually only; none are tracked
             jid = m.body_jntadr[b]
+            if m.joint(jid).name in robot.auxiliary_joint_names:
+                assert name not in tracked, f"Tracked body {name} depends on an auxiliary joint"
+                continue
             mj_to_local[b] = len(bodies)
             bodies.append(name)
             if m.jnt_type[jid] == mujoco.mjtJoint.mjJNT_FREE:
