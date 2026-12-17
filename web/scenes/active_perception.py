@@ -21,16 +21,21 @@ class LateralDeskCan(DeskCanToBasket):
     scene_id = "g1p_lateral_desk_can"
     display_name = "Lateral can search"
     item = "can"
+    desk_half_width = 0.78
+    basket_y = 0.35
+
+    def _can_xy(self, seed):
+        return 0.35, -0.68
 
     def build_spec(self, mspec, seed, robot_spec):
         super().build_spec(mspec, seed, robot_spec)
-        mspec.geom("desk_top").size[1] = 0.78
-        mspec.body("can").pos[:2] = [0.35, -0.68]
-        mspec.body("basket").pos[1] = 0.35
+        mspec.geom("desk_top").size[1] = self.desk_half_width
+        mspec.body("can").pos[:2] = self._can_xy(seed)
+        mspec.body("basket").pos[1] = self.basket_y
 
     def reset_state(self, model, data, seed, robot_spec):
         joint = data.joint("can_free")
-        joint.qpos[:2] = model.body("can").pos[:2] + np.random.default_rng(seed).uniform(-0.015, 0.015, 2)
+        joint.qpos[:2] = self._can_xy(seed) + np.random.default_rng(seed).uniform(-0.015, 0.015, 2)
         joint.qvel[:] = 0
 
     def sample(self, model, data):
@@ -54,6 +59,20 @@ class LateralDeskCan(DeskCanToBasket):
             "unassisted": not any(row.get("forced") for row in history),
         }
         return {**result, **evidence, "passed": result["passed"] and all(evidence.values())}
+
+
+class BilateralCanSearch(LateralDeskCan):
+    scene_id = "g1p_bilateral_can_search"
+    display_name = "Bilateral can search"
+    default_prompt = (
+        "Find the red can hidden on either the far left or far right end of the wide desk "
+        "and place it inside the central basket."
+    )
+    desk_half_width = 1.00
+    basket_y = 0.0
+
+    def _can_xy(self, seed):
+        return 0.35, 0.76 if seed % 2 == 0 else -0.76
 
 
 class CloseFloorPick(HomeFloorCrouchPick):

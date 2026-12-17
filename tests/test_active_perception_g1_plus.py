@@ -22,6 +22,8 @@ from web.scenes.oracles import _crate, _motion, _pick
 from web.session import DT, WebSimSession
 
 ROBOT = "unitree_g1_plus"
+BILATERAL_SCENE = "g1p_bilateral_can_search"
+PLUS_POLICY = ROOT / "outputs/deploy/unitree_g1_plus_s2_v1/policy_s2.yaml"
 POLICY = ROOT / "outputs/deploy/unitree_g1_s2_v6/policy_s2.yaml"
 
 
@@ -281,6 +283,93 @@ def test_mcp_checkpoint_images_and_audit(tmp_path):
         assert audit_turns_zero_leakage(log, tmp_path)
 
 
+def _geom_pixels(seg, model, name):
+    return np.argwhere((seg[:, :, 0] == model.geom(name).id) & (seg[:, :, 1] == mj.mjtObj.mjOBJ_GEOM))
+
+
+def test_bilateral_neutral_view():
+    images = []
+    for seed, y in [(0, 0.76), (1, -0.76)]:
+        world = compose_world(ROBOT, "dex3_1", BILATERAL_SCENE, seed=seed)
+        model = world.model
+        body, data = BodyControl(world), mj.MjData(model)
+        body.reset(data, seed)
+        assert data.geom("desk_top").xpos[1] == data.body("basket").xpos[1] == 0
+        can = data.body("can").xpos
+        np.testing.assert_allclose(can[:2], [0.35, y], atol=0.015)
+        assert can[2] - model.geom("can_geom").size[1] >= data.body("desk").xpos[2]
+        with mj.Renderer(model, height=360, width=480) as renderer:
+            renderer.update_scene(data, camera="web_head_cam")
+            images.append(renderer.render())
+            renderer.enable_segmentation_rendering()
+            renderer.update_scene(data, camera="web_head_cam")
+            seg = renderer.render()
+            assert len(_geom_pixels(seg, model, "can_geom")) == 0
+            assert len(_geom_pixels(seg, model, "basket_base")) > 1000
+        # A session can change seeds without recompiling its world.
+        body.reset(data, 1 - seed)
+        assert data.body("can").xpos[1] == pytest.approx(-y, abs=0.015)
+    np.testing.assert_allclose(*images, atol=1, rtol=0)
+
+
+def _bilateral_commands(seed):
+    # Calibrate each sidestep for the native tracker's measured lateral travel.
+    if seed == 0:
+        hand, sign = "left", 1
+        approach, carry = _motion(1.6, step=0.48, wait=0.3), _motion(2.5, step=-0.84)
+        x, y, drop = 0.34, 0.20, [0.50, 0, 0.92]
+    else:
+        hand, sign = "right", -1
+        approach, carry = _motion(1.8, step=-0.55, wait=0.3), _motion(1.8, step=0.55)
+        x, y, drop = 0.36, -0.21, [0.49, 0, 0.90]
+
+    def reach(seconds, path, **options):
+        return _motion(seconds, **{hand: path}, **options)
+
+    return [
+        approach,
+        reach(1.4, [[0.16, sign * 0.24, 0.94], [x, y, 0.97]]),
+        reach(0.65, [x, y, 0.76]),
+        reach(0.4, [x, y, 0.76], closed=True),
+        reach(0.7, [0.35, sign * 0.21, 0.985], closed=True),
+        carry,
+        reach(0.8, drop, closed=True),
+        reach(0.55, [0.45, sign * 0.06, 1.06], wait=3.0),
+    ]
+
+
+@pytest.mark.parametrize("seed,yaw", [(0, 55), (1, -55)])
+def test_bilateral_discovery_and_real_physics_rollout(seed, yaw):
+    if not PLUS_POLICY.is_file() or not PLUS_POLICY.with_suffix(".onnx").is_file():
+        pytest.skip("Native G1+ deployment bundle unavailable")
+    with WebSimSession(
+        robot=ROBOT, hand_id="dex3_1", scene=BILATERAL_SCENE, seed=seed, policy_yaml=PLUS_POLICY
+    ) as s:
+        assert s.world.scene.no_weld(s.model)
+        receipt = s.execute({"gaze": {"yaw_deg": yaw}, "duration_s": 1.5}, source="agent")
+        assert receipt["status"] == "ok"
+        assert receipt["observation"]["neck"]["yaw_deg"] == pytest.approx(yaw, abs=2)
+        assert s.data.body("can").xmat[8] > 0.999
+        with mj.Renderer(s.model, height=360, width=480) as renderer:
+            renderer.enable_segmentation_rendering()
+            renderer.update_scene(s.data, camera="web_head_cam")
+            seen = _geom_pixels(renderer.render(), s.model, "can_geom")
+        assert len(seen) > 100 and np.linalg.norm(seen.mean(axis=0) - [180, 240]) < 80
+        xy = 1000 * seen.mean(axis=0)[::-1] / [479, 359]
+        hit = s.perceive([xy.tolist()], receipt["observation"]["observation_id"])["points"][0]
+        target = s._start().obs_frame.world_to_O_point(s.data.body("can").xpos)
+        assert hit["valid"] and np.linalg.norm(hit["pos_O"] - target) < 0.05
+
+        for i, command in enumerate(_bilateral_commands(seed)):
+            receipt = s.execute(command, source="agent", observe=False)
+            assert receipt["status"] == "ok", (i, receipt)
+        result = s.finish()
+        verifier = result["verifier"]
+        assert not result["fell"] and verifier["passed"], verifier
+        assert verifier["had_hand_lift"] and verifier["unassisted"]
+        assert verifier["resting"] and verifier["settled"] and not verifier["held"]
+
+
 @pytest.mark.parametrize(
     "scene,geom,pitch,yaw",
     [
@@ -306,10 +395,7 @@ def test_scene_visibility_and_verification(scene, geom, pitch, yaw):
 
             def pixels():
                 renderer.update_scene(s.data, camera="web_head_cam")
-                seg = renderer.render()
-                return np.argwhere(
-                    (seg[:, :, 0] == s.model.geom(geom).id) & (seg[:, :, 1] == mj.mjtObj.mjOBJ_GEOM)
-                )
+                return _geom_pixels(renderer.render(), s.model, geom)
 
             neutral = pixels()
             if pitch:
