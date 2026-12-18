@@ -497,6 +497,7 @@ def test_measured_waypoints_require_current_public_points_and_a_fixed_frame():
     assert "norm_xy" in json.dumps(command["gaze"]["properties"]["target_O"])
     prompt = build_codex_system_prompt("Reach", 2, measurement_refs=True)
     assert "norm_xy" in prompt and "then `robot_perceive`" not in prompt
+    assert 'points=[{"x"' in prompt and '"quat_wxyz"' in prompt and '"t_frac": 0.5' not in prompt
     assert "cmd-vs-measured" not in json.dumps(tools)
     assert "norm_xy" not in build_codex_system_prompt("Reach", 2)
     points = {"p": [0.4, -0.1, 0.8]}

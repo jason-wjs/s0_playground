@@ -346,7 +346,10 @@ class WebSimSession:
                 ' To raise a held object as you stand, specify pelvis_z and repeat the current grip on each '
                 'carrying hand with frame="pelvis" and no waypoints. This keeps each palm offset relative to '
                 'the pelvis. Omit the hand to keep its contact height. When rising or backing away after '
-                'release, set home=true on empty hands once they are clear of obstacles.'
+                'release, set home=true on empty hands once they are clear of obstacles. '
+                'If a pull would end beside or behind the hip, check for clear ground behind you. '
+                'A small backward base_move during the pull can keep the target in front. '
+                'Keep the held target in frame="O" and follow its path.'
             )
         return dict(
             robot=self.robot,

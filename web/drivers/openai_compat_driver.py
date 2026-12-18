@@ -13,12 +13,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from harness.mcp_server import MCP_TOOLS, pop_images, tools_for_gaze
+from harness.mcp_server import MCP_TOOLS, pop_images
 
 from .base import AgentDriver, DriverAvailability, _Run, _Stopped
 
 
-def _tools(capability, *, measurement_refs=False, grip_modes=None):
+def _tools(mcp_tools):
     return [
         {
             "type": "function",
@@ -28,7 +28,7 @@ def _tools(capability, *, measurement_refs=False, grip_modes=None):
                 "parameters": tool["inputSchema"],
             },
         }
-        for tool in tools_for_gaze(capability, measurement_refs=measurement_refs, grip_modes=grip_modes)
+        for tool in mcp_tools
     ]
 
 
@@ -120,7 +120,7 @@ class OpenAICompatDriver(AgentDriver):
         if not run.model:
             raise ValueError("Set model or S0_LLM_MODEL.")
         messages: list[dict[str, Any]] = [{"role": "user", "content": run.prompt}]
-        tools = _tools(run.gaze_capability, measurement_refs=run.measurement_refs, grip_modes=run.grip_modes)
+        tools = _tools(run.tools)
         final_finish_turn = False
         while True:
             run.check_stop()

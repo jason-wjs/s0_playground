@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from harness.broker import PROVENANCE_PUBLIC_MCP, build_codex_system_prompt
-from harness.mcp_server import MCP_TOOLS
+from harness.mcp_server import MCP_TOOLS, tools_for_gaze
 from web.drivers import (
     AgyDriver,
     CodexDriver,
@@ -254,6 +254,7 @@ def test_real_mcp_and_isolation(driver, cli, fake_home):
     events = []
     result = driver.run(Session(), config, events.append)
     _assert_turns(result, ["observe", "execute", "finish"])
+    assert json.loads((config.record_dir / "tools.json").read_text()) == MCP_TOOLS
     assert result.returncode == 0 and result.model == "custom-model"
     assert result.events_path.name == f"{driver.driver_id}_events.jsonl"
     assert _records(result.events_path)[-1] == {"type": "result", "status": "ok"}
@@ -391,6 +392,24 @@ def _tool(op, **params):
             }
         ],
     }
+
+
+def test_recorded_gaze_tools_match_http_request(api, tmp_path):
+    class Sensors(Session):
+        gaze_capability = "full"
+        feedback_mode = "b2"
+        agent_prompt_options = dict(
+            robot="unitree_g1_plus", hand_id="none", grip_modes=(), gaze_capability="full", measurement_refs=True
+        )
+
+    url, requests, responses, _, _ = api
+    responses.extend([_tool("observe"), _tool("finish", status="success", summary="Visible")])
+    config = DriverRunConfig("Check", tmp_path / "records", "student", api_base_url=url)
+    _assert_turns(OpenAICompatDriver().run(Sensors(), config), ["observe", "finish"])
+    tools = json.loads((config.record_dir / "tools.json").read_text())
+    assert tools == tools_for_gaze("full", measurement_refs=True, grip_modes=())
+    for _, _, body in requests:
+        assert [t["function"]["parameters"] for t in body["tools"]] == [t["inputSchema"] for t in tools]
 
 
 @pytest.mark.parametrize("from_env", [False, True], ids=["config", "env"])

@@ -21,6 +21,7 @@ from typing import Any, Literal, TextIO
 from urllib.parse import urlsplit
 
 from harness.broker import RobotBroker, _UnixHTTPServer, build_codex_system_prompt
+from harness.mcp_server import tools_for_gaze
 from harness.public_schema import public_turn
 from harness.verifier import FORBIDDEN_PATH_RE, FORBIDDEN_PRIVATE_TOKENS
 
@@ -336,6 +337,9 @@ class _Run:
         options = session.agent_prompt_options
         self.measurement_refs = options.get("measurement_refs", False)
         self.grip_modes = options.get("grip_modes") if self.measurement_refs else None
+        self.tools = tools_for_gaze(
+            self.gaze_capability, measurement_refs=self.measurement_refs, grip_modes=self.grip_modes
+        )
         self.model = model
         self.events = events
         self.on_event = on_event
@@ -346,7 +350,7 @@ class _Run:
         self.key = _resolve_api_key(config)
         self.broker = _LiveBroker(session, config, self.emit, self.key, self.cancel_event)
         safe_task = self.broker._sanitize_str(str(config.task_prompt or session.task_prompt))
-        self.prompt = build_codex_system_prompt(safe_task, config.max_calls, **session.agent_prompt_options)
+        self.prompt = build_codex_system_prompt(safe_task, config.max_calls, **options)
 
     def check_stop(self) -> None:
         if self.cancel_event.is_set():
@@ -416,6 +420,9 @@ class AgentDriver(ABC):
                     session, config, model, events, on_event, cancel_event, self.record_events
                 )
                 turns_path.touch()
+                # Audit a trajectory against the tools offered in that run. The
+                # public-field check alone cannot establish argument validity.
+                (directory / "tools.json").write_text(json.dumps(run.tools, sort_keys=True, indent=2) + "\n")
             except Exception as exc:  # noqa: BLE001 - path-free setup diagnostics
                 return DriverRunResult(
                     self.driver_id,

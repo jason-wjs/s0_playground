@@ -170,6 +170,8 @@ Prefer server environment variables `S0_LLM_URL`, `S0_LLM_MODEL` and `S0_LLM_KEY
 
 Edit **Custom Goal**, set **Max Calls** (default 20), then click **Run Agent**. Watch **Turn Log** or click **Stop Agent** to interrupt motion or inference. The finish call is free. Check the physical verifier separately from the driver's completion status. Driver events, tool turns and private images go under `runs/web/agent_<timestamp>/`.
 
+Live Agent saves the advertised MCP schemas in `tools.json` next to `agent_turns.jsonl`. Check each turn's `request` against the `inputSchema` for `robot_<op>` from that run before using it as a tool example. For instance, `points` takes objects such as `[{"x":450,"y":620}]`. A successful Python call or a clean privacy audit alone does not establish schema validity. The task verdict and visual grounding also need independent checks.
+
 ## Save and replay
 
 **Save Episode** writes `manifest.json`, `commands.jsonl`, `trajectory.npz` and `metrics.json` to `runs/web/<ep>/`. In **Replay & Inspector**, click **Load replay**, scrub **Frame**, then **Return to live**. The timeline uses recorded frames, including interrupted motions.

@@ -621,11 +621,15 @@ def build_codex_system_prompt(
         "before reaching. Use the coordinates in that view's frame `O`."
     )
     receipt = "a tracking receipt"
+    waypoint_timing = ' "t_frac": 0.5,'
     if measurement_refs:
         receipt = "a proprioceptive receipt"
+        waypoint_timing = ""
         vision_tip = (
             "Call `robot_observe` first. Use the fresh observation returned by each execute. "
-            "Use `robot_perceive` or `robot_perceive_region` when you need to inspect the geometry first."
+            'For geometry checks use points=[{"x":x,"y":y}] or boxes=[{"x1":x1,"y1":y1,"x2":x2,"y2":y2}]. '
+            'For a quaternion use "orientation":{"quat_wxyz":[w,x,y,z]}. '
+            'Omit t_frac for a single waypoint. For timed waypoints increase t_frac towards 1.'
         )
         if gaze_capability in ("target", "stabilize", "full"):
             camera_tip += (
@@ -671,7 +675,7 @@ COMMAND SCHEMA (`command` dict in `robot_execute`):
 - `torso_rpy_deg`: `[roll, pitch, yaw]` in degrees.
 - `hands`: `{{"left": ..., "right": ...}}` where each hand takes:
   - `frame`: `"O"` (world-fixed in current observation frame) or `"pelvis"` (moves with pelvis while walking/carrying),
-  - `waypoints`: list of `{{"pos": [x, y, z], "t_frac": 0.5, "orientation": "inward"|"down"|"up"|"forward"}}`,
+  - `waypoints`: list of `{{"pos": [x, y, z],{waypoint_timing} "orientation": "inward"|"down"|"up"|"forward"}}`,
   - `home`: true (return arm to neutral stance),
   - {grip}
 
