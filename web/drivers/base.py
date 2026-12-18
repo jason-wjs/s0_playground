@@ -331,6 +331,7 @@ class _Run:
     ):
         self.config = config
         self.gaze_capability = getattr(session, "gaze_capability", "locked")
+        self.measurement_refs = session.agent_prompt_options.get("measurement_refs", False)
         self.model = model
         self.events = events
         self.on_event = on_event
@@ -522,6 +523,8 @@ class _CliDriver(AgentDriver):
         }
         if run.gaze_capability != "locked":
             mcp["args"].extend(["--gaze-capability", run.gaze_capability])
+        if run.measurement_refs:
+            mcp["args"].append("--measurement-refs")
         with tempfile.TemporaryDirectory(prefix=f"s0_{self.driver_id}_") as tmp:
             workspace, home = Path(tmp) / "workspace", Path(tmp) / "home"
             workspace.mkdir(mode=0o700)

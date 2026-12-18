@@ -96,6 +96,7 @@ _RESPONSES = {
         "points": [
             {
                 **_fields("index label valid depth_m"),
+                "measurement_id": str,
                 "norm_xy": _VECTOR,
                 "pixel_xy": _VECTOR,
                 "pos_O": _OPTIONAL_VECTOR,
@@ -129,7 +130,8 @@ def _request_keys(schema):
 
 
 _REQUESTS = {
-    tool["name"].removeprefix("robot_"): _request_keys(tool["inputSchema"]) for tool in tools_for_gaze("full")
+    tool["name"].removeprefix("robot_"): _request_keys(tool["inputSchema"])
+    for tool in tools_for_gaze("full", measurement_refs=True)
 }
 # The broker also accepts flat commands and normalized coordinate arrays.
 _REQUESTS["execute"].update(_REQUESTS["execute"]["command"])

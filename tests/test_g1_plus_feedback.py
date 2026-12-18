@@ -7,7 +7,9 @@ import numpy as np
 import pytest
 
 from harness.broker import RobotBroker
+from harness.mcp_server import tools_for_gaze
 from s0_bridge.agent_api.odometry import G1Odometry
+from s0_data.agent_synth.online import CommandRejectedError, resolve_measured_waypoints
 from web.composer import BodyControl, compose_world
 from web.drivers.base import audit_turns_zero_leakage
 from web.recording import replay_episode_headless
@@ -97,3 +99,68 @@ def test_b2_telemetry_cannot_move_the_robot(monkeypatch, tmp_path):
             assert after[key] == before[key]
     assert json.loads((path / "manifest.json").read_text())["feedback_mode"] == "b2"
     assert replay_episode_headless(path)["max_qpos_diff"] == 0.0
+
+
+def _reach(pos, frame="O"):
+    return {"duration_s": 1.4, "hands": {"right": {"frame": frame, "waypoints": [{"pos": pos}]}}}
+
+
+def test_measured_waypoints_require_current_public_points_and_a_fixed_frame():
+    tools = tools_for_gaze("full", measurement_refs=True)
+    assert len(tools) == 5 and "measurement_id" in json.dumps(tools)
+    assert "measurement_id" not in json.dumps(tools_for_gaze("full"))
+    points = {"p": [0.4, -0.1, 0.8]}
+    ref = {"measurement_id": "p", "offset_O": [-0.05, 0, 0.03]}
+    cmd = _reach(ref)
+    numeric, used = resolve_measured_waypoints(cmd, points)
+    assert used == points and cmd == _reach(ref)
+    np.testing.assert_allclose(numeric["hands"]["right"]["waypoints"][0]["pos"], [0.35, -0.1, 0.83])
+    assert resolve_measured_waypoints(numeric, {})[0] is numeric
+    for bad in (
+        _reach(ref, "pelvis"), _reach(dict(ref, measurement_id="other")),
+        _reach(dict(ref, offset_O=[True, 0, 0])), _reach(dict(ref, offset_O=[1, 0, np.nan])),
+        _reach(dict(ref, world_pose=[0, 0, 0])),
+    ):
+        with pytest.raises(CommandRejectedError):
+            resolve_measured_waypoints(bad, points)
+
+
+def test_measured_reach_executes_and_replays_but_cannot_follow_a_moved_object(tmp_path):
+    with _session(scene="desk_can_to_basket") as s:
+        def public_point():
+            obs = s.observe()
+            # Select the red surface exclusively from the public RGB image.
+            r, g, b = np.asarray(obs["rgb"], dtype=float).transpose(2, 0, 1)
+            y, x = np.nonzero((r > 80) & (r > 1.8 * g) & (r > 1.8 * b))
+            xy = [1000 * np.median(x) / (r.shape[1] - 1), 1000 * np.median(y) / (r.shape[0] - 1)]
+            oid = obs["observation_id"]
+            point = s.perceive([xy], oid)["points"][0]
+            return oid, _reach({"measurement_id": point["measurement_id"], "offset_O": [-0.09, 0.0, 0.06]})
+
+        oid, request = public_point()
+        s._call(lambda: [s._idle() for _ in range(15)])
+        assert s.execute(request, oid)["status"] == "ok"
+        assert s.commands[0]["requested_command"] == request
+        assert s.execute(request, oid)["reason"] == "STALE_MEASUREMENT"
+        path = s.save_episode(tmp_path / "measured")
+        numeric = s.commands[0]["command"]
+        positions = [f["qpos"] for f in s.frames]
+        s.reset()
+        oid = s.observe()["observation_id"]
+        s._call(lambda: [s._idle() for _ in range(15)])
+        assert s.execute(numeric, oid)["status"] == "ok"
+        np.testing.assert_array_equal([f["qpos"] for f in s.frames], positions)
+
+        s.reset()
+        oid, request = public_point()
+        s.data.joint("can_free").qpos[1] -= 0.12  # Test-only scene intervention.
+        s._call(lambda: [s._idle() for _ in range(15)])
+        assert s.execute(request, oid)["reason"] == "STALE_MEASUREMENT"
+        assert len(s.frames) == 15
+    assert replay_episode_headless(path)["max_qpos_diff"] == 0.0
+    commands = path / "commands.jsonl"
+    entry = json.loads(commands.read_text().splitlines()[0])
+    entry["command"]["hands"]["right"]["waypoints"][0]["pos"][2] += 0.1
+    commands.write_text(json.dumps(entry) + "\n")
+    with pytest.raises(ValueError, match="Measured command"):
+        replay_episode_headless(path)

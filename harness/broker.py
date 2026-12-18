@@ -556,6 +556,7 @@ def build_codex_system_prompt(
     timing: str | None = None,
     dex3_pocket: bool = False,
     gaze_capability: str = "locked",
+    measurement_refs: bool = False,
 ) -> str:
     """Describe the active simulator. Defaults are for the native G1 MCP runner."""
     max_z = min(pelvis_bounds_m[1], MCP_PELVIS_Z_MAX_M)
@@ -613,6 +614,13 @@ def build_codex_system_prompt(
                 "Use their IDs for perception in each view's own O. Set pause_after_observe=true "
                 "to end at the first view and replan. Execute only from the latest view."
             )
+    if measurement_refs:
+        camera_tip += (
+            ' In frame O, a hand waypoint may use "pos":{"measurement_id":"<ID from robot_perceive>",'
+            '"offset_O":[0,0,0.05]} for a target 5 cm above the measured surface. '
+            'Use the latest observation only. Reobserve and remeasure if the target moves or a reference expires. '
+            'Use finger errors and the next image to check a grasp. Actual contact is unknown.'
+        )
     return f"""You are controlling a {robot} humanoid robot {hardware} in a physics simulator.
 
 TASK GOAL:
@@ -620,14 +628,14 @@ TASK GOAL:
 
 AVAILABLE MCP TOOLS (budget: {max_calls} calls; robot_finish is always allowed):
 1. `robot_observe()`: Capture a fresh ego RGB image (with 0-1000 X/Y axis ticks) and current proprioception in robot-centric frame `O` (origin on ground under pelvis, +X forward, +Y left, +Z up).
-2. `robot_perceive(observation_id, points)`: Unproject normalized `[x, y]` (0-1000) pixel coordinates from the current image into exact 3D metric coordinates `[x, y, z]` in frame `O`.
+2. `robot_perceive(observation_id, points)`: Unproject normalized `[x, y]` (0-1000) pixel coordinates from the current image into 3D surface measurements `[x, y, z]` in frame `O`.
 3. `robot_perceive_region(observation_id, boxes)`: Unproject `[x1, y1, x2, y2]` (0-1000) boxes into robust 3D bounding boxes (`median_O`, `center_O`, `bbox_min_O`, `bbox_max_O`, `size_m`) in frame `O`.
 4. `robot_execute(observation_id, command)`: Execute a whole-body parallel command and receive a tracking receipt + fresh observation.
 5. `robot_finish(status, summary)`: End the episode. Set `status="success"` ONLY if you have visually confirmed the task goal is genuinely completed; otherwise set `status="failed"`.
 
 HARDWARE & CAMERA FACTS:
 {camera_tip}
-- Always call `robot_observe` first, then `robot_perceive` / `robot_perceive_region` on visible targets before reaching so your 3D coordinates in frame `O` are exact.
+- Always call `robot_observe` first, then `robot_perceive` / `robot_perceive_region` on visible targets before reaching. Use the coordinates in that view's frame `O`.
 - Palm orientation presets: `"inward"`, `"down"`, `"up"`, `"forward"`, or custom `{{"normal": [nx,ny,nz], "fingers": [fx,fy,fz]}}`.
 {orientation_tips}
 

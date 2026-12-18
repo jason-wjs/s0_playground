@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 import time
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Sequence
 
@@ -106,6 +107,40 @@ class CommandRejectedError(ValueError):
         self.message: str = str(message)
         self.details: dict[str, Any] = dict(details or {})
         super().__init__(f"[{self.reason}] {self.message}")
+
+
+def resolve_measured_waypoints(command: dict, points_O: dict) -> tuple[dict, dict]:
+    """Expand public point IDs in hand targets. The caller supplies one exposure's points.
+
+    Return a numeric DSL command and the public values used for replay. Ordinary
+    numeric requests pass through without copying or changing their precision.
+    """
+    hands = command.get("hands") if isinstance(command, dict) else None
+    if not isinstance(hands, dict):
+        return command, {}
+    resolved, used = command, {}
+    for side, hand in hands.items():
+        waypoints = hand.get("waypoints") if isinstance(hand, dict) else None
+        if not isinstance(waypoints, list):
+            continue  # Invalid numeric commands are diagnosed by the DSL parser.
+        for i, wp in enumerate(waypoints):
+            ref = wp.get("pos") if isinstance(wp, dict) else None
+            if not isinstance(ref, dict):
+                continue
+            if hand.get("frame", "O") != "O" or ref.keys() != {"measurement_id", "offset_O"}:
+                raise CommandRejectedError("INVALID_SCHEMA", "Use a point ID and offset_O in frame O.")
+            key, offset = ref["measurement_id"], ref["offset_O"]
+            if not isinstance(key, str) or key not in points_O:
+                raise CommandRejectedError("STALE_MEASUREMENT", "Measure the point again in the latest view.")
+            if not (isinstance(offset, list) and len(offset) == 3
+                    and all(type(x) in (int, float) and math.isfinite(x) for x in offset)):
+                raise CommandRejectedError("INVALID_SCHEMA", "offset_O must contain three finite metres.")
+            if resolved is command:
+                resolved = deepcopy(command)
+            point = _ensure_finite_vec(points_O[key], 3, "pos_O")
+            used[key] = point.tolist()
+            resolved["hands"][side]["waypoints"][i]["pos"] = (point + offset).tolist()
+    return resolved, used
 
 
 # ---------------------------------------------------------------------------

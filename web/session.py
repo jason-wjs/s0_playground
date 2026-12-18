@@ -10,7 +10,7 @@ import time
 from collections import deque
 from concurrent.futures import Future
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import mujoco as mj
@@ -35,6 +35,7 @@ from s0_data.agent_synth.online import (
     OnlineStartState,
     palm_axes_from_quat,
     pelvis_z_bounds,
+    resolve_measured_waypoints,
     se2_from_pelvis,
     wrist_to_palm_pose,
     yaw_from_quat_wxyz,
@@ -58,6 +59,7 @@ class _Exposure:
     control: ObsFrameO
     judge: ObsFrameO
     tick: int
+    points: dict[str, tuple] = field(default_factory=dict)
 
 
 def _finite_number(value):
@@ -268,6 +270,7 @@ class WebSimSession:
             camera=self.world.head_cam_name,
             camera_tilt_deg=45.30 if self.has_neck else HEAD_TILT_DEG,
             gaze_capability=self.gaze_capability,
+            measurement_refs=self.odometry is not None,
             pitch_bounds_deg=self.compiler.waist_pitch_bounds_deg,
             pelvis_bounds_m=pelvis_z_bounds(self.spec.morphology.height_m),
             timing=(
@@ -584,6 +587,44 @@ class WebSimSession:
             "fell": self.fell,
         }
 
+    def _resolve(self, command, observation_id):
+        if self.odometry is None:
+            return command, {}
+        exposure = self._obs.get(observation_id)
+        current = exposure and observation_id == self.latest_observation_id
+        return resolve_measured_waypoints(command, exposure.points if current else {})
+
+    def _check_points(self, exposure, points):
+        """Veto a vanished surface after a live wait using only the head depth camera.
+
+        The target remains the rounded public measurement. A new depth sample
+        cannot silently move it. This detects occlusions, not object identity.
+        """
+        if exposure.tick == len(self.frames):
+            return
+        from harness.env_adapter import camera_intrinsics
+
+        self._renderer.enable_depth_rendering()
+        try:
+            self._renderer.update_scene(self.data, camera=self.world.head_cam_name)
+            depth = self._renderer.render()
+        finally:
+            self._renderer.disable_depth_rendering()
+        height, width = depth.shape
+        fx, fy, cx, cy = camera_intrinsics(width, height, exposure.camera["fovy_deg"])
+        origin, rotation = camera_pose(*self.data.qpos[self.body.aux_q])
+        torso, axes = self._torso(observation=True)
+        for point in points.values():
+            target = exposure.camera["obs_frame"].O_to_world_point(point)
+            x, y, z = rotation.T @ (axes.T @ (target - torso) - origin)
+            if z < -0.05:
+                u, v = round(cx - fx * x / z), round(cy + fy * y / z)
+                if 2 <= u < width - 2 and 2 <= v < height - 2:
+                    patch = depth[v - 2:v + 3, u - 2:u + 3]
+                    if abs(float(np.median(patch)) + z) <= 0.025:
+                        continue
+            raise CommandRejectedError("STALE_MEASUREMENT", "Surface changed or out of view. Measure again.")
+
     def _compile(self, command, observation_id=None, frame=None, *, agent=False):
         if observation_id is not None:
             if observation_id not in self._obs:
@@ -628,7 +669,8 @@ class WebSimSession:
         def preview():
             t = time.perf_counter()
             try:
-                _, traj, _ = self._compile(command_dict, observation_id, agent=observation_id is not None)
+                body, _ = self._resolve(command_dict, observation_id)
+                _, traj, _ = self._compile(body, observation_id, agent=observation_id is not None)
             except (ValueError, TypeError, KeyError, OverflowError) as exc:
                 return _reject(exc)
             pos = traj.sparse5_pos_W
@@ -700,6 +742,13 @@ class WebSimSession:
         try:
             if self.fell:
                 raise CommandRejectedError("FELL", "Reset before executing another command.")
+            exposure = self._obs.get(observation_id)
+            if exposure is not None:
+                entry.update(observation_id=observation_id, exposure_sim_step=exposure.tick)
+            command, points = self._resolve(command, observation_id)
+            if points:
+                entry.update(requested_command=entry["command"], command=command, points_O=points)
+                self._check_points(exposure, points)
             frame, traj, target_w = self._compile(command, observation_id, frame, agent=source == "agent")
         except (ValueError, TypeError, KeyError, OverflowError) as exc:
             rejected = _reject(exc)
@@ -971,6 +1020,12 @@ class WebSimSession:
                 "points": perceive_points_in_O(depth, values, **params),
                 "rgb": render_marked_rgb(rgb, values),
             }
+            if self.odometry is not None:
+                for point in result["points"]:
+                    if point["valid"]:
+                        key = f"{oid}/p{len(exposure.points) + 1}"
+                        exposure.points[key] = tuple(point["pos_O"])
+                        point["measurement_id"] = key
         return {"status": "ok", "observation_id": oid, **result}
 
     def perceive(self, points_px, observation_id=None):

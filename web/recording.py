@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import numpy as np
 
-from s0_data.agent_synth.online import ObsFrameO
+from s0_data.agent_synth.online import ObsFrameO, resolve_measured_waypoints
 
 from .registry import ROOT
 
@@ -151,6 +151,11 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
             if entry.get("operation") == "push":
                 s.apply_push(**entry["command"])
             else:
+                if "requested_command" in entry:
+                    numeric, used = resolve_measured_waypoints(entry["requested_command"], entry["points_O"])
+                    if (numeric != entry["command"] or used != entry["points_O"]
+                            or any(not key.startswith(entry["observation_id"] + "/") for key in used)):
+                        raise ValueError("Measured command replay mismatch")
                 frame = ObsFrameO(*entry["frame"])
                 max_steps = int(steps_executed) if entry["status"] == "cancelled" else None
                 result = s._call(

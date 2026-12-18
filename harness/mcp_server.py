@@ -376,15 +376,30 @@ _TOOL_NAME_TO_OP: dict[str, str] = {
 GAZE_CAPABILITIES = ("locked", "angle", "target", "stabilize", "full")
 
 
-def tools_for_gaze(gaze_capability="locked"):
+def tools_for_gaze(gaze_capability="locked", *, measurement_refs=False):
     """Build a session-local schema. Native and streaming harnesses default to locked."""
     if gaze_capability not in GAZE_CAPABILITIES:
         raise ValueError("Unknown gaze capability")
     tools = deepcopy(MCP_TOOLS)
-    if gaze_capability == "locked":
-        return tools
     execute = next(t for t in tools if t["name"] == "robot_execute")
     props = execute["inputSchema"]["properties"]["command"]["properties"]
+    if measurement_refs:
+        reference = {
+            "type": "object",
+            "description": "A valid robot_perceive point in this observation, plus an offset in O (metres).",
+            "additionalProperties": False,
+            "required": ["measurement_id", "offset_O"],
+            "properties": {
+                "measurement_id": {"type": "string"},
+                "offset_O": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+            },
+        }
+        numeric = _HAND_COMMAND_SCHEMA["properties"]["waypoints"]["items"]["properties"]["pos"]
+        for hand in props["hands"]["properties"].values():
+            waypoint = hand["properties"]["waypoints"]["items"]["properties"]
+            waypoint["pos"] = {"oneOf": [deepcopy(numeric), reference]}
+    if gaze_capability == "locked":
+        return tools
     angles = {
         "pitch_deg": {"type": "number", "minimum": -25, "maximum": 36},
         "yaw_deg": {"type": "number", "minimum": -115, "maximum": 115},
@@ -430,9 +445,9 @@ def pop_images(response):
 class MCPServerHandler:
     """Protocol-level JSON-RPC 2.0 MCP handler (directly unit-testable in-process)."""
 
-    def __init__(self, client: BrokerClientProtocol, gaze_capability="locked") -> None:
+    def __init__(self, client: BrokerClientProtocol, gaze_capability="locked", *, measurement_refs=False) -> None:
         self.client = client
-        self.tools = tools_for_gaze(gaze_capability)
+        self.tools = tools_for_gaze(gaze_capability, measurement_refs=measurement_refs)
         if Path(getattr(client, "socket_path", "")).name == "streaming.sock":
             execute = next(t for t in self.tools if t["name"] == "robot_execute")
             command = execute["inputSchema"]["properties"]["command"]
@@ -572,10 +587,10 @@ def _write_jsonrpc_message(stream: BinaryIO, payload: dict[str, Any], use_conten
     stream.flush()
 
 
-def serve_stdio(socket_path: str | Path, gaze_capability="locked") -> int:
+def serve_stdio(socket_path: str | Path, gaze_capability="locked", *, measurement_refs=False) -> int:
     """Run MCP stdio JSON-RPC 2.0 server until stdin EOF."""
     client = UnixHTTPBrokerClient(socket_path)
-    handler = MCPServerHandler(client, gaze_capability)
+    handler = MCPServerHandler(client, gaze_capability, measurement_refs=measurement_refs)
     in_stream = sys.stdin.buffer
     out_stream = sys.stdout.buffer
 
@@ -598,8 +613,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="S0 Robot MCP stdio server")
     parser.add_argument("--socket", required=True, help="Path to RobotBroker UNIX domain socket")
     parser.add_argument("--gaze-capability", choices=GAZE_CAPABILITIES, default="locked")
+    parser.add_argument("--measurement-refs", action="store_true")
     args = parser.parse_args(argv)
-    return serve_stdio(args.socket, args.gaze_capability)
+    return serve_stdio(args.socket, args.gaze_capability, measurement_refs=args.measurement_refs)
 
 
 if __name__ == "__main__":
