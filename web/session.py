@@ -600,7 +600,7 @@ class WebSimSession:
         The target remains the rounded public measurement. A new depth sample
         cannot silently move it. This detects occlusions, not object identity.
         """
-        if exposure.tick == len(self.frames):
+        if exposure.tick == self._seq:
             return
         from harness.env_adapter import camera_intrinsics
 
@@ -627,7 +627,9 @@ class WebSimSession:
 
     def _compile(self, command, observation_id=None, frame=None, *, agent=False):
         if observation_id is not None:
-            if observation_id not in self._obs:
+            if observation_id not in self._obs or (
+                self.feedback_mode == "b2" and observation_id != self.latest_observation_id
+            ):
                 raise CommandRejectedError("OBSERVATION_STALE", "Unknown observation. Observe again.")
             frame = self._obs[observation_id].control
         start = self._start(frame)
@@ -645,16 +647,6 @@ class WebSimSession:
         if gaze and BODY_FIELDS.isdisjoint(body):
             body.setdefault("duration_s", 0.6)
         traj = self.compiler.compile(start, body)
-        if traj.notes["motion_duration_s"] == 0:
-            # The compiler includes both endpoints. Hold the previous reference
-            # for exactly duration / DT ticks without integrating tracking drift.
-            n = len(traj.sparse5_pos_W) - 1
-            traj.sparse5_pos_W = np.broadcast_to(self.sparse5_ref[:, :3], (n, 6, 3))
-            traj.sparse5_quat_W = np.broadcast_to(self.sparse5_ref[:, 3:], (n, 6, 4))
-            palms = self._palms(self.sparse5_ref)
-            traj.palm_target_pos_W = {
-                side: np.broadcast_to(palms[i, :3], (n, 3)) for i, side in enumerate(SIDES, 2)
-            }
         for _, _, mode in traj.finger_schedule:
             if self.grip_modes and mode not in self.grip_modes:
                 raise CommandRejectedError("INVALID_GRIP", f"This hand has no {mode} preset.")
@@ -663,6 +655,22 @@ class WebSimSession:
                 raise CommandRejectedError(
                     "INVALID_GRIP", "Bare wrists cannot grasp. Select a hand in Session Setup and reset."
                 )
+        if self.feedback_mode == "b2":
+            fractions = command.get("observe_at", [])
+            if command.get("pause_after_observe") and not fractions:
+                raise CommandRejectedError("INVALID_SCHEMA", "pause_after_observe requires observe_at.")
+            stop = min(fractions) if command.get("pause_after_observe") else None
+            traj = traj.control_intervals(stop)
+        if traj.notes["motion_duration_s"] == 0:
+            # The compiler includes both endpoints. Hold the previous reference
+            # for exactly duration / DT ticks without integrating tracking drift.
+            n = len(traj.sparse5_pos_W) - int(self.feedback_mode != "b2")
+            traj.sparse5_pos_W = np.broadcast_to(self.sparse5_ref[:, :3], (n, 6, 3))
+            traj.sparse5_quat_W = np.broadcast_to(self.sparse5_ref[:, 3:], (n, 6, 4))
+            palms = self._palms(self.sparse5_ref)
+            traj.palm_target_pos_W = {
+                side: np.broadcast_to(palms[i, :3], (n, 3)) for i, side in enumerate(SIDES, 2)
+            }
         return start.obs_frame, traj, target_w
 
     def preview_command(self, command_dict, observation_id=None):
@@ -678,6 +686,7 @@ class WebSimSession:
                 "status": "ok",
                 "compile_ms": (time.perf_counter() - t) * 1000,
                 "duration_s": len(pos) * DT,
+                "planned_steps": traj.notes.get("planned_steps", len(pos)),
                 "positions": pos,
                 "quaternions": traj.sparse5_quat_W,
                 "pelvis": pos[:, 0],
@@ -707,7 +716,7 @@ class WebSimSession:
             # _execute also feeds the offline judge. Never forward its position,
             # collision or drift measurements to the agent in the public arms.
             keys = (
-                "status", "stop_reason", "steps_executed", "duration_s", "sim_time_s",
+                "status", "stop_reason", "steps_executed", "planned_steps", "duration_s", "sim_time_s",
                 "fell", "idle_ticks", "observation", "intermediate_observations",
             )
             public = {k: result[k] for k in keys if k in result}
@@ -771,6 +780,10 @@ class WebSimSession:
         limit = len(poses) if max_steps is None else min(len(poses), int(max_steps))
         gaze = command.get("gaze", {})
         ticks = {max(1, min(len(poses) - 1, round(f * len(poses)))) for f in command.get("observe_at", [])}
+        if self.feedback_mode == "b2":
+            entry["planned_steps"] = traj.notes["planned_steps"]
+            if command.get("pause_after_observe"):
+                ticks = {len(poses)} if len(poses) < entry["planned_steps"] else set()
         intermediate = []
         paused_for_replan = False
         deadline = time.monotonic()
@@ -798,7 +811,8 @@ class WebSimSession:
                     if self.gaze_capability != "locked":
                         self._gaze.hold(self.data.qpos[self.body.aux_q])
                     paused_for_replan = True
-                    break
+                    if self.feedback_mode != "b2":
+                        break
             if not self.paused or realtime:
                 deadline += DT
                 self._cancel.wait(max(0, deadline - time.monotonic()))
@@ -827,6 +841,10 @@ class WebSimSession:
         if intermediate:
             result["intermediate_observations"] = intermediate
             entry["intermediate_observation_ids"] = [obs["observation_id"] for obs in intermediate]
+        if self.feedback_mode == "b2":
+            result["planned_steps"] = entry["planned_steps"]
+            if paused_for_replan:
+                result["stop_reason"] = "observe_at"
         if paused_for_replan:
             result["observation"] = intermediate[0]
         elif observe and status != "cancelled" and not self._closed.is_set():
@@ -946,7 +964,7 @@ class WebSimSession:
         # B1 keeps historical execution feedback for the paired ablation.
         # RGB-D unprojection uses the encoder estimate in both B1/B2.
         control_frame = self._start().obs_frame if self.feedback_mode == "b1" else start.obs_frame
-        self._obs[oid] = _Exposure(rgb, depth, params, control_frame, self._judge_frame(), len(self.frames))
+        self._obs[oid] = _Exposure(rgb, depth, params, control_frame, self._judge_frame(), self._seq)
         if len(self._obs) > 16:
             self._obs.pop(next(iter(self._obs)))
         hands = {}
@@ -970,7 +988,7 @@ class WebSimSession:
                 hands[side].update(self.world.hand_controller.proprioception(self.data, side, self.grip[side]))
         torso = Rotation.from_quat(np.roll(start.sparse5_quat_O[1], -1))
         if self.odometry is not None:
-            proprioception["exposure_sim_step"] = len(self.frames)
+            proprioception["exposure_sim_step"] = self._seq
         return {
             **proprioception,
             "observation_id": oid,

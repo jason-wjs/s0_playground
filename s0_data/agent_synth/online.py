@@ -1217,6 +1217,47 @@ class CompiledTrajectory:
     finger_schedule: list[tuple[int, str, str]]  # [(frame_idx, side, grip_mode), ...]
     notes: dict[str, Any] = field(default_factory=dict)
 
+    def control_intervals(self, stop_fraction: float | None = None) -> CompiledTrajectory:
+        """Drop the initial sample. An explicit stop also ends policy lookahead.
+
+        During a planned walking interruption, ease a raised ankle down to
+        stance within the requested time. Keep the original horizontal track,
+        palms and grip times. A sampling-only observation leaves motion intact.
+        """
+        if stop_fraction is not None and not 0 < stop_fraction < 1:
+            raise ValueError("Observation fraction must be strictly between 0 and 1")
+        total = len(self.sparse5_pos_W) - 1
+        stop = total if stop_fraction is None else max(1, round(total * stop_fraction))
+        if not 1 <= stop <= total:
+            raise ValueError("Invalid trajectory cut")
+        section = slice(1, stop + 1)
+        def samples(pos, quat):
+            if stop == total or not self.notes["num_footsteps"]:
+                return pos[section], quat[section]
+            p, q = pos[section].copy(), quat[section].copy()
+            count = min(stop, round(0.2 * self.fps) + 1)
+            ramp = min_jerk(np.linspace(0, 1, count)) if count > 1 else np.ones(1)
+            for foot in (4, 5):
+                floor = pos[-1, foot, 2]
+                if p[-1, foot, 2] <= floor + 0.001:
+                    continue
+                landing = stop + np.flatnonzero(pos[stop:, foot, 2] <= floor + 0.001)[0]
+                p[-count:, foot, 2] += ramp * (floor - p[-count:, foot, 2])
+                q[-count:, foot] = quat_slerp_batch_wxyz(q[-count:, foot], quat[landing, foot], ramp)
+            return p, q
+
+        pw, qw = samples(self.sparse5_pos_W, self.sparse5_quat_W)
+        po, qo = samples(self.sparse5_pos_O, self.sparse5_quat_O)
+        return replace(
+            self,
+            sparse5_pos_W=pw, sparse5_quat_W=qw,
+            sparse5_pos_O=po, sparse5_quat_O=qo,
+            palm_target_pos_W={k: v[section] for k, v in self.palm_target_pos_W.items()},
+            palm_target_quat_W={k: v[section] for k, v in self.palm_target_quat_W.items()},
+            finger_schedule=[(max(0, i - 1), side, grip) for i, side, grip in self.finger_schedule if i <= stop],
+            notes={**self.notes, "planned_steps": total, "num_frames": stop},
+        )
+
 
 # ---------------------------------------------------------------------------
 # Internal Trajectory Synthesis Helpers

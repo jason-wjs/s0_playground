@@ -52,14 +52,14 @@ def test_public_feedback_is_proprioceptive(mode, tmp_path):
     with _session(mode) as session:
         broker = RobotBroker(session, tmp_path)
         obs = broker.handle_request("observe")
-        assert obs["exposure_sim_step"] == 0
+        assert obs["exposure_sim_step"] == round(obs["sim_time_s"] * 50) == 25
         assert len(obs["hands"]["right"]["finger_q_rad"]) == 7
         res = broker.handle_request("execute", {
             "observation_id": obs["observation_id"],
             "command": {"duration_s": 0.6, "gaze": {"yaw_deg": 12}},
         })
         assert res["status"] == "ok"
-        assert res["steps_executed"] == res["observation"]["exposure_sim_step"] == 30
+        assert res["steps_executed"] == res["observation"]["exposure_sim_step"] - obs["exposure_sim_step"] == 30
         assert res["proprio_receipt"]["neck_yaw_deg"] == res["observation"]["neck"]["yaw_deg"]
         assert res["proprio_receipt"]["left_finger_closure"] == 0.0
         assert "cmd_vs_measured" in session.commands[0]
@@ -98,6 +98,28 @@ def test_b2_telemetry_cannot_move_the_robot(monkeypatch, tmp_path):
         for key in ("hands", "neck", "pelvis_z_m", "upright"):
             assert after[key] == before[key]
     assert json.loads((path / "manifest.json").read_text())["feedback_mode"] == "b2"
+    assert replay_episode_headless(path)["max_qpos_diff"] == 0.0
+
+
+def test_b2_pause_stops_at_exposure_and_revokes_the_previous_observation(tmp_path):
+    with _session() as s:
+        obs = s.observe()
+        first = obs["observation_id"]
+        assert s.execute({"duration_s": 0.5, "pause_after_observe": True}, first)["reason"] == "INVALID_SCHEMA"
+        r = s.execute({
+            "base_move": {"target_xy": [0.48, 0]}, "duration_s": 1.8,
+            "observe_at": [0.5], "pause_after_observe": True,
+            "hands": {"right": {"grip": "power", "grip_at": "end"}},
+        }, first)
+        assert (r["status"], r["stop_reason"]) == ("paused_for_replan", "observe_at")
+        assert r["steps_executed"] == len(s.frames) == round(r["planned_steps"] * 0.5)
+        assert r["observation"]["exposure_sim_step"] == obs["exposure_sim_step"] + len(s.frames)
+        assert s.grip["right"] == "open"
+        assert s.execute({"duration_s": 0.5}, first)["reason"] == "OBSERVATION_STALE"
+        r = s.execute({"duration_s": 0.6, "observe_at": [0.5]}, r["observation"]["observation_id"])
+        assert r["status"] == "ok" and r["steps_executed"] == 30
+        assert r["observation"]["exposure_sim_step"] - r["intermediate_observations"][0]["exposure_sim_step"] == 15
+        path = s.save_episode(tmp_path / "interrupted")
     assert replay_episode_headless(path)["max_qpos_diff"] == 0.0
 
 

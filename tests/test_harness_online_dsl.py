@@ -564,6 +564,34 @@ def test_home_return_and_pure_wait_hold() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_control_intervals_cut_swing_without_advancing_a_grip_or_editing_the_plan():
+    start = OnlineStartState.from_nominal("unitree_g1_plus", pelvis_xy_w=(1.2, -0.8), yaw_w=0.6)
+    traj = compile_command(start, {
+        "duration_s": 1.8, "base_move": {"target_xy": [0.48, 0.0]},
+        "hands": {
+            "left": {"grip": "open", "grip_at": "start"},
+            "right": {"grip": "power", "grip_at": "end"},
+        },
+    })
+    original = traj.sparse5_pos_W.copy()
+    full = traj.control_intervals()
+    np.testing.assert_array_equal(full.sparse5_pos_W, original[1:])
+    n = len(original) - 1
+    assert full.finger_schedule == [(0, "left", "open"), (n - 1, "right", "power")]
+    k = int(np.argmax(original[:, 4:, 2].max(axis=1)))
+    assert original[k, 4:, 2].max() > original[-1, 4:, 2].max() + .01
+    cut = traj.control_intervals(k / n)
+    assert cut.finger_schedule == [(0, "left", "open")]
+    assert len(cut.sparse5_pos_W) == k and cut.notes["planned_steps"] == n
+    np.testing.assert_array_equal(cut.sparse5_pos_W[:, :4], original[1:k + 1, :4])
+    np.testing.assert_array_equal(cut.sparse5_pos_W[:, 4:, :2], original[1:k + 1, 4:, :2])
+    np.testing.assert_allclose(cut.sparse5_pos_W[-1, 4:, 2], original[-1, 4:, 2], atol=.001)
+    pw, qw = start.obs_frame.O_to_world_pose(cut.sparse5_pos_O, cut.sparse5_quat_O)
+    np.testing.assert_allclose(pw, cut.sparse5_pos_W, atol=1e-6)
+    np.testing.assert_allclose(qw, cut.sparse5_quat_W, atol=1e-6)
+    np.testing.assert_array_equal(traj.sparse5_pos_W, original)
+
+
 def test_guardrail_unreachable_wrist_and_crouch_or_step_recovery() -> None:
     """Out-of-reach wrist waypoint rejects with UNREACHABLE_WRIST, then succeeds when stepping closer."""
     dex3 = get_hand_spec("unitree_g1", "dex3_1")

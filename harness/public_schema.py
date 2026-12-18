@@ -55,7 +55,7 @@ _TRACKING = {
 }
 _RECEIPT = {
     **_fields(
-        "stop_reason steps_executed duration_s stretched stretched_duration_s fell "
+        "stop_reason steps_executed planned_steps duration_s stretched stretched_duration_s fell "
         "episode_budget_exhausted idle_ticks idle_grip_drop sim_time_s idle_pelvis_drift_m "
         "idle_palm_drift_m torque_sat_pct self_coll_pct total_ticks min_pelvis_z_m"
     ),
