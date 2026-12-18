@@ -267,7 +267,7 @@ class WebSimSession:
         low, high = np.degrees(self.model.joint(self._prefix + "waist_pitch_joint").range)
         self.compiler = OnlineSparse5Compiler(
             waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high))),
-            center_steps=feedback_mode == "b2",
+            g1_plus_motion=feedback_mode == "b2",
         )
         self.grip_modes = () if self.world.hand_id == "none" else ("open", "closed", "power", "pinch")
         self.governor = AgentCommandGovernor(
@@ -316,6 +316,12 @@ class WebSimSession:
             if self.paused
             else "Physics continues at 50 Hz while you think. Observe again before acting on old coordinates."
         )
+        if self.feedback_mode == "b2" and self.dex3_pocket:
+            timing += (
+                ' To raise a held object as you stand, specify pelvis_z and repeat the current grip on each '
+                'carrying hand with frame="pelvis" and no waypoints. This keeps each palm offset relative to '
+                'the pelvis. Omit the hand to keep its contact height instead.'
+            )
         return dict(
             robot=self.robot,
             hand_id=self.world.hand_id,

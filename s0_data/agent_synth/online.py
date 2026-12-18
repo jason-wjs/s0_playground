@@ -1712,7 +1712,7 @@ def _synthesize_motion_pass(
         # the phase, not the clock. Explicit steps and flat walks keep their
         # timing, and the usual speed checks still apply to every sample.
         rise = 0.0
-        if center_steps and prof.name == "unitree_g1_plus" and len(steps) == 2 and cmd.base_move.footsteps is None:
+        if center_steps and len(steps) == 2 and cmd.base_move.footsteps is None:
             path = base_chunk_nat.sparse5_pos[:, 0, :2]
             dx, dy = path[-1] - path[0]
             if dx < -abs(dy):
@@ -1732,7 +1732,7 @@ def _synthesize_motion_pass(
         pel_pos[:, :2] = pos_raw[:, 0, :2]
         pel_pos[0, :2] = start.sparse5_pos_O[0, :2]
 
-        if center_steps and prof.name == "unitree_g1_plus":
+        if center_steps:
             # Reduce excess G1 sway on forward walks and long sidesteps.
             # Preserve the full weight transfer for retreats and short shuffles.
             # Blend before composing hand paths so explicit O targets stay fixed.
@@ -2211,7 +2211,7 @@ def compile_command(
     auto_slow: bool | None = None,
     waist_pitch_bounds_deg: tuple[float, float] | None = None,
     enable_com_balance: bool = False,
-    center_steps: bool = False,
+    g1_plus_motion: bool = False,
 ) -> CompiledTrajectory:
     """Compile a high-level ``Sparse5Command`` from live ``OnlineStartState`` into a 50 Hz trajectory."""
     t_start = time.perf_counter()
@@ -2232,11 +2232,21 @@ def compile_command(
     assert start.profile is not None and start.nominal_pose is not None
     prof = start.profile
     nom = start.nominal_pose
+    g1_plus_motion = g1_plus_motion and prof.name == "unitree_g1_plus"
 
     # Reuse home interpolation, speed checks and duration estimation for implicit recovery.
     if cmd.recover or cmd.arm_mode == "recover":
         homes = {side: HandCommand(home=True) for side in ("left", "right")}
         cmd = replace(cmd, hands={**homes, **cmd.hands})
+    elif g1_plus_motion and cmd.pelvis_z is not None and cmd.arm_mode == "auto":
+        # Explicitly repeat the grip in the moving frame to stand up with
+        # a load. Omitted hands keep the existing contact-height convention.
+        # Use a regular waypoint so reach, speed and grip timing still apply.
+        for side, hand in cmd.hands.items():
+            if hand.frame == "pelvis" and hand.grip not in (None, "open") and not hand.home and not hand.waypoints:
+                offset = start.palm_pose_O(side)[0] - start.sparse5_pos_O[0]
+                carry = replace(hand, waypoints=[PalmWaypoint(offset)])
+                cmd = replace(cmd, hands={**cmd.hands, side: carry})
 
     # Explicit torso targets use a level pelvis. Reject unreachable pitch instead
     # of changing the requested pose or silently saturating the waist.
@@ -2357,7 +2367,7 @@ def compile_command(
 
     if cmd.base_move is not None:
         steps, base_path_len_m, base_turn_rad = _plan_footsteps_O(
-            start, cmd.base_move, prof, nom, stable_lead=center_steps and prof.name == "unitree_g1_plus"
+            start, cmd.base_move, prof, nom, stable_lead=g1_plus_motion
         )
         if steps:
             r_state = RobotState(
@@ -2437,7 +2447,7 @@ def compile_command(
             steps,
             base_chunk_nat,
             enable_com_balance=enable_com_balance,
-            center_steps=center_steps,
+            center_steps=g1_plus_motion,
             stretch_explicit_durations=stretch_explicit_durations,
         )
         speeds, wrist_side_speeds, ankle_side_speeds = _measure_peak_speeds(s5_pos_O, s5_quat_O, cmd, fps)
@@ -2630,7 +2640,7 @@ class OnlineSparse5Compiler:
     auto_slow: bool = True
     waist_pitch_bounds_deg: tuple[float, float] | None = None
     enable_com_balance: bool = False
-    center_steps: bool = False
+    g1_plus_motion: bool = False
 
     def compile(
         self,
@@ -2660,7 +2670,7 @@ class OnlineSparse5Compiler:
             auto_slow=eff_auto,
             waist_pitch_bounds_deg=self.waist_pitch_bounds_deg,
             enable_com_balance=self.enable_com_balance,
-            center_steps=self.center_steps,
+            g1_plus_motion=self.g1_plus_motion,
         )
 
 

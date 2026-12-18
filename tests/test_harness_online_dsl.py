@@ -589,7 +589,7 @@ def test_g1_plus_sidestep_retains_footprints_and_both_hand_frames(dy):
         },
     }
     original = compile_command(start, cmd)
-    centered = compile_command(start, cmd, center_steps=True)
+    centered = compile_command(start, cmd, g1_plus_motion=True)
     old, new = original.sparse5_pos_W, centered.sparse5_pos_W
     assert old.shape == new.shape and np.max(abs(old[:, 0] - new[:, 0])) > .01
     np.testing.assert_array_equal(old[[0, -1]], new[[0, -1]])
@@ -600,12 +600,47 @@ def test_g1_plus_sidestep_retains_footprints_and_both_hand_frames(dy):
     _assert_trajectory_invariants(centered, start)
 
 
+def test_explicit_pelvis_grip_moves_with_rise_using_the_measured_offset():
+    nominal = OnlineStartState.from_nominal("unitree_g1_plus")
+    crouch = compile_command(nominal, {
+        "duration_s": 1.5, "pelvis_z": .62,
+        "hands": {side: {"frame": "pelvis", "waypoints": [
+            {"pos": [.30, y, .10], "orientation": "inward"}
+        ]} for side, y in (("left", .16), ("right", -.16))},
+    })
+    start = OnlineStartState.from_world("unitree_g1_plus", crouch.sparse5_pos_W[-1], crouch.sparse5_quat_W[-1])
+    hands = {"left": {"frame": "pelvis", "grip": "power"}, "right": {"grip": "pinch"}}
+    command = {"duration_s": 1.4, "pelvis_z": .75, "hands": hands}
+    original = compile_command(start, command)
+    carry = compile_command(start, command, g1_plus_motion=True)
+    left = start.palm_pose_O("left")[0] - start.sparse5_pos_O[0]
+    explicit = {**hands, "left": {**hands["left"], "waypoints": [{"pos": left.tolist()}]}}
+    reference = compile_command(start, {**command, "hands": explicit})
+    assert "waypoints" not in hands["left"]
+    np.testing.assert_array_equal(carry.sparse5_pos_W, reference.sparse5_pos_W)
+    np.testing.assert_array_equal(carry.sparse5_quat_W, reference.sparse5_quat_W)
+    assert carry.finger_schedule == original.finger_schedule == reference.finger_schedule
+    np.testing.assert_array_equal(carry.palm_target_pos_W["right"], original.palm_target_pos_W["right"])
+    assert carry.palm_target_pos_W["left"][-1, 2] - original.palm_target_pos_W["left"][-1, 2] == pytest.approx(.13)
+    for ignored in (
+        {"hands": {}},
+        {"hands": {"left": {"frame": "pelvis", "grip": "open"}}},
+        {"arm_mode": "hold"},
+        {"recover": True},
+    ):
+        other = {**command, **ignored}
+        old = compile_command(start, other)
+        new = compile_command(start, other, g1_plus_motion=True)
+        np.testing.assert_array_equal(old.sparse5_pos_W, new.sparse5_pos_W)
+        assert old.finger_schedule == new.finger_schedule
+
+
 def test_short_sidestep_and_retreat_retain_the_original_sway():
     start = OnlineStartState.from_nominal("unitree_g1_plus")
     for xy in ([0, 0.28], [-0.22, 0], [0, 0]):
         cmd = {"duration_s": 2.5, "base_move": {"target_xy": xy}}
         old = compile_command(start, cmd)
-        new = compile_command(start, cmd, center_steps=True)
+        new = compile_command(start, cmd, g1_plus_motion=True)
         np.testing.assert_array_equal(old.sparse5_pos_W, new.sparse5_pos_W)
 
 
@@ -615,7 +650,7 @@ def test_g1_plus_equal_feet_have_a_repeatable_swing_but_clear_stagger_wins():
         start.sparse5_pos_O[4, 0] += delta
         start.sparse5_pos_W[4, 0] += delta
         cmd = {"duration_s": 1.8, "base_move": {"target_xy": [0.3, 0]}}
-        pos = compile_command(start, cmd, center_steps=True).sparse5_pos_O
+        pos = compile_command(start, cmd, g1_plus_motion=True).sparse5_pos_O
         return int(np.argmax(pos[:20, 4:, 2].max(axis=0)))
 
     assert lead(-0.001) == lead(0.001)
@@ -634,7 +669,7 @@ def test_g1_plus_short_rise_retimes_the_same_stride_and_preserves_explicit_hand_
         "hands": {"right": {"frame": "O", "waypoints": [{"pos": [0.22, -0.19, 0.89]}]}},
     }
     a = compile_command(start, cmd)
-    b = compile_command(start, cmd, center_steps=True)
+    b = compile_command(start, cmd, g1_plus_motion=True)
     assert len(a.sparse5_pos_O) == len(b.sparse5_pos_O) == 61
     assert b.sparse5_pos_O[20, 0, 2] > a.sparse5_pos_O[20, 0, 2]
     np.testing.assert_allclose(a.sparse5_pos_O[[0, -1]], b.sparse5_pos_O[[0, -1]], atol=1e-7)
@@ -645,7 +680,7 @@ def test_step_centering_on_a_turn_keeps_footprints_and_endpoints():
     start = OnlineStartState.from_nominal("unitree_g1_plus", yaw_w=1.1)
     cmd = {"duration_s": 2.5, "base_move": {"target_xy": [0.72, -0.12], "turn_deg": 30}}
     old = compile_command(start, cmd).sparse5_pos_O
-    new = compile_command(start, cmd, center_steps=True).sparse5_pos_O
+    new = compile_command(start, cmd, g1_plus_motion=True).sparse5_pos_O
     assert np.max(np.abs(old[:, 0, 1] - new[:, 0, 1])) > 0.01
     np.testing.assert_array_equal(old[:, 4:], new[:, 4:])
     np.testing.assert_array_equal(old[[0, -1]], new[[0, -1]])
