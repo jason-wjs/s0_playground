@@ -56,7 +56,8 @@ def main(argv=None):
                 row.get("mode") or row.get("error", ""),
             )
         print(
-            f"B-Web-1  {sum(r['passed'] for r in pairs)}/{len(pairs)} PASS  "
+            f"B-Web-1 {'PASS' if report['all_passed'] else 'FAIL'}  "
+            f"{sum(r['passed'] for r in pairs)}/{len(pairs)} pairs  "
             f"{sum(r.get('fell', False) for r in pairs)} falls  {output}"
         )
         return 0 if report["all_passed"] else 1
@@ -106,7 +107,8 @@ def main(argv=None):
                 value = row.get(key, row["cmd_vs_measured"].get(key))
                 print(f"  {key} {value:.9f}  baseline {value - delta:.9f}  delta {delta:+.9f}")
         print(
-            f"B-Web-0  {sum(r['passed'] for r in rows.values())}/{len(rows)} PASS  "
+            f"B-Web-0 {'PASS' if report['all_passed'] else 'FAIL'}  "
+            f"{sum(r['passed'] for r in rows.values())}/{len(rows)} scenarios  "
             f"{sum(r['fell'] for r in rows.values())} falls  {output}"
         )
         return 0 if report["all_passed"] else 1
