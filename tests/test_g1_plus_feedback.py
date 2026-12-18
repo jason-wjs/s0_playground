@@ -177,6 +177,30 @@ def test_sensor_schema_excludes_legacy_fields_even_in_nested_views_and_rejection
     turn = {"op": "execute", "request": {}, "response": receipt}
     assert not public_turn(turn, feedback_mode=mode)
     assert public_turn(turn, feedback_mode="b0")
+    fault = {"status": "error", "message": "private world coordinates", "reason": "RuntimeError"}
+    assert "private" not in public_response(fault, "execute", feedback_mode=mode)["message"]
+    geometry = {"details": {"dist_m": 0.77, "shoulder_pos_O": [.03, 0, 1.]}}
+    projected = public_response(geometry, feedback_mode=mode)
+    assert projected == (geometry if mode == "b2" else {"details": {}})
+
+
+def test_b1_rejection_keeps_compiler_measurements_in_the_private_log():
+    with _session("b1") as s:
+        oid = s.observe()["observation_id"]
+        cmd = {"duration_s": 2., "hands": {"right": {"waypoints": [{"pos": [.84, -.21, .96]}]}}}
+        first = s.execute(cmd, oid)
+        # Change only the historical controller's current world pose, after exposure.
+        s.sparse5_meas[:, 0] += .063
+        second = s.execute(cmd, oid)
+        assert first == second and first["reason"] == "UNREACHABLE_WRIST"
+        assert "details" not in first
+        a, b = (row["error"] for row in s.commands)
+        assert a["details"]["dist_m"] != b["details"]["dist_m"]
+        assert a["message"] != b["message"]
+        turn = {"op": "execute", "request": {}, "response": a}
+        assert not public_turn(turn, feedback_mode="b1")
+        assert public_turn({**turn, "response": first}, feedback_mode="b1")
+        assert public_turn(turn, feedback_mode="b2")
 
 
 @pytest.mark.parametrize("mode", ["b1", "b2"])

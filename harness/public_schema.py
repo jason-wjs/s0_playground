@@ -104,6 +104,10 @@ _COMMON = {
     },
 }
 _LEGACY_DETAILS = {**_COMMON["details"], **_fields("xy_drift_m yaw_drift_deg")}
+_B1_DETAILS = {
+    **_fields("field value min max side waypoint_index max_duration_s max_reach_m max_xy_drift_m max_yaw_drift_deg"),
+    "bounds": _VECTOR,
+}
 _RESPONSES = {
     "observe": _OBSERVATION,
     "execute": _RECEIPT,
@@ -214,29 +218,55 @@ def _rejected_request_schema(op):
 
 _REJECTED_REQUESTS = {op: _rejected_request_schema(op) for op in _REQUESTS}
 
+# B1 still compiles from simulator poses. A rejected command can reveal
+# the pose through both the structured fields and numbers in the message.
+_B1_ADVICE = {
+    "UNREACHABLE_WRIST": "Wrist out of reach. Step closer or change the torso pose and observe again.",
+    "SPEED_LIMIT": "Motion too fast. Increase the duration or shorten the move.",
+    "DURATION_LIMIT": "Motion too long. Split the command or reduce the wait.",
+}
+
 
 def _response_fields(op, feedback_mode):
     # Select by the trusted session, never by a tool argument or response label.
     if feedback_mode in ("b1", "b2"):
         if op == "execute":
-            return _SENSOR_RECEIPT
-        if op == "observe":
-            return _SENSOR_OBSERVATION
-        return _RESPONSES[op]
-    return {**_RESPONSES[op], "details": _LEGACY_DETAILS}
+            fields = _SENSOR_RECEIPT
+        elif op == "observe":
+            fields = _SENSOR_OBSERVATION
+        else:
+            fields = _RESPONSES[op]
+        return {**fields, "details": _B1_DETAILS} if feedback_mode == "b1" else fields
+    if feedback_mode == "b0":
+        return {**_RESPONSES[op], "details": _LEGACY_DETAILS}
+    raise ValueError(f"Unknown feedback mode: {feedback_mode!r}")
 
 
 def public_response(response, op=None, *, feedback_mode="b0"):
     fields = _response_fields(op, feedback_mode) if op else {
         k: v for name in _RESPONSES for k, v in _response_fields(name, feedback_mode).items()
     }
-    return _project(response, {**_COMMON, **fields}) if isinstance(response, dict) else {}
+    if not isinstance(response, dict):
+        return {}
+    out = _project(response, {**_COMMON, **fields})
+    if feedback_mode == "b1" and out.get("reason") in _B1_ADVICE:
+        out["message"] = _B1_ADVICE[out["reason"]]
+        out.pop("details", None)
+    if feedback_mode != "b0" and out.get("status") == "error":
+        # Broker exceptions can include private simulator diagnostics.
+        out["message"] = "Robot tool error. Check the run log."
+        out.pop("details", None)
+    return out
 
 
 def public_turn(turn, *, feedback_mode="b0"):
     if not isinstance(turn, dict) or not isinstance(turn.get("op"), str) or turn["op"] not in _REQUESTS:
         return False
     op = turn["op"]
+    resp = turn.get("response")
+    if isinstance(resp, dict) and resp.get("status") in ("error", "rejected"):
+        if public_response(resp, op, feedback_mode=feedback_mode) != resp:
+            return False
     schema = {
         **_fields(
             "turn_index timestamp_s elapsed_ms op calls_used image_rel_path interface "
@@ -250,7 +280,6 @@ def public_turn(turn, *, feedback_mode="b0"):
     # When the broker rejects a misplaced public argument (e.g. 'grip_at' placed at top-level
     # command instead of hands.<side>), allow ONLY keys and value types already declared in
     # that tool's public request schema while keeping strict allowlist validation everywhere.
-    resp = turn.get("response")
     if isinstance(resp, dict) and resp.get("status") == "rejected" and resp.get("reason") == "INVALID_SCHEMA":
         relaxed = {**schema, "request": _REJECTED_REQUESTS[op]}
         return _project(turn, relaxed) == turn

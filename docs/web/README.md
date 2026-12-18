@@ -53,6 +53,8 @@ The mode stays fixed when reloading a world. B1 and B2 require G1+ with a native
 
 **Coordinate frame.** Each observation defines a local frame O on the floor below the pelvis, with X forward, Y left and Z up. Every point in a command refers to that exposure. Refresh the view after travel. The simulation judge separately fixes the physical goal at exposure and never recentres it at arrival.
 
+B1 reports a reason and a recovery suggestion for reach, speed and duration rejections. Only the private log retains the compiler's numeric diagnostics because they depend on simulator pose. B2 computes those diagnostics from the estimated pose and can return them to the agent.
+
 **State estimate.** B1 and B2 start upright and use the pelvis gyro and accelerometer at 500 Hz plus joint encoders at 50 Hz. The estimator infers translation from near-ground sole points. It compares integrated acceleration with changes in displacement to distinguish tilt from walking. It estimates yaw rate bias only during quiet double support. This assumes a level surface and continuous support. Common foot slip, a moving floor, sensor offsets or prolonged turning can still cause drift. These simulation checks do not establish hardware accuracy.
 
 G1+ Dex3 in B1 and B2 supports `open`, `closed`, `power`, `pinch` and `lateral`. The seven values in `finger_q_rad` follow the native harness order, with three thumb joints, two index joints and two middle joints. Finger closure reports encoder motion relative to the requested preset. Check the image for contact or object retention. Web's `closed` is a moderate wrap. Use `power` to request full closure on both Web and HRD.

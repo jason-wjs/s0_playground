@@ -17,6 +17,7 @@ import mujoco as mj
 import numpy as np
 
 from harness.mcp_server import GAZE_CAPABILITIES
+from harness.public_schema import public_response
 from s0_bridge.agent_api.gaze import (
     G1_PLUS_CAMERA,
     PITCH_LIMITS_DEG,
@@ -873,8 +874,10 @@ class WebSimSession:
 
         def dispatch():
             result = self._execute(command_dict, observation_id, source, observe, realtime)
-            if self.feedback_mode == "b0" or result["status"] == "rejected":
+            if self.feedback_mode == "b0":
                 return result
+            if result["status"] == "rejected":
+                return public_response(result, "execute", feedback_mode=self.feedback_mode)
             # _execute also feeds the offline judge. Never forward its position,
             # collision or drift measurements to the agent in the public arms.
             keys = (
