@@ -8,6 +8,7 @@ Palm and gaze differences are reported separately because the plants differ.
 """
 
 import argparse
+import base64
 import hashlib
 import json
 import math
@@ -82,6 +83,8 @@ def _api(session, out):
         call = broker.handle_request
 
     handler = MCPServerHandler(Client(), session.gaze_capability, measurement_refs=True, grip_modes=session.grip_modes)
+    tools = handler.handle_message({"jsonrpc": "2.0", "id": 0, "method": "tools/list"})["result"]["tools"]
+    (out / "tools.json").write_text(json.dumps(tools, sort_keys=True, indent=2) + "\n")
 
     def rpc(op, params):
         msg = {
@@ -90,7 +93,14 @@ def _api(session, out):
             "method": "tools/call",
             "params": {"name": "robot_" + op, "arguments": params},
         }
-        return json.loads(handler.handle_message(msg)["result"]["content"][0]["text"])
+        result = handler.handle_message(msg)["result"]
+        # Every stop in this trace returns one new view, even at observe_at.
+        if result["isError"] or len(result["content"]) != 2:
+            raise ValueError(f"Expected one public JPEG for {op}")
+        text, image = result["content"]
+        if image["type"] != "image" or image["mimeType"] != "image/jpeg":
+            raise ValueError(f"Missing public JPEG for {op}")
+        return json.loads(text["text"]), base64.b64decode(image["data"], validate=True)
 
     return rpc
 
@@ -156,7 +166,23 @@ def run(backend, out, policy, *, dojo_scene=None):
                           feedback_mode="b2", pd_source="robot", effort_source="robot")
     try:
         rpc = _api(s, out) if backend == "mcp" else None
-        obs = rpc("observe", {}) if rpc else s.observe()
+        if rpc:
+            report["tools_sha256"] = _sha(out / "tools.json")
+
+        def capture(result, jpeg=None):
+            if backend in ("web", "mcp"):
+                from harness.broker import encode_rgb_jpeg_b64
+
+                view = result.get("observation", result)
+                if jpeg is None:
+                    _, jpeg = encode_rgb_jpeg_b64(view["rgb"])
+                report.setdefault("views", []).append({
+                    "id": view["observation_id"], "step": view["exposure_sim_step"],
+                    "jpeg_sha256": hashlib.sha256(jpeg).hexdigest(),
+                })
+            return result
+
+        obs = capture(*rpc("observe", {})) if rpc else capture(s.observe())
         report["initial"] = _state(obs)
         if hrd:
             report["feedback"] = s.runtime_audit_meta()
@@ -172,7 +198,8 @@ def run(backend, out, policy, *, dojo_scene=None):
                 command = dict(command, pause_after_observe=True)
             oid = obs["observation_id"]
             result = (
-                rpc("execute", {"observation_id": oid, "command": command}) if rpc else s.execute(command, oid)
+                capture(*rpc("execute", {"observation_id": oid, "command": command}))
+                if rpc else capture(s.execute(command, oid))
             )
             obs = result.get("observation")
             if backend == "lab" and obs and obs["exposure_sim_step"] != s.lab.step_count:
@@ -239,6 +266,24 @@ def compare(out, *, dojo_scene=None):
         raise ValueError("Different policy bundles or S0 revisions")
     if web["qpos_sha256"] != mcp["qpos_sha256"]:
         raise ValueError("Web and MCP physics differ")
+    if mcp["tools_sha256"] != _sha(out / "mcp/tools.json"):
+        raise ValueError("MCP tool list changed")
+    if web["views"] != mcp["views"] or len(web["views"]) != len(requests()) + 1:
+        raise ValueError("Web and MCP exposure or JPEG mismatch")
+    broker = out / "mcp/broker"
+    turns = (broker / "agent_turns.jsonl").read_text().splitlines()
+    for index, (line, view) in enumerate(zip(turns, mcp["views"], strict=True), start=1):
+        turn = json.loads(line)
+        receipt = turn["response"]
+        obs = receipt.get("observation", receipt)
+        path = f"turn_images/turn_{index:03d}.jpg"
+        if (
+            turn["image_rel_path"] != path
+            or _sha(broker / path) != view["jpeg_sha256"]
+            or obs["observation_id"] != view["id"]
+            or obs["exposure_sim_step"] != view["step"]
+        ):
+            raise ValueError(f"Recorded image and public exposure differ at turn {index}")
     budget_s = native["initial"]["sim_time_budget_s"]
     summary = []
 
@@ -315,6 +360,8 @@ def compare(out, *, dojo_scene=None):
         if extra:
             summary[-1]["s0_on_dojo_vs_web"] = _pose_diff(extra[0]["observation"], y)
     result = {
+        "views_verified": len(web["views"]),
+        "tools_sha256": mcp["tools_sha256"],
         "action_ticks": sum(r["ticks"] for r in summary),
         "last_step": step,
         "requests": summary,

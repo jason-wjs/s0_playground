@@ -80,7 +80,9 @@ B2 enables the online balance adjustment for stationary reaches. For two simulta
 
 Pixels use a 0–1000 scale. Offsets are in metres along O axes. To look at a surface while reaching near it, reuse the pixel for both targets with `offset_O: [0, 0, 0]` for the gaze. This samples one depth in one image. With `stabilize: true` the neck tracks that location during the command. It does not follow a moving object.
 
-A visible surface can differ from the object's centre. An updated depth check can reject a changed surface during a wait. It cannot distinguish objects at the same depth. Reobserve after a stale point. Use the recorded numeric command when exchanging traces with a harness that has no point references.
+A visible surface can differ from the object's centre. An updated depth check can reject a changed surface during a wait. It cannot distinguish objects at the same depth. Reobserve after a stale point.
+
+For physical replay on a harness without point references, use the numeric command in the private episode record. For RUA training, preserve the original public request and the views seen by the agent. Replacing a pixel reference with its resolved 3D coordinates would give the student a target computed from a depth measurement it never received. Keep traces from different tool profiles separate.
 
 **Time and interrupts.** In B2, `duration_s` plus `wait_s` counts 20 ms intervals after the initial pose. Check `planned_steps` for stretching. Give body commands 0.4–8 s. A gaze-only request can take 0.1–10 s. A short request samples the moving neck and does not guarantee it has reached its target.
 
@@ -114,6 +116,8 @@ done
 ```
 
 `web` runs direct S0 calls and `mcp` uses the tool broker. `hrd` runs HRD's own controller. `lab` mounts S0 on HRD's isolated EmptyEnv. The comparison maps the first intermediate view to HRD's stop convention, supplies HRD budget fields to its validator, and checks commands, step counts, public fields and Web/MCP physics. Inspect `comparison.json` for the pose and camera differences. This test uses explicit wait ticks with a paused clock. It establishes neither wall-clock performance nor downstream task success. Save complete episodes for cold replay. Keep trajectories, command diagnostics, verifier output and simulator measurements out of the model's conversation.
+
+The MCP probe saves the advertised tool list in `mcp/tools.json`. The comparison checks the JPEG received over MCP against the Web image and the logged JPEG for each observation ID and exposure tick. It records the tool list digest in `comparison.json`. Compare Web and MCP on the same renderer and JPEG encoder.
 
 To include HumanoidDojo, add the Full40 bundle's `python` directory to the HRD import path. Set `DOJO_SCENE` to a local scene directory containing `task.json` and the matching `model.mjb`, then run the following in the same output directory.
 
