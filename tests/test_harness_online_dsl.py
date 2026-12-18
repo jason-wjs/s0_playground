@@ -933,6 +933,38 @@ def test_guardrail_unreachable_wrist_and_crouch_or_step_recovery() -> None:
     _assert_trajectory_invariants(traj_ok, start)
 
 
+@pytest.mark.parametrize("limb", ["hands", "ankles"])
+def test_round_trip_inside_a_tick_must_be_retimed_or_rejected(limb):
+    start = OnlineStartState.from_nominal("unitree_g1_plus")
+    p = start.palm_pose_O("left")[0] if limb == "hands" else start.sparse5_pos_O[4]
+    points = [{"pos": (p + [dx, 0, 0]).tolist(), "duration_s": 0.004} for dx in (0.18, 0.0)]
+    cmd = {"duration_s": 1.0, limb: {"left": {"waypoints": points} if limb == "hands" else points}}
+    with pytest.raises(CommandRejectedError) as exc:
+        compile_command(start, cmd, auto_slow=False)
+    assert exc.value.reason == "SPEED_LIMIT"
+
+    # The explicitly timed segments can use the rest of the requested second.
+    traj = compile_command(start, cmd, auto_slow=True)
+    path = traj.palm_target_pos_W["left"] if limb == "hands" else traj.sparse5_pos_O[:, 4]
+    assert len(path) == 51
+    np.testing.assert_allclose(path[[0, 25, 50]], [p, p + [0.18, 0, 0], p], atol=1e-6)
+    assert np.max(np.linalg.norm(np.diff(path, axis=0), axis=1)) * traj.fps < 1.2
+
+    # Fixed fractions cannot be met at a safe speed, even with the full time budget.
+    for i, point in enumerate(points, 1):
+        del point["duration_s"]
+        point["t_frac"] = i * 0.002
+    with pytest.raises(CommandRejectedError) as exc:
+        compile_command(start, cmd, auto_slow=True)
+    assert exc.value.reason == "SPEED_LIMIT"
+
+    points[0]["t_frac"] = 1.0
+    del points[1]["t_frac"]
+    with pytest.raises(CommandRejectedError) as exc:
+        compile_command(start, cmd)
+    assert exc.value.reason == "INVALID_SCHEMA"
+
+
 def test_guardrail_speed_auto_stretch_and_speed_limit_rejection() -> None:
     """Fast command auto-stretches when auto_slow=True and rejects with SPEED_LIMIT when auto_slow=False or impossible."""
     start = OnlineStartState.from_nominal("unitree_g1")

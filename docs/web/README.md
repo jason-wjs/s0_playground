@@ -88,6 +88,8 @@ For physical replay on a harness without point references, use the numeric comma
 
 **Time and interrupts.** In B2, `duration_s` plus `wait_s` counts 20 ms intervals after the initial pose. Check `planned_steps` for stretching. Give body commands 0.4–8 s. A gaze-only request can take 0.1–10 s. A short request samples the moving neck and does not guarantee it has reached its target.
 
+Allow at least one control tick per hand or ankle segment. Only the final waypoint may specify `t_frac=1`. With `auto_slow`, the compiler can redistribute short segments across the motion and check speeds again. A segment that still cannot fit is rejected before motion. Use `wait_s` for a separate hold after the motion.
+
 Use `observe_at` for intermediate views. Fractions must map to increasing, distinct ticks before the last tick. A request that rounds onto the final tick is rejected before motion, so it cannot accidentally trigger a terminal grip. Set `pause_after_observe: true` to end the command at the first requested view and plan again. In Unpaused mode the simulator keeps balancing between calls, even after a replan stop. Read `exposure_sim_step` on the returned image. Do not replay the rest of the interrupted command from the old O frame.
 
 When auditing a saved run, `manifest.json` records the pause switch at save time. Use `metrics.json` for `unpaused_ticks` and `unpaused_idle_ticks`. The per-frame `clock_paused` and `wall_elapsed_s` arrays in `trajectory.npz` show the simulation mode and elapsed wall time after initial settling. A paused command can still advance the robot. Cold replay uses recorded tick counts independently of wall time.

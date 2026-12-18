@@ -850,10 +850,10 @@ def _validate_waypoint_timing(
                     f"{field_name}[{i}].t_frac must be in (0, 1], got {tf}",
                     {"field": f"{field_name}[{i}].t_frac", "value": tf},
                 )
-            if tf <= prev_t + 1e-6:
+            if tf <= prev_t + 1e-6 or (tf == 1.0 and i != len(waypoints) - 1):
                 raise CommandRejectedError(
                     "INVALID_SCHEMA",
-                    f"{field_name} t_frac values must be strictly increasing ({prev_t} -> {tf})",
+                    f"{field_name} t_frac must increase strictly. Only the last waypoint may use 1.0.",
                     {"field": field_name},
                 )
             prev_t = tf
@@ -1845,11 +1845,30 @@ def _synthesize_motion_pass(
     dict[Side, np.ndarray],  # palm_pos_O
     dict[Side, np.ndarray],  # palm_quat_O
     dict[Side, list[tuple[int, float, np.ndarray]]],  # commanded wrist waypoints: (wp_idx, t_k, wrist_pos_O)
+    dict[Side, str],  # arm intents
+    float,  # motion duration needed to resolve short segments on the next pass
 ]:
     n_frames = max(2, int(round(motion_dur_s * fps)) + 1)
     times = np.linspace(0.0, motion_dur_s, n_frames)
     u = times / max(motion_dur_s, 1e-9)
     s_u = min_jerk(u)
+
+    # A round trip between two control samples would measure zero speed.
+    # On a retimed pass both fractional and explicit knots span the motion.
+    # Use the final knot here so unused time after a short move counts too.
+    sampling_min_s = 0.0
+
+    def interpolate(p0, q0, pts, quats, knots):
+        nonlocal sampling_min_s
+        gap = float(np.diff(knots).min())
+        if not math.isfinite(gap) or gap <= 0:
+            raise CommandRejectedError("INVALID_SCHEMA", "Waypoint times must be finite and strictly increasing.")
+        if gap < times[1] - 1e-9:
+            intervals = float(knots[-1]) / gap
+            if not math.isfinite(intervals):
+                raise CommandRejectedError("SPEED_LIMIT", "Waypoint intervals are too short to sample.")
+            sampling_min_s = max(sampling_min_s, math.ceil(intervals - 1e-9) / fps)
+        return _interpolate_pose_waypoints(times, p0, q0, pts, quats, knots)
 
     z_start = float(start.sparse5_pos_O[0, 2])
     z_target = float(cmd.pelvis_z) if cmd.pelvis_z is not None else z_start
@@ -1988,7 +2007,7 @@ def _synthesize_motion_pass(
                     motion_dur_s,
                     stretch_explicit_durations=stretch_explicit_durations,
                 )
-                ap, aq = _interpolate_pose_waypoints(times, a_p0, a_q0, pts, quats, knots)
+                ap, aq = interpolate(a_p0, a_q0, pts, quats, knots)
                 if side == "left":
                     lf_pos, lf_quat = ap, aq
                 else:
@@ -2109,7 +2128,7 @@ def _synthesize_motion_pass(
                 motion_dur_s,
                 stretch_explicit_durations=stretch_explicit_durations,
             )
-            pp_frame, pq_frame = _interpolate_pose_waypoints(times, p0_frame, q0_frame, pts, quats, knots)
+            pp_frame, pq_frame = interpolate(p0_frame, q0_frame, pts, quats, knots)
             if (
                 g1_plus_motion and not base_active and cmd.ankles is None and side in start.open_hands
                 and hcmd.frame == "O"
@@ -2186,7 +2205,7 @@ def _synthesize_motion_pass(
     # Align t=0 quaternion signs directly to start snapshot and enforce fast vectorized sign continuity
     s5_quat_O[0] = _align_quat_sign_row(s5_quat_O[0], start.sparse5_quat_O)
     s5_quat_O = quat_continuity_wxyz(s5_quat_O)
-    return s5_pos_O, s5_quat_O, palm_pos_O_map, palm_quat_O_map, cmd_wrist_wps, intents
+    return s5_pos_O, s5_quat_O, palm_pos_O_map, palm_quat_O_map, cmd_wrist_wps, intents, sampling_min_s
 
 
 def _check_wrist_reachability(
@@ -2612,7 +2631,9 @@ def compile_command(
     max_stretch_iters = 3
 
     for _iter in range(max_stretch_iters + 1):
-        s5_pos_O, s5_quat_O, palm_pos_O, palm_quat_O, cmd_wrist_wps, arm_intents = _synthesize_motion_pass(
+        (
+            s5_pos_O, s5_quat_O, palm_pos_O, palm_quat_O, cmd_wrist_wps, arm_intents, sampling_min_s,
+        ) = _synthesize_motion_pass(
             start,
             cmd,
             prof,
@@ -2634,7 +2655,7 @@ def compile_command(
             speeds["max_base_yaw_speed_radps"] / max(max_base_yaw_speed_radps, 1e-6),
             speeds["max_ankle_speed_mps"] / max(max_ankle_speed_mps, 1e-6),
         )
-        if ratio <= 1.0 + 1e-3:
+        if ratio <= 1.0 + 1e-3 and not sampling_min_s:
             break
 
         # Compute minimum duration needed for the next pass
@@ -2670,13 +2691,25 @@ def compile_command(
                 comp_needed.append(eff_dur * a_ratio)
             raw_needed = max(comp_needed)
 
-        needed_dur = max(motion_dur_s, raw_needed * 1.03)
+        # Explicit short segments may fit by using the existing duration.
+        # Re-sample and check the actual peak speeds before accepting.
+        if sampling_min_s and raw_needed <= motion_dur_s:
+            needed_dur = max(motion_dur_s, sampling_min_s)
+        else:
+            needed_dur = max(motion_dur_s, raw_needed * 1.03, sampling_min_s)
+        raw_needed = max(raw_needed, sampling_min_s)
         if needed_dur > max_motion_dur + 1e-6 and raw_needed <= max_motion_dur + 1e-6 and (
             not stretch_explicit_durations or motion_dur_s < max_motion_dur - 1e-6
         ):
             needed_dur = max_motion_dur
 
         if not use_auto_slow or _iter == max_stretch_iters or needed_dur > max_motion_dur + 1e-6:
+            if sampling_min_s:
+                raise CommandRejectedError(
+                    "SPEED_LIMIT",
+                    f"Space hand and ankle waypoints at least one {1000 / fps:g} ms tick apart. "
+                    "Use fewer waypoints or allow more time between them.",
+                )
             raise CommandRejectedError(
                 "SPEED_LIMIT",
                 f"Command exceeds safe velocity or gait timing limits ("
