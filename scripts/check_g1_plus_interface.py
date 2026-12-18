@@ -122,6 +122,11 @@ def _state(obs):
     return {k: v for k, v in obs.items() if k not in ("rgb", "image_mime", "image_jpeg_b64", "status")}
 
 
+def _reply_digest(reply):
+    data = json.dumps(reply, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
 def _gap(s, ticks):
     before = s.idle_ticks
     for _ in range(ticks):
@@ -184,6 +189,8 @@ def run(backend, out, policy, *, dojo_scene=None):
             report["tools_sha256"] = _sha(out / "tools.json")
 
         def capture(result, jpeg=None):
+            if rpc:
+                report.setdefault("reply_sha256", []).append(_reply_digest(result))
             if backend in ("web", "mcp"):
                 from harness.broker import encode_rgb_jpeg_b64
 
@@ -253,6 +260,40 @@ def _pose_diff(x, y):
     }
 
 
+def _check_turns(broker, mcp):
+    """Check the actual training log against the stdio replies, including replan frames."""
+    from harness.public_schema import public_turn
+
+    turns = (broker / "agent_turns.jsonl").read_text().splitlines()
+    requests = [{}] + [
+        {"observation_id": r["observation_id"], "command": r["command"]} for r in mcp["trace"]
+    ]
+    records = zip(turns, mcp["views"], requests, mcp["reply_sha256"], strict=True)
+    for index, (line, view, args, digest) in enumerate(records, start=1):
+        turn = json.loads(line)
+        if (
+            not public_turn(turn, feedback_mode="b2")
+            or turn["turn_index"] != index
+            or turn["calls_used"] != index
+            or turn["op"] != ("execute" if args else "observe")
+            or turn["request"] != args
+        ):
+            raise ValueError(f"Unexpected public turn or command at turn {index}")
+        # The stdio server sends the MIME type alongside the image, outside the JSON text.
+        receipt = turn["response"]
+        if receipt.pop("image_mime", None) != "image/jpeg" or _reply_digest(receipt) != digest:
+            raise ValueError(f"Recorded response differs from MCP text at turn {index}")
+        obs = receipt.get("observation", receipt)
+        path = f"turn_images/turn_{index:03d}.jpg"
+        if (
+            turn["image_rel_path"] != path
+            or _sha(broker / path) != view["jpeg_sha256"]
+            or obs["observation_id"] != view["id"]
+            or obs["exposure_sim_step"] != view["step"]
+        ):
+            raise ValueError(f"Recorded image and public exposure differ at turn {index}")
+
+
 def compare(out, *, dojo_scene=None):
     from hrd.verify.isolation import (
         validate_proprio_receipt,
@@ -282,20 +323,7 @@ def compare(out, *, dojo_scene=None):
         raise ValueError("MCP tool list changed")
     if web["views"] != mcp["views"] or len(web["views"]) != len(requests()) + 1:
         raise ValueError("Web and MCP exposure or JPEG mismatch")
-    broker = out / "mcp/broker"
-    turns = (broker / "agent_turns.jsonl").read_text().splitlines()
-    for index, (line, view) in enumerate(zip(turns, mcp["views"], strict=True), start=1):
-        turn = json.loads(line)
-        receipt = turn["response"]
-        obs = receipt.get("observation", receipt)
-        path = f"turn_images/turn_{index:03d}.jpg"
-        if (
-            turn["image_rel_path"] != path
-            or _sha(broker / path) != view["jpeg_sha256"]
-            or obs["observation_id"] != view["id"]
-            or obs["exposure_sim_step"] != view["step"]
-        ):
-            raise ValueError(f"Recorded image and public exposure differ at turn {index}")
+    _check_turns(out / "mcp/broker", mcp)
     budget_s = native["initial"]["sim_time_budget_s"]
     summary = []
 
@@ -328,6 +356,18 @@ def compare(out, *, dojo_scene=None):
             validate_proprio_receipt(row["feedback"])
             nominal = round(50 * (cmd["duration_s"] + cmd.get("wait_s", 0)))
             ticks = round(nominal * cmd["observe_at"][0]) if stop else nominal
+            keys = {"status", "stop_reason", "observation", "duration_s", "fell", "steps_executed", "proprio_receipt"}
+            if run is native:
+                keys.update(("episode_budget_exhausted", "sim_time_budget_s", "sim_time_remaining_s",
+                             "steps_remaining", "stretched", "stretched_duration_s"))
+                if stop:
+                    keys.add("planned_steps")
+            else:
+                keys.update(("idle_ticks", "planned_steps", "sim_time_s"))
+                if run is mcp:
+                    keys.add("calls_remaining")
+                if stop:
+                    keys.add("intermediate_observations")
             if (
                 name != row["name"]
                 or cmd != action
@@ -336,17 +376,8 @@ def compare(out, *, dojo_scene=None):
                 or row["gap"] != (150 if name in ("resume", "return") else 0)
                 or row["reason"] != ("observe_at" if stop else "completed")
                 or row["status"] != ("paused_for_replan" if stop and run is not native else "ok")
-                or stop
-                and row["planned"] != nominal
-                or set(row["receipt_keys"])
-                & {
-                    "cmd_vs_measured",
-                    "base_odom",
-                    "idle_pelvis_drift_m",
-                    "idle_palm_drift_m",
-                    "self_coll_pct",
-                    "torque_sat_pct",
-                }
+                or ("planned_steps" in keys and row["planned"] != nominal)
+                or row["receipt_keys"] != sorted(keys)
             ):
                 raise ValueError(f"Contract mismatch in {run['backend']} at {name}")
             step += ticks + row["gap"]

@@ -117,7 +117,9 @@ for arm in hrd lab compare; do
 done
 ```
 
-`web` runs direct S0 calls and `mcp` uses the tool broker. `hrd` runs HRD's own controller. `lab` mounts S0 on HRD's isolated EmptyEnv. The comparison maps the first intermediate view to HRD's stop convention, supplies HRD budget fields to its validator, and checks commands, step counts, public fields and Web/MCP physics. Inspect `comparison.json` for the pose and camera differences. This test uses explicit wait ticks with a paused clock. It establishes neither wall-clock performance nor downstream task success. Save complete episodes for cold replay. Keep trajectories, command diagnostics, verifier output and simulator measurements out of the model's conversation.
+`web` runs direct S0 calls and `mcp` uses the tool broker. `hrd` runs HRD's own controller. `lab` mounts S0 on HRD's isolated EmptyEnv. The comparison maps the first intermediate view to HRD's stop convention, supplies HRD budget fields to its validator, and checks commands, step counts, public fields and Web/MCP physics. It also checks each logged request against the command and exposure ID, validates the turn against the B2 schema, and compares the logged response and JPEG with what the agent received over stdio.
+
+Inspect `comparison.json` for the pose and camera differences. This test uses explicit wait ticks with a paused clock. It establishes neither wall-clock performance nor downstream task success. Save complete episodes for cold replay. Keep trajectories, command diagnostics, verifier output and simulator measurements out of the model's conversation.
 
 The MCP probe launches the stdio server on a private Unix socket and saves the advertised tool list in `mcp/tools.json`. The comparison checks the JPEG received over MCP against the Web image and the logged JPEG for each observation ID and exposure tick. It records the tool list digest in `comparison.json`. Use the same renderer and JPEG encoder for Web and MCP. If the GPU renderer varies by a pixel between runs, repeat both arms on a deterministic renderer such as single-threaded Mesa llvmpipe and report the original mismatch. The check requires identical bytes.
 
