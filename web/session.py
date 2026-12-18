@@ -30,13 +30,14 @@ from s0_bridge.agent_api.governor import AgentCommandGovernor, GovernorConfig
 from s0_bridge.agent_api.odometry import G1Odometry
 from s0_bridge.agent_api.schema import Sparse5Frame
 from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig, Sparse5RuntimePolicy
-from s0_data.agent_synth.core.geometry import quat_from_yaw
+from s0_data.agent_synth.core.geometry import min_jerk, quat_from_yaw
 from s0_data.agent_synth.online import (
     CommandRejectedError,
     ObsFrameO,
     OnlineSparse5Compiler,
     OnlineStartState,
     Sparse5Command,
+    g1_forward_margin,
     palm_axes_from_quat,
     pelvis_z_bounds,
     resolve_measured_waypoints,
@@ -75,14 +76,17 @@ class _WristAnchor:
     for holding, receipts, or scoring.
     """
 
-    def __init__(self, hands, *, stationary=False):
+    def __init__(self, hands, *, stationary_plan=None):
         self.indices = [
             i for i, side in enumerate(SIDES, 2)
             if (hand := hands.get(side)) and hand.get("waypoints") and hand.get("frame", "O") == "O"
         ]
         self.offset = np.zeros(3)
         self.yaw = 0.0
-        self.share_correction = stationary and len(self.indices) == 2
+        self.share = 0.0
+        if stationary_plan is not None and len(self.indices) == 2:
+            margin = g1_forward_margin(stationary_plan.sparse5_pos_O, stationary_plan.sparse5_quat_O)
+            self.share = 0.5 * min_jerk(1 - margin / 0.020)
 
     def apply(self, window, pelvis):
         if not self.indices:
@@ -106,10 +110,11 @@ class _WristAnchor:
         out = window.copy()
         arm = window[:, self.indices]
         out[:, self.indices, :3] = root[:3] + rot.O_to_world_vec(arm[..., :3] - root[:3] + self.offset)
-        if self.share_correction:
+        if self.share:
             # Both arms feed the same base error back into a standing robot.
-            # Share the displacement between them to limit the support reaction.
-            out[:, 2:4, :3] = arm[..., :3] + 0.5 * (out[:, 2:4, :3] - arm[..., :3])
+            # Share it near the forward support limit. Keep full compensation
+            # when the projected center of mass has at least 2 cm to spare.
+            out[:, 2:4, :3] = arm[..., :3] + (1 - self.share) * (out[:, 2:4, :3] - arm[..., :3])
         out[:, self.indices, 3:] = rot.O_to_world_quat(arm[..., 3:])
         return out
 
@@ -960,7 +965,8 @@ class WebSimSession:
                 break
             if t == 0 and self.feedback_mode == "b2" and traj.notes["motion_duration_s"]:
                 self._anchor = _WristAnchor(
-                    command.get("hands", {}), stationary="base_move" not in command and "ankles" not in command
+                    command.get("hands", {}),
+                    stationary_plan=None if "base_move" in command or "ankles" in command else traj,
                 )
             if target_w is not None and (t == 0 or gaze.get("stabilize")):
                 pos, rot = self._torso()

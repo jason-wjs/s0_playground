@@ -1,6 +1,7 @@
 """Public feedback, inference isolation and replay on the native G1+ plant."""
 
 import json
+from types import SimpleNamespace
 
 import mujoco as mj
 import numpy as np
@@ -97,9 +98,15 @@ def test_only_explicit_O_wrist_uses_bounded_horizontal_correction():
     assert _WristAnchor({"left": {"grip": "open"}}).apply(plan, root) is plan
 
     hands["right"]["frame"] = "O"
-    pair = _WristAnchor(hands, stationary=True)
+    plan[:, :2, 2] = .76
+    neutral = SimpleNamespace(sparse5_pos_O=plan[..., :3], sparse5_quat_O=plan[..., 3:])
+    forward = SimpleNamespace(sparse5_pos_O=plan[..., :3].copy(), sparse5_quat_O=plan[..., 3:])
+    forward.sparse5_pos_O[:, 4:, 0] = -.09
+    centered = _WristAnchor(hands, stationary_plan=neutral)
+    pair = _WristAnchor(hands, stationary_plan=forward)
     walking = _WristAnchor(hands)
     full = walking.apply(plan, root)
+    np.testing.assert_array_equal(centered.apply(plan, root), full)
     shared = pair.apply(plan, root)
     np.testing.assert_allclose(shared[:, 2:4, :3], (plan[:, 2:4, :3] + full[:, 2:4, :3]) / 2)
 
@@ -366,8 +373,6 @@ def test_dev_probe_preserves_the_replan_wait_without_scoring_the_aborted_endpoin
 
 
 def test_live_terminal_exposure_uses_the_final_control_interval(monkeypatch):
-    from types import SimpleNamespace
-
     with _session() as s:
         def measure():
             clock = [10.0]
