@@ -252,9 +252,21 @@ def _play(session, case, *, fixed=None, condition="dex3_1"):
             before = len(session.frames)
             row = {"step": i, "status": receipt["status"], "execute_ticks": before - start, "idle_ticks": 0}
             rows.append(row)
-            if receipt["status"] == "ok":
+            if "planned_steps" in receipt:
+                row["planned_ticks"] = receipt["planned_steps"]
+            replan = (
+                receipt["status"] == "paused_for_replan"
+                and receipt.get("stop_reason") == "observe_at"
+                and step["command"].get("pause_after_observe")
+            )
+            if receipt["status"] == "ok" or replan:
                 initial = session.sparse5_meas.copy()
-                row.update(_arrival(session, judge or frame))
+                if replan:
+                    # A requested mid-command view ends this prefix, without
+                    # reaching or scoring the original motion's endpoint.
+                    row["reason"] = "observe_at"
+                else:
+                    row.update(_arrival(session, judge or frame))
                 next_step = steps[i] if i < len(steps) and not fixed else None
                 frame, judge = _wait(session, step.get("idle_ticks", 0), next_step, advance)
                 row["idle_ticks"] = len(session.frames) - before
@@ -273,6 +285,8 @@ def _play(session, case, *, fixed=None, condition="dex3_1"):
                 governor_slew_mm=governor.slew_mm,
                 com_support_margin_m=min(margins, default=None),
             )
+            if replan and i < len(steps) and not session.fell:
+                continue
             if row["status"] != "ok":
                 return row["status"], rows
         return "completed", rows

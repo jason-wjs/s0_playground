@@ -78,6 +78,13 @@ When auditing a saved run, `manifest.json` records the pause switch at save time
 
 ### Verify the G1+ handoff
 
+To reproduce a mid-stride view, a three-second inference gap and a new command in the captured frame, run the T9 development probe. It advances the specified idle ticks as fast as possible. Use a live run for wall-clock latency. A planned stop has a hold report but no arrival score for the abandoned endpoint. A terminal stop without a new request remains incomplete.
+
+```bash
+uv run s0-dev probe docs/development/examples/g1_plus_replan.json \
+  --policy "$POLICY" --feedback-mode b2 --pd-source robot --effort-source robot
+```
+
 The following smoke checks use the policy above and write outside the source tree. The four-way comparison requires a separately installed HRD Iter 8 environment with `hrd.g1plus`, `hrd.verify`, and LocoManiLab. Set `HRD_PYTHON` to its interpreter. Make the matching HRD source and LocoManiLab packages importable there. Run sequentially, using a fresh output directory and the same clean S0 revision for all arms.
 
 ```bash

@@ -23,7 +23,7 @@ S0 reissues the supplied commands from a fresh G1 Dex3 reset in an empty Web san
 uses the evolving measured pose, so compiled references and execution lengths can differ between policies.
 This diagnostic cannot establish task success, reconstruct contacts or qualify a policy for release.
 
-- Export only development data. Use `schema=s0.motion_probe.v1`, `split=dev`, `robot=unitree_g1`,
+- Export only development data. Use `schema=s0.motion_probe.v1`, `split=dev`, `robot=unitree_g1` or `unitree_g1_plus`,
   `hand=dex3_1`, `control_hz=50`, `clock` (`paused` or `unpaused`), integer `seed` and a source
   `stack_lock` with `stack_id`, `policy_onnx_sha256` and `policy_yaml_sha256`. Keep the full native lock
   upstream. Use `--candidate` only for a deliberate bundle change. Compare the case hash, hand profile,
@@ -34,6 +34,12 @@ This diagnostic cannot establish task success, reconstruct contacts or qualify a
 - Optional `initial_idle_ticks` defaults to zero. Optional `observe_at` counts idle ticks from the start of
   the **preceding** gap until capture of the observation frame, defaulting to dispatch time. Supply the
   prefix from reset. A probe cannot reference observations from before the preceding command.
+- In the [G1+ B2 example](examples/g1_plus_replan.json), `command.observe_at` contains **fractions**
+  within an action. A planned stop at the first view advances the recorded idle gap before the next step.
+  The next step's own `observe_at: 0` uses the view captured at the beginning of that gap.
+  Run with `--feedback-mode b2 --pd-source robot --effort-source robot`. Check actual execution ticks
+  for speed limiting. A fixed reference isolates the tracker and governor. Use episode replay for a
+  full check including gaze, the changing hand targets and odometry.
 - JSON output includes end-of-command position errors. For holds of at least 150 ticks, `tail_3s` measures
   the largest single-axis excursion of either palm and the dominant non-DC frequency on that axis.
   A frequency alone cannot establish oscillation. Exit 0 means completed, 1 means interrupted or rejected,

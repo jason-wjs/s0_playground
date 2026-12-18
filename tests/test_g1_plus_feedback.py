@@ -211,6 +211,24 @@ def test_b2_pause_stops_at_exposure_and_revokes_the_previous_observation(tmp_pat
     assert replay_episode_headless(path)["max_qpos_diff"] == 0.0
 
 
+def test_dev_probe_preserves_the_replan_wait_without_scoring_the_aborted_endpoint():
+    from s0_dev.probe import _play
+
+    view = {"duration_s": 1.0, "gaze": {"yaw_deg": 20}, "observe_at": [0.4], "pause_after_observe": True}
+    prefix = {"command": view, "idle_ticks": 150}
+    resume = {"command": {"duration_s": 0.6}, "idle_ticks": 0, "observe_at": 0}
+    with _session() as s:
+        status, rows = s._call(lambda: _play(s, {"steps": [prefix, resume]}))
+        assert status == "completed" and s.idle_ticks == 150
+        assert rows[0]["status"] == "paused_for_replan"
+        assert rows[0]["execute_ticks"] == 20 and rows[0]["planned_ticks"] == 50
+        assert "arrival_mm" not in rows[0] and "tail_3s" in rows[0]
+        assert "arrival_mm" in rows[1] and s.commands[1]["start_tick"] == 170
+        s.reset()
+        status, _ = s._call(lambda: _play(s, {"steps": [{**prefix, "idle_ticks": 0}]}))
+        assert status == "paused_for_replan"
+
+
 def test_live_terminal_exposure_uses_the_final_control_interval(monkeypatch):
     from types import SimpleNamespace
 
