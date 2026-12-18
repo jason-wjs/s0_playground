@@ -98,7 +98,7 @@ def test_inclusive_stance_thresholds_after_frame_change(robot, controller):
     ref[:, 2, 0] += 0.015
     ref[:, 0, 0] += np.linspace(0.0, 0.05 * 10 * controller.dt, len(ref))
     yaws = np.linspace(0.0, 0.15 * 10 * controller.dt, len(ref))
-    ref[:, 0, 3:] = Rotation.from_euler("z", yaws).as_quat(scalar_first=True)
+    ref[:, 0, 3:] = Rotation.from_euler("z", yaws[:, None]).as_quat(scalar_first=True)
     # Test both float64 and production governor float32 windows at world X=10 m.
     for dtype, shift in ((np.float64, [100, -50, 10]), (np.float32, [10.0, 0.0, 0.0])):
         for yaw in (0, 1.2345, -2.173):
