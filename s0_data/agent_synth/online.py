@@ -1352,13 +1352,36 @@ def _plan_footsteps_O(
     widen = 0.015 if nom.half_stance_y < 0.095 else 0.0
     max_step_len = 0.22 * prof.height_m
     max_step_yaw = math.radians(26.0)
+    n_strides = max(1, int(math.ceil(dist / max_step_len)), int(math.ceil(abs(turn_rad) / max_step_yaw)))
+    start_xy = start.sparse5_pos_O[0, :2].copy()
+    lateral = abs(target_xy[1]) > 0.08 and abs(target_xy[1]) >= 0.5 * abs(target_xy[0])
+    unloaded: Side | None = None
+    straight = abs(target_xy[1]) <= 0.04 and abs(turn_rad) <= 0.12
+    if g1_plus_motion and not lateral and (n_strides == 1 or straight):
+        # A mid-step stop can leave the pelvis directly over one foot.
+        # Lifting it first forces a discontinuous shift across the bisector.
+        left, right = start.sparse5_pos_O[4:, :2]
+        axis = left - right
+        offset = (start_xy - 0.5 * (left + right)) @ axis
+        if abs(offset) > 0.35 * nom.half_stance_y * np.linalg.norm(axis):
+            swing = "right" if offset > 0 else "left"
+            angle = turn_rad / n_strides
+            landing = _nominal_foot_xy_from_pelvis(start_xy + target_xy / n_strides, angle, nom, swing, widen)
+            # Check signed separation along the mean foot heading's lateral
+            # axis. The G1+ sole capsules extend up to 40 mm sideways and
+            # 142 mm forward. Keep the normal order for multi-stride turns.
+            span = left - landing if swing == "right" else landing - right
+            stance = yaw_from_quat_wxyz(start.sparse5_quat_O[4 if swing == "right" else 5])
+            half_turn = 0.5 * _angle_diff(angle, stance)
+            width = rot_z_2d(-(stance + half_turn), span)[1]
+            if span[1] > 0 and width > 2 * (0.04 + 0.142 * abs(math.sin(half_turn))):
+                unloaded = swing
 
     # A short translation still needs the turn-in-place foot order. Move the
     # pivot between pairs so fine corrections survive a simultaneous turn.
     if dist < 0.04 and abs(turn_rad) > 1e-3:
-        n_pairs = max(1, int(math.ceil(abs(turn_rad) / max_step_yaw)))
-        start_xy = start.sparse5_pos_O[0, :2]
-        first_side: Side = "left" if turn_rad >= 0.0 else "right"
+        n_pairs = n_strides
+        first_side: Side = unloaded or ("left" if turn_rad >= 0.0 else "right")
         second_side: Side = "right" if first_side == "left" else "left"
         steps = []
         for k in range(1, n_pairs + 1):
@@ -1369,10 +1392,11 @@ def _plan_footsteps_O(
         return steps, dist if g1_plus_motion else 0.0, abs(turn_rad)
 
     # General translation (+ optional turn)
-    n_strides = max(1, int(math.ceil(dist / max_step_len)), int(math.ceil(abs(turn_rad) / max_step_yaw)))
     # Choose lead foot so legs never cross (lateral motion leads with outer foot)
-    if abs(float(target_xy[1])) > 0.04:
-        lead_side: Side = "left" if float(target_xy[1]) > 0.0 else "right"
+    if unloaded:
+        lead_side: Side = unloaded
+    elif abs(float(target_xy[1])) > 0.04:
+        lead_side = "left" if float(target_xy[1]) > 0.0 else "right"
     elif abs(turn_rad) > 0.12:
         lead_side = "left" if turn_rad > 0.0 else "right"
     else:
@@ -1386,9 +1410,8 @@ def _plan_footsteps_O(
             lead_side = "right" if motion_dir[0] > 0 else "left"
     trail_side: Side = "right" if lead_side == "left" else "left"
 
-    start_xy = start.sparse5_pos_O[0, :2].copy()
     steps = []
-    if abs(float(target_xy[1])) > 0.08 and abs(float(target_xy[1])) >= 0.5 * abs(float(target_xy[0])):
+    if lateral:
         # Lateral-dominant stepping: move lead then trail at each progress increment (zero leg crossing)
         for k in range(1, n_strides + 1):
             frac = k / n_strides

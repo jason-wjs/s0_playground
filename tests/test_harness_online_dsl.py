@@ -697,6 +697,24 @@ def test_g1_plus_equal_feet_have_a_repeatable_swing_but_clear_stagger_wins():
     assert lead(-0.025) != lead(0.025)
 
 
+@pytest.mark.parametrize("direction", [1, -1])
+def test_g1_plus_restart_uses_the_unloaded_foot(direction):
+    start = OnlineStartState.from_nominal("unitree_g1_plus")
+    # After a stopped sidestep, the torso is still over the previous stance foot.
+    moving, stance = (4, 5) if direction == 1 else (5, 4)
+    for pose in (start.sparse5_pos_O, start.sparse5_pos_W):
+        pose[moving, 1] = 0.25 * direction
+        pose[stance, 1] = -0.09 * direction
+    for move in ({"target_xy": [0.12 * direction, 0]}, {"turn_deg": -20 * direction}):
+        cmd = {"base_move": move, "duration_s": 1.4, "auto_slow": False}
+        traj = compile_command(start, cmd, g1_plus_motion=True)
+        _assert_trajectory_invariants(traj, start)
+        pos = traj.sparse5_pos_O
+        assert pos[:30, moving, 2].max() > 0.05
+        np.testing.assert_allclose(pos[:30, stance, 2], pos[0, stance, 2], atol=1e-6)
+        assert np.linalg.norm(np.diff(pos[:, 0], axis=0), axis=1).max() * traj.fps <= 1.4
+
+
 def test_g1_plus_short_rise_retimes_the_same_stride_and_preserves_explicit_hand_goal():
     start = OnlineStartState.from_nominal("unitree_g1_plus")
     start.sparse5_pos_O[:4, 2] -= 0.12
