@@ -6,7 +6,7 @@ import mujoco as mj
 import numpy as np
 import pytest
 
-from harness.broker import RobotBroker
+from harness.broker import RobotBroker, build_codex_system_prompt
 from harness.mcp_server import tools_for_gaze
 from s0_bridge.agent_api.odometry import G1Odometry
 from s0_data.agent_synth.online import CommandRejectedError, resolve_measured_waypoints
@@ -153,10 +153,17 @@ def _reach(pos, frame="O"):
 
 
 def test_measured_waypoints_require_current_public_points_and_a_fixed_frame():
-    tools = tools_for_gaze("full", measurement_refs=True)
+    tools = tools_for_gaze("full", measurement_refs=True, grip_modes=("open", "closed", "power", "pinch"))
     assert len(tools) == 5 and "measurement_id" in json.dumps(tools)
+    assert '"lateral"' not in json.dumps(tools)
+    assert '"lateral"' in json.dumps(tools_for_gaze("full"))
+    assert '"grip_at"' not in json.dumps(tools_for_gaze("full", measurement_refs=True, grip_modes=()))
     assert "norm_xy" in json.dumps(tools)
     assert "measurement_id" not in json.dumps(tools_for_gaze("full"))
+    prompt = build_codex_system_prompt("Reach", 2, measurement_refs=True)
+    assert "norm_xy" in prompt and "then `robot_perceive`" not in prompt
+    assert "cmd-vs-measured" not in json.dumps(tools)
+    assert "norm_xy" not in build_codex_system_prompt("Reach", 2)
     points = {"p": [0.4, -0.1, 0.8]}
     ref = {"measurement_id": "p", "offset_O": [-0.05, 0, 0.03]}
     cmd = _reach(ref)

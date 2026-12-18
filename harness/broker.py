@@ -614,9 +614,25 @@ def build_codex_system_prompt(
                 "Use their IDs for perception in each view's own O. Set pause_after_observe=true "
                 "to end at the first view and replan. Execute only from the latest view."
             )
+    vision_tip = (
+        "Always call `robot_observe` first, then `robot_perceive` / `robot_perceive_region` on visible targets "
+        "before reaching. Use the coordinates in that view's frame `O`."
+    )
+    receipt = "a tracking receipt"
     if measurement_refs:
+        receipt = "a proprioceptive receipt"
+        vision_tip = (
+            "Call `robot_observe` first. Use the fresh observation returned by each execute. "
+            "Use `robot_perceive` or `robot_perceive_region` when you need to inspect the geometry first."
+        )
+        if gaze_capability in ("stabilize", "full"):
+            camera_tip += (
+                " During a walk or crouch, pair target_O with stabilize=true to keep the point in view. "
+                "A single aim defaults to stabilization off. Head motion is limited to 120 deg/s and "
+                "400 deg/s². Check neck_state at exposure before planning another turn."
+            )
         camera_tip += (
-            ' In frame O, when a surface is clearly visible, use "pos":{"norm_xy":[500,500],'
+            ' In a hand waypoint with frame O, use "pos":{"norm_xy":[500,500],'
             '"offset_O":[0,0,0.05]} to reach 5 cm above its measured depth in one call. '
             'Replace the example pixel with your [x,y] in 0–1000 or use "measurement_id" from robot_perceive '
             'in place of "norm_xy". Avoid background and edges. '
@@ -632,12 +648,12 @@ AVAILABLE MCP TOOLS (budget: {max_calls} calls; robot_finish is always allowed):
 1. `robot_observe()`: Capture a fresh ego RGB image (with 0-1000 X/Y axis ticks) and current proprioception in robot-centric frame `O` (origin on ground under pelvis, +X forward, +Y left, +Z up).
 2. `robot_perceive(observation_id, points)`: Unproject normalized `[x, y]` (0-1000) pixel coordinates from the current image into 3D surface measurements `[x, y, z]` in frame `O`.
 3. `robot_perceive_region(observation_id, boxes)`: Unproject `[x1, y1, x2, y2]` (0-1000) boxes into robust 3D bounding boxes (`median_O`, `center_O`, `bbox_min_O`, `bbox_max_O`, `size_m`) in frame `O`.
-4. `robot_execute(observation_id, command)`: Execute a whole-body parallel command and receive a tracking receipt + fresh observation.
+4. `robot_execute(observation_id, command)`: Execute a whole-body parallel command and receive {receipt} + fresh observation.
 5. `robot_finish(status, summary)`: End the episode. Set `status="success"` ONLY if you have visually confirmed the task goal is genuinely completed; otherwise set `status="failed"`.
 
 HARDWARE & CAMERA FACTS:
 {camera_tip}
-- Always call `robot_observe` first, then `robot_perceive` / `robot_perceive_region` on visible targets before reaching. Use the coordinates in that view's frame `O`.
+- {vision_tip}
 - Palm orientation presets: `"inward"`, `"down"`, `"up"`, `"forward"`, or custom `{{"normal": [nx,ny,nz], "fingers": [fx,fy,fz]}}`.
 {orientation_tips}
 

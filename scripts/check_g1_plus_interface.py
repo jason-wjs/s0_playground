@@ -79,7 +79,7 @@ def _api(session, out):
     class Client:
         call = broker.handle_request
 
-    handler = MCPServerHandler(Client(), session.gaze_capability, measurement_refs=True)
+    handler = MCPServerHandler(Client(), session.gaze_capability, measurement_refs=True, grip_modes=session.grip_modes)
 
     def rpc(op, params):
         msg = {
