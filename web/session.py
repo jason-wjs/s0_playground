@@ -216,7 +216,8 @@ class WebSimSession:
         self.odometry = G1Odometry(self.model, self.bids) if feedback_mode != "b0" else None
         low, high = np.degrees(self.model.joint("waist_pitch_joint").range)
         self.compiler = OnlineSparse5Compiler(
-            waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high)))
+            waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high))),
+            center_sidestep=feedback_mode == "b2",
         )
         self.grip_modes = () if self.world.hand_id == "none" else ("open", "closed", "power", "pinch")
         self.governor = AgentCommandGovernor(

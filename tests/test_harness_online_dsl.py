@@ -564,6 +564,40 @@ def test_home_return_and_pure_wait_hold() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("dy", [-0.65, 0.65])
+def test_g1_plus_sidestep_retains_footprints_and_both_hand_frames(dy):
+    start = OnlineStartState.from_nominal("unitree_g1_plus", pelvis_xy_w=(1.2, -0.8), yaw_w=0.6)
+    cmd = {
+        "duration_s": 3.0, "base_move": {"target_xy": [0, dy]},
+        "hands": {
+            "left": {"frame": "pelvis", "waypoints": [{"pos": [0.28, 0.17, 0.14]}]},
+            "right": {"frame": "O", "waypoints": [
+                {"pos": [0.28, dy * 0.5 - 0.17, 0.9], "t_frac": 0.5},
+                {"pos": [0.28, dy - 0.17, 0.9]},
+            ]},
+        },
+    }
+    original = compile_command(start, cmd)
+    centered = compile_command(start, cmd, center_sidestep=True)
+    old, new = original.sparse5_pos_W, centered.sparse5_pos_W
+    assert old.shape == new.shape and np.max(abs(old[:, 0] - new[:, 0])) > .01
+    np.testing.assert_array_equal(old[[0, -1]], new[[0, -1]])
+    np.testing.assert_array_equal(old[:, 4:], new[:, 4:])
+    np.testing.assert_array_equal(original.palm_target_pos_W["right"], centered.palm_target_pos_W["right"])
+    np.testing.assert_allclose(original.palm_target_pos_W["left"] - old[:, 0],
+                               centered.palm_target_pos_W["left"] - new[:, 0], atol=5e-7)
+    _assert_trajectory_invariants(centered, start)
+
+
+def test_short_and_forward_steps_retain_the_original_sway():
+    start = OnlineStartState.from_nominal("unitree_g1_plus")
+    for xy in ([0, 0.28], [0.72, -0.12]):
+        cmd = {"duration_s": 2.5, "base_move": {"target_xy": xy}}
+        old = compile_command(start, cmd)
+        new = compile_command(start, cmd, center_sidestep=True)
+        np.testing.assert_array_equal(old.sparse5_pos_W, new.sparse5_pos_W)
+
+
 def test_control_intervals_cut_swing_without_advancing_a_grip_or_editing_the_plan():
     start = OnlineStartState.from_nominal("unitree_g1_plus", pelvis_xy_w=(1.2, -0.8), yaw_w=0.6)
     traj = compile_command(start, {
