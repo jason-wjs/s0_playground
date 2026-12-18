@@ -155,34 +155,35 @@ def _project(value, schema):
     return value if value is None or isinstance(value, (str, int, float)) else _DROP
 
 
-_PRIVILEGED_REQUEST_KEYS = frozenset({
-    "qpos",
-    "qvel",
-    "cam_pos_w",
-    "pos_W",
-    "item_xy",
-    "target_pose_W",
-    "gt_pose",
-    "object_pose_O",
-    "object_name",
-    "look_at_object",
-    "world_pose",
-    "sim_state",
-    "image_jpeg_b64",
-})
+def _collect_public_subkeys(schema, out):
+    """Collect leaf/nested field schemas already declared in a public tool's request schema."""
+    if isinstance(schema, dict):
+        for key, sub in schema.items():
+            if key not in out:
+                out[key] = sub
+            elif out[key] != sub:
+                prev = list(out[key]) if isinstance(out[key], tuple) else [out[key]]
+                if sub not in prev:
+                    prev.append(sub)
+                out[key] = tuple(prev)
+            _collect_public_subkeys(sub, out)
+    elif isinstance(schema, (list, tuple)):
+        for item in schema:
+            _collect_public_subkeys(item, out)
 
 
-def _has_privileged_key(value) -> bool:
-    if isinstance(value, dict):
-        for k, v in value.items():
-            if not isinstance(k, str) or k in _PRIVILEGED_REQUEST_KEYS or k.endswith(("_W", "_w")):
-                return True
-            if _has_privileged_key(v):
-                return True
-        return False
-    if isinstance(value, list):
-        return any(_has_privileged_key(item) for item in value)
-    return False
+def _rejected_request_schema(op):
+    base = dict(_REQUESTS[op])
+    subkeys = {}
+    _collect_public_subkeys(base, subkeys)
+    # Only allow misplaced keys that are already declared public fields of this tool.
+    merged = {**subkeys, **base}
+    if op == "execute" and isinstance(base.get("command"), dict):
+        merged["command"] = {**subkeys, **base["command"]}
+    return merged
+
+
+_REJECTED_REQUESTS = {op: _rejected_request_schema(op) for op in _REQUESTS}
 
 
 def public_response(response, op=None):
@@ -204,19 +205,11 @@ def public_turn(turn):
     }
     if _project(turn, schema) == turn:
         return True
-    # A broker-rejected client schema typo (e.g. misplaced argument key) is not a
-    # simulator leak as long as top-level metadata and the full response stay strictly
-    # within the public schema and the rejected request carries no privileged keys.
+    # When the broker rejects a misplaced public argument (e.g. 'grip_at' placed at top-level
+    # command instead of hands.<side>), allow ONLY keys and value types already declared in
+    # that tool's public request schema while keeping strict allowlist validation everywhere.
     resp = turn.get("response")
-    req = turn.get("request")
-    if (
-        isinstance(resp, dict)
-        and resp.get("status") == "rejected"
-        and resp.get("reason") in ("INVALID_SCHEMA", "INVALID_COMMAND")
-        and isinstance(req, dict)
-        and not _has_privileged_key(req)
-    ):
-        non_req_schema = {k: v for k, v in schema.items() if k != "request"}
-        non_req_turn = {k: v for k, v in turn.items() if k != "request"}
-        return _project(non_req_turn, non_req_schema) == non_req_turn
+    if isinstance(resp, dict) and resp.get("status") == "rejected" and resp.get("reason") == "INVALID_SCHEMA":
+        relaxed = {**schema, "request": _REJECTED_REQUESTS[op]}
+        return _project(turn, relaxed) == turn
     return False

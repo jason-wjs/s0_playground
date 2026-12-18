@@ -16,6 +16,7 @@ checkpoints/
 work/
 data/
 runs/
+reports/
 caches/
 .tmp_*/
 *.pt

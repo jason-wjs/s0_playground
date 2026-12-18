@@ -93,7 +93,7 @@ def save_episode(session, episode_dir=None):
     return folder
 
 
-def replay_episode_headless(episode_dir):
+def replay_episode_headless(episode_dir, *, policy_yaml=None):
     from .session import WebSimSession
 
     folder = Path(episode_dir)
@@ -119,7 +119,7 @@ def replay_episode_headless(episode_dir):
         pd_source=manifest.get("pd_source", "policy"),
         effort_source=manifest.get("effort_source", "policy"),
         allow_cross_robot=manifest.get("allow_cross_robot", False),
-        policy_yaml=manifest["tracker_yaml"],
+        policy_yaml=policy_yaml or manifest["tracker_yaml"],
         seed=manifest["seed"],
         paused=True,
     ) as s:

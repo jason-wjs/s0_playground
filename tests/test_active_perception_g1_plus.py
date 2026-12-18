@@ -657,15 +657,39 @@ def test_rejected_client_schema_typo_is_not_flagged_as_leak(tmp_path):
     log.write_text(json.dumps(base_turn) + "\n")
     assert audit_turns_zero_leakage(log, tmp_path) == []
 
-    # Privileged keys in even a rejected request must still fail the audit.
-    for bad_req in (
-        {"observation_id": "obs_000001", "command": {"qpos": [0.0]}},
-        {"observation_id": "obs_000001", "command": {"cam_pos_w": [0.0, 0.0, 1.0]}},
-        {"observation_id": "obs_000001", "command": {"object_name": "can"}},
+    # Every undeclared / private field from the strict audit matrix must still fail
+    # even inside a broker-rejected INVALID_SCHEMA request (both top-level and nested).
+    for private in (
+        "cam_pos_w",
+        "cam_rot_w",
+        "qpos",
+        "qvel",
+        "item_xy",
+        "pos_W",
+        "target_pose_W",
+        "arbitrary_w",
+        "object_poses",
+        "ground_truth",
+        "look_at_object",
+        "unknown_extension",
+        "debug_state",
+        "object_name",
     ):
-        bad = {**base_turn, "request": bad_req}
-        log.write_text(json.dumps(bad) + "\n")
-        assert audit_turns_zero_leakage(log, tmp_path)
+        for bad_req in (
+            {"observation_id": "obs_000001", "command": {"duration_s": 0.5, private: [1, 2, 3]}},
+            {"observation_id": "obs_000001", private: "secret", "command": {"duration_s": 0.5}},
+        ):
+            bad = {**base_turn, "request": bad_req}
+            log.write_text(json.dumps(bad) + "\n")
+            assert audit_turns_zero_leakage(log, tmp_path), f"failed to reject {private}"
+
+    # Misplaced public leaf key carrying a nested container must still fail the audit.
+    nested_container = {
+        **base_turn,
+        "request": {"observation_id": "obs_000001", "command": {"duration_s": 0.5, "grip_at": {"nested": 1}}},
+    }
+    log.write_text(json.dumps(nested_container) + "\n")
+    assert audit_turns_zero_leakage(log, tmp_path)
 
     # Undeclared response keys on a rejected turn must still fail the audit.
     bad_resp = {**base_turn, "response": {**base_turn["response"], "debug_state": 1}}
