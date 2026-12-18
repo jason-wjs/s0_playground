@@ -74,10 +74,20 @@ def rot_z_2d(yaw: np.ndarray | float, xy: np.ndarray) -> np.ndarray:
 def quat_rotate_vec(q_wxyz: np.ndarray, v: np.ndarray) -> np.ndarray:
     """Rotate 3D vector(s) v by unit quaternion(s) q_wxyz."""
     q = quat_normalize_wxyz(q_wxyz)
-    w = q[..., 0:1]
-    u = q[..., 1:4]
-    t = 2.0 * np.cross(u, v)
-    return v + w * t + np.cross(u, t)
+    v = np.asarray(v)
+    if v.shape[-1] != 3:
+        raise ValueError("Expected 3D vectors")
+    # t = 2 * cross(q.xyz, v). Fixed XYZ axes avoid two axis permutations
+    # and intermediate vector arrays at every wrist and shoulder transform.
+    w, x, y, z = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
+    a, b, c = v[..., 0], v[..., 1], v[..., 2]
+    tx = 2.0 * (y * c - z * b)
+    ty = 2.0 * (z * a - x * c)
+    tz = 2.0 * (x * b - y * a)
+    return np.stack(
+        (a + w * tx + (y * tz - z * ty), b + w * ty + (z * tx - x * tz), c + w * tz + (x * ty - y * tx)),
+        axis=-1,
+    )
 
 
 def min_jerk(tau: np.ndarray) -> np.ndarray:
