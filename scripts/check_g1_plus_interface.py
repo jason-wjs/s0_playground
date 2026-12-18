@@ -1,8 +1,9 @@
-"""Replay one G1+ sequence on Web, MCP and the LocoManiLab EmptyEnv.
+"""Replay one G1+ sequence on Web, MCP, LocoManiLab and optionally Full40.
 
 Run web and mcp in S0, hrd and lab in HRD, then compare in HRD. The lab
 arm puts S0 on the same physical plant as the independently maintained HRD
-stack. Passing covers actions, exposure clocks and the shared public schema.
+stack. The dojo arm exercises a local scene without a task reset or evaluator.
+Passing covers actions, exposure clocks and the shared public schema.
 Palm and gaze differences are reported separately because the plants differ.
 """
 
@@ -108,10 +109,11 @@ def _gap(s, ticks):
 
 
 def _sha(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def run(backend, out, policy):
+def run(backend, out, policy, *, dojo_scene=None):
     out.mkdir(exist_ok=False, parents=True)
     hrd = backend == "hrd"
     bundle = yaml.safe_load(policy.read_text())
@@ -123,12 +125,19 @@ def run(backend, out, policy):
         "clock": "paused with explicit idle ticks",
         "trace": [],
     }
-    if backend in ("lab", "hrd"):
+    if backend in ("lab", "hrd", "dojo"):
         from hrd.g1plus import session as native
 
         report["native_sha256"] = _sha(native.__file__)
-    if backend == "lab":
-        from scripts.g1_plus_lab import LabProbe
+    if backend == "dojo":
+        from hrd.dojo import g1plus_session
+        from scripts.g1_plus_plants import DojoProbe
+
+        s = DojoProbe(policy, dojo_scene)
+        report["dojo_source_sha256"] = _sha(g1plus_session.__file__)
+        report["scene_sha256"] = s.scene_sha
+    elif backend == "lab":
+        from scripts.g1_plus_plants import LabProbe
 
         s = LabProbe(policy, out / "native")
     elif hrd:
@@ -185,7 +194,7 @@ def run(backend, out, policy):
             if not obs:
                 break
         if not hrd:
-            if backend != "lab":
+            if backend in ("web", "mcp"):
                 s.save_episode(out / "episode")
             report["qpos_sha256"] = hashlib.sha256(b"".join(f["qpos"].tobytes() for f in s.frames)).hexdigest()
     finally:
@@ -205,18 +214,27 @@ def _pose_diff(x, y):
     }
 
 
-def compare(out):
+def compare(out, *, dojo_scene=None):
     from hrd.verify.isolation import (
         validate_proprio_receipt,
         validate_public_command,
         validate_public_observation,
     )
 
-    names = ("hrd", "web", "mcp", "lab")
+    names = ("hrd", "web", "mcp", "lab", "dojo") if dojo_scene else ("hrd", "web", "mcp", "lab")
     traces = [json.loads((out / name / "trace.json").read_text()) for name in names]
-    native, web, mcp, lab = traces
-    if tuple(t["backend"] for t in traces) != names or native["native_sha256"] != lab["native_sha256"]:
+    native, web, mcp, lab = traces[:4]
+    if tuple(t["backend"] for t in traces) != names or any(
+        native["native_sha256"] != t["native_sha256"] for t in traces[3:]
+    ):
         raise ValueError("Mismatched native environment or backend")
+    if dojo_scene:
+        from hrd.dojo import g1plus_session
+
+        if traces[4]["scene_sha256"] != _sha(dojo_scene / "model.mjb"):
+            raise ValueError("Different Full40 scene")
+        if traces[4]["dojo_source_sha256"] != _sha(g1plus_session.__file__):
+            raise ValueError("Different Full40 G1+ adapter")
     if len({(r["policy_sha256"], r["yaml_sha256"], r["git_sha"]) for r in traces}) != 1:
         raise ValueError("Different policy bundles or S0 revisions")
     if web["qpos_sha256"] != mcp["qpos_sha256"]:
@@ -231,7 +249,7 @@ def compare(out):
             if obs != web["initial"]:
                 raise ValueError("Different initial MCP and Web observations")
         # Only HRD defines a task budget. Project its documented clock
-        # onto the two unbudgeted Web traces for schema validation.
+        # onto the unbudgeted S0 traces for schema validation.
         if run is not native:
             left = max(0, round(50 * budget_s) - step)
             obs = dict(obs, sim_time_budget_s=budget_s, steps_remaining=left, sim_time_remaining_s=left / 50)
@@ -277,7 +295,7 @@ def compare(out):
             step += ticks + row["gap"]
             previous = row["observation"]
             check(run, previous, step)
-    for a, b, c, d in zip(*(r["trace"] for r in traces), strict=True):
+    for a, b, c, d, *extra in zip(*(r["trace"] for r in traces), strict=True):
         x, y = a["observation"], b["observation"]
         if (
             y != c["observation"]
@@ -294,6 +312,8 @@ def compare(out):
                 s0_on_lab_vs_web=_pose_diff(d["observation"], y),
             )
         )
+        if extra:
+            summary[-1]["s0_on_dojo_vs_web"] = _pose_diff(extra[0]["observation"], y)
     result = {
         "action_ticks": sum(r["ticks"] for r in summary),
         "last_step": step,
@@ -308,13 +328,16 @@ def compare(out):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=["web", "mcp", "hrd", "lab", "compare"])
+    parser.add_argument("backend", choices=["web", "mcp", "hrd", "lab", "dojo", "compare"])
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--policy", type=Path)
+    parser.add_argument("--dojo-scene", type=Path, help="Unscored Full40 scene directory for dojo and compare")
     args = parser.parse_args()
+    if (args.backend == "dojo" or (args.backend == "compare" and (args.out / "dojo").exists())) and not args.dojo_scene:
+        parser.error("--dojo-scene is required to run or compare the Full40 arm")
     if args.backend == "compare":
-        compare(args.out)
+        compare(args.out, dojo_scene=args.dojo_scene)
     elif args.policy:
-        run(args.backend, args.out / args.backend, args.policy.resolve())
+        run(args.backend, args.out / args.backend, args.policy.resolve(), dojo_scene=args.dojo_scene)
     else:
         parser.error("--policy is required for a rollout")

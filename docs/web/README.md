@@ -107,6 +107,17 @@ done
 
 `web` runs direct S0 calls and `mcp` uses the tool broker. `hrd` runs HRD's own controller. `lab` mounts S0 on HRD's isolated EmptyEnv. The comparison maps the first intermediate view to HRD's stop convention, supplies HRD budget fields to its validator, and checks commands, step counts, public fields and Web/MCP physics. Inspect `comparison.json` for the pose and camera differences. This test uses explicit wait ticks with a paused clock. It establishes neither wall-clock performance nor downstream task success. Save complete episodes for cold replay. Keep trajectories, command diagnostics, verifier output and simulator measurements out of the model's conversation.
 
+To include HumanoidDojo, add the Full40 bundle's `python` directory to the HRD import path. Set `DOJO_SCENE` to a local scene directory containing `task.json` and the matching `model.mjb`, then run the following in the same output directory.
+
+```bash
+for arm in dojo compare; do
+  "$HRD_PYTHON" scripts/check_g1_plus_interface.py "$arm" --out "$OUT" \
+    --policy "$POLICY" --dojo-scene "$DOJO_SCENE"
+done
+```
+
+This probe uses the HRD G1+ conversion, the scene camera and the stricter of native and policy body effort limits. The fixed motion starts from the policy stance at the scene's default base placement and heading. It skips task randomization, teachers and task scoring. The comparison checks the model digest and adapter revision. Expect different fields of view and body motion across scenes. A passing interface check does not certify HRD's state estimator or physical tracking accuracy.
+
 ## Manual Sandbox
 
 1. Under **Quick primitives**, enter a walk offset or turn and click **Build walk / crouch**. For a reach, enable **Transform gizmos**, align them to the robot, drag the pelvis or palms in 3D, choose **Reach** and **Grip**, then click **Build from gizmos**.

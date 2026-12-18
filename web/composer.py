@@ -162,12 +162,14 @@ def compose_world(
 class BodyControl(JointControl):
     """Sim2Sim control for the 29 body joints, excluding scene and distal DOFs."""
 
-    def __init__(self, world, *, neck_locked=False, **options):
+    def __init__(self, world, *, neck_locked=False, joint_prefix="", **options):
         self.world = world
         model, spec = world.model, world.robot_spec
         self.neck_locked = neck_locked or world.neck_mode == "locked"
         mode = "neutral_pd" if self.neck_locked else world.neck_mode
-        super().__init__(model, spec, neck_mode=mode, **options)
+        super().__init__(model, spec, neck_mode=mode, joint_prefix=joint_prefix, **options)
+        self._gyro = joint_prefix + "imu-pelvis-angular-velocity"
+        self._accel = joint_prefix + "imu-pelvis-linear-acceleration"
         self.aux_lo, self.aux_hi = self.aux_ranges.T
         self.q = model.jnt_qposadr[world.body_joint_ids]
         self.v = model.jnt_dofadr[world.body_joint_ids]
@@ -179,8 +181,8 @@ class BodyControl(JointControl):
                 for axis in ("pitch", "roll")
             ]
         )
-        self.root = model.body(spec.sparse5_bodies[0]).id
-        self.feet = [model.body(name).id for name in spec.sparse5_bodies[4:]]
+        self.root = model.body(joint_prefix + spec.sparse5_bodies[0]).id
+        self.feet = [model.body(joint_prefix + name).id for name in spec.sparse5_bodies[4:]]
         self.chains = _detect_parallel_chains(model, spec) if world.closed_chain else []
         self.jacs = np.zeros((2, 3, model.nv))
         self.serial = np.flatnonzero(self.body_act >= 0)
@@ -270,9 +272,9 @@ class BodyControl(JointControl):
             # the angular velocity at the end of the same physical interval.
             if odometry is not None:
                 if i:
-                    odometry.integrate(data.sensor("imu-pelvis-angular-velocity").data, accel, model.opt.timestep)
-                accel = data.sensor("imu-pelvis-linear-acceleration").data.copy()
+                    odometry.integrate(data.sensor(self._gyro).data, accel, model.opt.timestep)
+                accel = data.sensor(self._accel).data.copy()
         mj.mj_forward(model, data)
         if odometry is not None:
-            odometry.integrate(data.sensor("imu-pelvis-angular-velocity").data, accel, model.opt.timestep)
+            odometry.integrate(data.sensor(self._gyro).data, accel, model.opt.timestep)
         return saturation / (substeps * len(self.q))
