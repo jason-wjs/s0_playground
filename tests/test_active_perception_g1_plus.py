@@ -295,6 +295,9 @@ def test_bilateral_neutral_view():
         body, data = BodyControl(world), mj.MjData(model)
         body.reset(data, seed)
         assert data.geom("desk_top").xpos[1] == data.body("basket").xpos[1] == 0
+        desk_top_z = float(data.geom("desk_top").xpos[2] + model.geom("desk_top").size[2])
+        basket_bottom_z = float(data.geom("basket_base").xpos[2] - model.geom("basket_base").size[2])
+        assert basket_bottom_z >= desk_top_z - 1e-4
         can = data.body("can").xpos
         np.testing.assert_allclose(can[:2], [0.35, y], atol=0.015)
         assert can[2] - model.geom("can_geom").size[1] >= data.body("desk").xpos[2]
@@ -309,15 +312,15 @@ def test_bilateral_neutral_view():
         # A session can change seeds without recompiling its world.
         body.reset(data, 1 - seed)
         assert data.body("can").xpos[1] == pytest.approx(-y, abs=0.015)
-    np.testing.assert_allclose(*images, atol=1, rtol=0)
+    np.testing.assert_array_equal(*images)
 
 
 def _bilateral_commands(seed):
     # Calibrate each sidestep for the native tracker's measured lateral travel.
     if seed == 0:
         hand, sign = "left", 1
-        approach, carry = _motion(1.6, step=0.48, wait=0.3), _motion(2.5, step=-0.84)
-        x, y, drop = 0.34, 0.20, [0.50, 0, 0.92]
+        approach, carry = _motion(1.8, step=0.55, wait=0.3), _motion(2.0, step=-0.68)
+        x, y, drop = 0.35, 0.21, [0.50, 0, 0.91]
     else:
         hand, sign = "right", -1
         approach, carry = _motion(1.8, step=-0.55, wait=0.3), _motion(1.8, step=0.55)
