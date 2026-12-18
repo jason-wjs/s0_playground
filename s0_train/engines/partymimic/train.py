@@ -101,6 +101,8 @@ parser.add_argument("--kp_steps", type=int, default=20000, help="--kp_skip: Adam
 parser.add_argument("--kp_aux", type=float, default=None,
                     help="sparse5 (default 1.0): weight of an auxiliary loss on the policy, a linear head on the reference latent "
                          "predicting the goal frames' joint positions (rad, mean squared error)")
+parser.add_argument("--w_pi_sym", type=float, default=0.0,
+                    help="left-right policy equivariance regularization weight (0 = off; sparse5 only)")
 parser.add_argument("--gamma", type=float, default=0.99)
 parser.add_argument("--lam", type=float, default=0.95)
 parser.add_argument("--action_noise", type=float, default=0.0)
@@ -285,10 +287,12 @@ for name in ("root_pos_std", "root_xy_fine_std", "wrist_world_std", "stillness_g
     value = getattr(args, name)
     if not math.isfinite(value) or value <= 0:
         parser.error(f"--{name} must be finite and positive")
-for name in ("w_root_xy_fine", "w_wrist_world"):
+for name in ("w_root_xy_fine", "w_wrist_world", "w_pi_sym"):
     value = getattr(args, name)
     if not math.isfinite(value) or value < 0:
         parser.error(f"--{name} must be finite and nonnegative")
+if args.w_pi_sym > 0 and args.interface != "sparse5":
+    parser.error("--w_pi_sym > 0 requires --interface sparse5")
 if not math.isfinite(args.w_torso_ori) or args.w_torso_ori < 0.0:
     parser.error("--w_torso_ori must be finite and nonnegative")
 if args.w_torso_ori > 0.0 and args.interface != "sparse5" and args.obs_err != "kp":
@@ -535,6 +539,7 @@ GC_DIAG = torch.zeros(3, device=ldev)  # --v_gcons: relative squared error of gr
 GC_DEN_REF = torch.zeros((), device=ldev)  # --gc_den_floor: average of the mean squared target before --gc_den_ref_it
 GC_REF_ON = torch.ones((), device=ldev)  # 1 while that average is taken
 KP_DIAG = torch.zeros(1, device=ldev)  # --kp_aux: RMS error (rad) of the latent's joint-position prediction
+SYM_DIAG = torch.zeros(1, device=ldev) if args.w_pi_sym > 0 else None  # mirrored setpoint RMS error (rad)
 # long-training guards (inside the graphs): running means of the world-model / critic losses (--wm_guard / --v_guard),
 # skipped steps since the last log line, and the share of the critic's unclipped outputs beyond --v_clip (EMA)
 WM_EMA, WM_SKIP = torch.zeros((), device=dev), torch.zeros((), device=dev)
@@ -882,7 +887,7 @@ def set_requires_grad(m: nn.Module, flag: bool):
 
 
 # ------------------------------------------------------------------------------------------------
-mirror = Mirror(robot, layout.slices, dev) if args.wm_mirror > 0 else None
+mirror = Mirror(robot, layout.slices, dev) if args.wm_mirror > 0 or args.w_pi_sym > 0 else None
 
 
 def _mirror_windows(w: dict, n: int) -> dict:
@@ -896,7 +901,7 @@ def _mirror_windows(w: dict, n: int) -> dict:
 
 def wm_update():
     w = buffer.sample_windows(args.wm_batch, args.wm_window)
-    if mirror is not None:
+    if args.wm_mirror > 0:
         w = _mirror_windows(w, int(args.wm_batch * args.wm_mirror))
     S_hat = wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"])
     loss, e_last = wm_err(S_hat, w["s1"], w["mask"])
@@ -1167,6 +1172,15 @@ def policy_step():
         l_kp = ((q_hat - (motion.q[motion.future_frames(s["f"], K)] - Q0).flatten(1)) ** 2).mean()
         loss = loss + args.kp_aux * l_kp
         KP_DIAG[0].copy_(l_kp.detach().sqrt())
+    if args.w_pi_sym > 0:
+        o_m = mirror.sparse5_obs(o_hist0, has_grip=bool(GRIP))
+        g_m = mirror.sparse5_goal(G_all[0], K)
+        # _imag_step returns pi(o_hist0, G_all[0]) before adding noise to the next observation.
+        # Reuse its deterministic action and backpropagate through both policy evaluations.
+        a_sym = pi(o_m, g_m)
+        l_sym = (((a_sym - mirror.joints(As[0])) * ALPHA) ** 2).mean()
+        loss = loss + args.w_pi_sym * l_sym
+        SYM_DIAG[0].copy_(l_sym.detach().sqrt())
     if GRIP:  # the load estimator: regression on the recorded object state (the step into the start state)
         y = grip.est_targets(s["xi"][:, GSL])
         e2 = ((pi.estimate(o_hist0) - y) ** 2).mean(0)
@@ -1544,6 +1558,8 @@ def learner_namespace():
     buffer_l = ReplayBuffer(args.buffer_steps, args.num_envs, ldev, J, layout.dim)
     buffer_l.use_device_ptr(device_size=True)
     L = dict(globals())
+    if args.w_pi_sym > 0:
+        L["mirror"] = Mirror(robot, layout.slices, ldev)
     alloc_l = None
     if ALLOC is not None and args.start_alloc in ("lp", "sgs"):
         from s0_train.engines.partymimic.alloc import LearnerStartWeights
@@ -1805,6 +1821,7 @@ for it in range(start_it, args.iterations):
               + (" | G>V {:.2f} sil {:.4f}".format(*SIL_DIAG.tolist()) if args.sil > 0 else "")
               + (" | gcons err {:.3f} cos {:.3f} den {:.3g}".format(*GC_DIAG.tolist()) if GC_ON else "")
               + (" | kp_aux rms {:.4f}".format(*KP_DIAG.tolist()) if args.kp_aux > 0 else "")
+              + (" | sym_rms {:.4f}".format(*SYM_DIAG.tolist()) if args.w_pi_sym > 0 else "")
               + (" | alloc ent {ent:.2f} top {top1:.2f} on {n_learn} cooled {n_stuck}".format(**AL_DIAG)
                  + (" comp {comp_mean:.2f}[{comp_min:.2f},{comp_max:.2f}]".format(**AL_DIAG) if "comp_mean" in AL_DIAG else "")
                  if AL_DIAG is not None else "")

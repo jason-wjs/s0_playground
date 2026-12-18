@@ -1,22 +1,25 @@
-"""CPU regression tests for native paired G1+ data and opt-in arrival rewards."""
+"""CPU regression tests for paired G1+ data, arrival rewards and Sparse5 policy symmetry."""
 
 import json
 import math
 import subprocess
 import sys
+from copy import copy
 from dataclasses import replace
 
 import numpy as np
 import pytest
 import torch
 
+from s0_train.engines.partymimic import grip
 from s0_train.engines.partymimic.dr import XiLayout
 from s0_train.engines.partymimic.kinematics import Kinematics
 from s0_train.engines.partymimic.mdp import CONTROL_DT, MDP, RewardCfg
 from s0_train.engines.partymimic.mirror import Mirror
 from s0_train.engines.partymimic.motion import MotionLib, load_clip_arrays
+from s0_train.engines.partymimic.networks import Policy
 from s0_train.engines.partymimic.robot import get_robot
-from s0_train.engines.partymimic.rotations import mat_to_quat
+from s0_train.engines.partymimic.rotations import mat_to_quat, so3_exp
 from scripts import build_g1_hold_dataset as builder
 
 ROBOT = "unitree_g1_plus"
@@ -165,8 +168,9 @@ def test_mirrored_commands_reflect_pose_and_orientation():
     ]
 
 
-def test_native_g1plus_paired_dataset(tmp_path, monkeypatch):
-    monkeypatch.setenv("PM_MOTION_CACHE", "0")
+@pytest.fixture(scope="module")
+def paired_dataset(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("paired_g1plus")
     manifest = tmp_path / "manifest.json"
     subprocess.run(
         [
@@ -177,6 +181,16 @@ def test_native_g1plus_paired_dataset(tmp_path, monkeypatch):
         ],
         check=True,
     )
+    robot = get_robot(ROBOT)
+    kin = Kinematics(robot, "cpu")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PM_MOTION_CACHE", "0")
+        motion = MotionLib.from_manifest(manifest, robot, kin, "cpu", dual_ref=True)
+    return manifest, robot, motion
+
+
+def test_native_g1plus_paired_dataset(paired_dataset):
+    manifest, robot, motion = paired_dataset
     data = json.loads(manifest.read_text())
     summary = json.loads(manifest.with_suffix(".summary.json").read_text())
     clips = data["clips"]
@@ -184,9 +198,6 @@ def test_native_g1plus_paired_dataset(tmp_path, monkeypatch):
     assert summary["accepted_pairs"] == 8
     assert set(summary["families"]) == set(builder.FAMILY_SETS["v7_g1plus_precision"])
 
-    robot = get_robot(ROBOT)
-    kin = Kinematics(robot, "cpu")
-    motion = MotionLib.from_manifest(manifest, robot, kin, "cpu", dual_ref=True)
     assert motion.dual_ref and motion.num_frames == summary["frames"]
     assert motion.q.shape == (summary["frames"], 29)
     model, kp, spec = builder.model(ROBOT)
@@ -224,3 +235,110 @@ def test_native_g1plus_paired_dataset(tmp_path, monkeypatch):
                 np.testing.assert_array_equal(a[key][:, order] * signs, b[key])
             for key in ("joint_pos", "joint_vel"):
                 np.testing.assert_array_equal(a[key][:, mirror.perm.numpy()] * mirror.sign.numpy(), b[key][:, :29])
+
+
+@pytest.mark.parametrize("has_grip", [False, True])
+@pytest.mark.parametrize(("interface", "obs_err"), [("sparse5", "none"), ("joint", "kp")])
+def test_sparse5_physical_mirror(paired_dataset, monkeypatch, has_grip, interface, obs_err):
+    _, robot, library = paired_dataset
+    motion = copy(library)
+    motion.set_interface(interface, robot.tracked_bodies, obs_err, explicit_sparse5=robot.sparse5_bodies)
+    monkeypatch.setattr(grip, "enabled", has_grip)
+    monkeypatch.setattr(grip, "XI_ON", -1)  # XiLayout sets this global when enabled.
+    layout = XiLayout(robot, "cpu")
+    mirror = Mirror(robot, layout.slices, "cpu")
+    q0 = torch.tensor(robot.default_joint_pos_list())
+    assert torch.equal(mirror.joints(q0), q0)
+    alpha = torch.tensor(robot.action_scale_list())
+    assert torch.equal(alpha[mirror.perm], alpha)
+    mdp = MDP(motion.kin, motion, q0, layout.dim)
+
+    # Sample the start, movement and padded end of every pair.
+    starts = motion.clip_start.view(-1, 2)
+    lengths = motion.clip_len[::2, None]
+    offsets = (lengths - 1) * torch.arange(5) // 4
+    f_a, f_b = (starts[:, :, None] + offsets[:, None, :]).transpose(0, 1).flatten(1)
+    rng = torch.Generator().manual_seed(42)
+
+    def rand(width):
+        return torch.randn(len(f_a), width, generator=rng)
+
+    J = robot.num_joints
+    state = (rand(3), so3_exp(rand(3) * 0.5), rand(3), rand(3), q0 + rand(J) * 0.3, rand(J))
+    prev, xi = rand(J), rand(layout.dim) * 0.01
+    if has_grip:
+        xi[:, grip.XI_ON] = torch.arange(len(f_a)) % 2
+    o = mdp.obs(state, prev, xi, f_a)
+    expected = mdp.obs(mirror.state(state), mirror.joints(prev), mirror.xi(xi), f_b)
+    reflected = mirror.sparse5_obs(o, has_grip=has_grip)
+    torch.testing.assert_close(reflected, expected, atol=1e-4, rtol=0)
+    history = o.view(len(starts), 5, -1)
+    reflected_history = mirror.sparse5_obs(history, has_grip=has_grip)
+    assert torch.equal(reflected_history.flatten(0, 1), reflected)
+    assert torch.equal(mirror.sparse5_obs(reflected_history, has_grip=has_grip), history)
+    with pytest.raises(ValueError, match="obs_dim"):
+        mirror.sparse5_obs(o, has_grip=not has_grip)
+
+    if interface == "sparse5":
+        for K in (1, 10):
+            g = motion.goal(f_a, K)
+            reflected_goal = mirror.sparse5_goal(g, K)
+            torch.testing.assert_close(reflected_goal, motion.goal(f_b, K), atol=1e-4, rtol=0)
+            assert torch.equal(mirror.sparse5_goal(reflected_goal, K), g)
+            with pytest.raises(ValueError, match="goal"):
+                mirror.sparse5_goal(g, K + 1)
+
+
+def test_sparse5_policy_symmetry_gradients(paired_dataset):
+    _, robot, library = paired_dataset
+    motion = copy(library)
+    motion.set_interface("sparse5", robot.tracked_bodies, explicit_sparse5=robot.sparse5_bodies)
+    layout = XiLayout(robot, "cpu")
+    mirror = Mirror(robot, layout.slices, "cpu")
+    mdp = MDP(motion.kin, motion, torch.tensor(robot.default_joint_pos_list()), layout.dim)
+    K, hist = 10, 3
+    frames = motion.clip_start[::2, None] + torch.arange(hist)
+    state = motion.ref_state(frames)
+    o = mdp.obs(state, torch.zeros_like(state[4]), torch.zeros(*frames.shape, layout.dim), frames)
+    g = motion.goal(frames[:, -1], K)
+    alpha = torch.tensor(robot.action_scale_list())
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(42)
+        pi = Policy(
+            mdp.obs_dim, g.shape[-1], robot.num_joints, hist=hist, obs_err=27, enc_hidden=(16,), dec_hidden=(16,)
+        )
+
+    def symmetric(obs, goal):
+        other = pi(mirror.sparse5_obs(obs), mirror.sparse5_goal(goal, K))
+        return 0.5 * (pi(obs, goal) + mirror.joints(other))
+
+    def loss(policy):
+        base = policy(o, g)
+        reflected = policy(mirror.sparse5_obs(o), mirror.sparse5_goal(g, K))
+        return (((reflected - mirror.joints(base)) * alpha) ** 2).mean()
+
+    assert loss(symmetric).item() < 1e-10
+    asymmetric = loss(pi)
+    assert asymmetric.item() > 0
+    grads = torch.autograd.grad(asymmetric, tuple(pi.parameters()))
+    assert all(torch.isfinite(grad).all() and grad.norm() > 0 for grad in grads)
+
+
+def test_policy_symmetry_cli():
+    cmd = [sys.executable, "-m", "s0_train.engines.partymimic.train"]
+    help_text = subprocess.check_output([*cmd, "--help"], text=True)
+    assert "--w_pi_sym" in help_text
+
+    def parse_error(*args):
+        # Stop after validation, before GPU initialization, even for valid symmetry arguments.
+        result = subprocess.run([*cmd, *args, "--init_reset_wm"], capture_output=True, text=True)
+        assert result.returncode == 2
+        return result.stderr.splitlines()[-1]
+
+    for value in ("-0.1", "nan", "inf", "invalid"):
+        assert "--w_pi_sym" in parse_error("--interface", "sparse5", "--w_pi_sym", value)
+    assert "requires --interface sparse5" in parse_error("--obs_err", "kp", "--w_pi_sym", "1")
+    assert "--init_reset_wm requires --init" in parse_error()
+    assert "--init_reset_wm requires --init" in parse_error("--w_pi_sym", "0")
+    enabled = parse_error("--interface", "sparse5", "--w_pi_sym", "1", "--wm_mirror", "0")
+    assert "--init_reset_wm requires --init" in enabled
