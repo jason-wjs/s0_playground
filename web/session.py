@@ -453,10 +453,14 @@ class WebSimSession:
     def clear_cancel(self) -> None:
         self._cancel.clear()
 
-    def set_paused(self, paused: bool) -> None:
-        """Transition simulation clock on the owner thread so blocked waits wake cleanly."""
+    def set_paused(self, paused: bool, *, warm_camera: bool = False) -> None:
+        """Change the clock on its owner thread. Prepare RGB-D before a live camera run."""
 
         def _apply() -> None:
+            if warm_camera and self.paused and not paused and self._renderer is None:
+                # Upload meshes and initialize both render passes before the first
+                # deadline. Do not issue an exposure ID or sample encoder noise.
+                self._render_camera()
             self.paused = bool(paused)
 
         self._call(_apply)
@@ -1114,14 +1118,17 @@ class WebSimSession:
 
         return save_episode(self, episode_dir)
 
+    def _render_camera(self):
+        if self._renderer is None:
+            self._renderer = mj.Renderer(self.model, height=360, width=480)
+        return render_rgbd(self._renderer, self.data, self.world.head_cam_name)
+
     def _observe(self):
         from scipy.spatial.transform import Rotation
 
         from harness.env_adapter import add_axis_ticks, camera_intrinsics
 
-        if self._renderer is None:
-            self._renderer = mj.Renderer(self.model, height=360, width=480)
-        rgb, depth = render_rgbd(self._renderer, self.data, self.world.head_cam_name)
+        rgb, depth = self._render_camera()
         cam = self.data.camera(self.world.head_cam_name)
         fovy = float(self.model.cam_fovy[cam.id])
         start = self._start(observation=True)

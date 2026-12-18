@@ -372,6 +372,27 @@ def test_dev_probe_preserves_the_replan_wait_without_scoring_the_aborted_endpoin
         assert status == "paused_for_replan"
 
 
+def test_live_camera_warms_before_start_without_issuing_an_observation(monkeypatch):
+    with _session(encoder_noise_std_rad=.01) as s:
+        initial = s._encoder_rng.bit_generator.state
+        events = []
+        original = s._render_camera
+
+        def draw():
+            events.append((s.paused, s._seq))
+            return original()
+
+        monkeypatch.setattr(s, "_render_camera", draw)
+        s.set_paused(False, warm_camera=True)
+        s.set_paused(True)
+        s.set_paused(False, warm_camera=True)
+        s.set_paused(True)
+        assert events == [(True, 25)]
+        assert s._encoder_rng.bit_generator.state == initial
+        assert not s._obs
+        assert s.observe()["observation_id"] == "obs_000001"
+
+
 def test_live_terminal_exposure_uses_the_final_control_interval(monkeypatch):
     with _session() as s:
         def measure():

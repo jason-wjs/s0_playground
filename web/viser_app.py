@@ -588,12 +588,14 @@ class ViserWebApp:
         path = self.custom.value if tracker == CUSTOM else self.trackers.get(tracker)
         if tracker == CUSTOM and not path:
             raise ValueError("Enter a policy YAML path.")
+        paused = self.clock.value == "Paused"
+        live_camera = not paused and self.session.feedback_mode == "b2"
         new = WebSimSession(
             robot=self.robot.value,
             hand_id=self.hand.value,
             scene=self.scenes[self.scene_id.value],
             seed=int(self.seed.value),
-            paused=self.clock.value == "Paused",
+            paused=paused or live_camera,
             policy_yaml=path,
             neck_mode=self.session.world.neck_mode,
             gaze_capability=self.gaze_capability.value,
@@ -603,6 +605,12 @@ class ViserWebApp:
             allow_cross_robot=self.session.body.allow_cross_robot,
             feedback_mode=self.session.feedback_mode,
         )
+        if live_camera:
+            try:
+                new.set_paused(False, warm_camera=True)
+            except Exception:
+                new.close()
+                raise
         self.session.close()
         with self._view_lock:
             self.session = new

@@ -86,6 +86,8 @@ Use `observe_at` for intermediate views. Fractions must map to increasing, disti
 
 When auditing a saved run, `manifest.json` records the pause switch at save time. Use `metrics.json` for `unpaused_ticks` and `unpaused_idle_ticks`. The per-frame `clock_paused` and `wall_elapsed_s` arrays in `trajectory.npz` show the simulation mode and elapsed wall time after initial settling. A paused command can still advance the robot. Cold replay uses recorded tick counts independently of wall time.
 
+When loading a B2 scene with **Unpaused 50Hz**, Web prepares RGB-D before starting the clock. Python clients using vision should construct a paused session and call `session.set_paused(False, warm_camera=True)`. This initial draw consumes no simulation ticks, observation IDs or noise samples. A physics-only session can start with `paused=False` without allocating a renderer. Its first image request will include graphics setup time.
+
 ### Verify the G1+ handoff
 
 To reproduce a mid-stride view, a three-second inference gap and a new command in the captured frame, run the T9 development probe. It advances the specified idle ticks as fast as possible. Use a live run for wall-clock latency. A planned stop has a hold report but no arrival score for the abandoned endpoint. A terminal stop without a new request remains incomplete.
