@@ -456,8 +456,9 @@ class ViserWebApp:
 
     def _align(self):
         s = self.session
-        frame = s.snapshot
-        poses = s._palms(np.column_stack([frame["sparse5_meas_pos"], frame["sparse5_meas_quat"]]))
+        # The editor and preview share the compiler's coordinates. In B2 only
+        # the blue telemetry markers and the inspector use the physical pose.
+        poses = s._palms(s._control_pose)
         for handle, i in zip(self.gizmos.values(), (0, 2, 3)):
             handle.position = poses[i, :3]
             handle.wxyz = poses[i, 3:]
@@ -506,8 +507,8 @@ class ViserWebApp:
 
     def _build_command(self, gizmos):
         self._require_live()
-        row = self.session.snapshot
-        frame = se2_from_pelvis(row["sparse5_meas_pos"][0], row["sparse5_meas_quat"][0])
+        root = self.session._control_pose[0]
+        frame = se2_from_pelvis(root[:3], root[3:])
         cmd = {"duration_s": self.duration.value, "wait_s": 0.4}
         if gizmos:
             p = self.gizmos["Pelvis"]
@@ -530,7 +531,7 @@ class ViserWebApp:
                 cmd.setdefault("hands", {})[side] = hand
         else:
             xy, turn = [self.dx.value, self.dy.value], self.turn.value
-            z = float(row["sparse5_meas_pos"][0, 2] + self.dz.value)
+            z = float(root[2] + self.dz.value)
         if np.linalg.norm(xy) > 1e-4 or abs(turn) > 0.01:
             cmd["base_move"] = {"target_xy": xy, "turn_deg": turn}
         cmd["pelvis_z"] = z

@@ -109,6 +109,8 @@ done
 2. Edit the generated **Sparse5Command** JSON if needed. **Preview agent_synth** compiles the path without moving the robot. **Execute on Tracker** runs it. Green markers show targets and blue markers show measurements.
 3. Try **Push Perturbation** in **Session Setup**. Inspect **Head RGB**, tracking errors and **Check verifier** in **Replay & Inspector**.
 
+In B2, **Align gizmos to robot** and the motion preview use the same estimated pose as the command compiler. Blue markers and the rendered robot show the physical simulation. A gap between the two can reflect odometry drift. The inspector and scene view are for the operator only.
+
 **Paused** freezes simulation between commands. **Unpaused 50Hz** keeps balancing during editing and model inference, so observations can become stale. Observe again after drift. Web preview and execution reject explicit torso pitches outside the loaded waist limits. A reachable angle alone does not guarantee a stable hold. Step closer before reaching and bring the unused arm home when possible.
 
 ### G1 with Dex3-1

@@ -158,6 +158,34 @@ def test_b2_telemetry_cannot_move_the_robot(monkeypatch, tmp_path):
     assert replay_episode_headless(path)["max_qpos_diff"] == 0.0
 
 
+def test_b2_editor_builds_from_the_estimate_even_if_telemetry_drifts(monkeypatch):
+    from web.viser_app import ViserWebApp
+
+    app = ViserWebApp(_session(), port=0)
+    try:
+        s = app.session
+        measure = s._measure
+
+        def shifted():
+            pose = measure()
+            pose[:, :3] += [0.3, -0.5, -0.2]
+            return pose
+
+        monkeypatch.setattr(s, "_measure", shifted)
+        s.reset()
+        app._align()
+        np.testing.assert_allclose(app.gizmos["Pelvis"].position, s._estimated[0, :3])
+        for gizmos in (True, False):
+            app._build_command(gizmos)
+            cmd = json.loads(app.raw.value)
+            dz = 0 if gizmos else app.dz.value
+            assert cmd["pelvis_z"] == pytest.approx(s._estimated[0, 2] + dz)
+            if gizmos:
+                assert "base_move" not in cmd
+    finally:
+        app.close()
+
+
 def test_invalid_dynamics_aborts_instead_of_returning_a_fall():
     with _session() as s:
         s.data.warning.number[mj.mjtWarning.mjWARN_BADQACC] = 1
