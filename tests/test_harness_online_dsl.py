@@ -712,6 +712,24 @@ def test_g1_plus_short_retreat_unloads_each_swing_without_moving_the_footprints(
 
 
 @pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize("distance", [.095, .105])
+def test_short_retreat_after_stop_keeps_the_hip_inside_the_support_ankle(direction, distance):
+    start = OnlineStartState.from_nominal("unitree_g1_plus")
+    moving, stance = (4, 5) if direction == 1 else (5, 4)
+    for pose in (start.sparse5_pos_O, start.sparse5_pos_W):
+        pose[moving, 1] = .174 * direction
+        pose[stance, 1] = -.044 * direction
+    # Straddle the 14 cm ankle travel boundary between shuffle and retreat.
+    cmd = {"duration_s": 1.9, "base_move": {"target_xy": [-distance, -.024 * direction]}}
+    traj = compile_command(start, cmd, g1_plus_motion=True)
+    _assert_trajectory_invariants(traj, start)
+    p = traj.sparse5_pos_O
+    peak = np.argmax(p[:, moving, 2])
+    assert peak < len(p) // 2
+    assert np.min(direction * (p[:peak + 1, 0, 1] - p[:peak + 1, stance, 1])) > 0
+
+
+@pytest.mark.parametrize("direction", [1, -1])
 def test_g1_plus_restart_uses_the_unloaded_foot(direction):
     start = OnlineStartState.from_nominal("unitree_g1_plus")
     # After a stopped sidestep, the torso is still over the previous stance foot.

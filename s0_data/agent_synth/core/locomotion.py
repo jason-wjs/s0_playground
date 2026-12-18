@@ -163,15 +163,21 @@ def synthesize_locomotion(
     # crisp weight unloading without tracking lag.
     amplitude = max(1.0e-6, math.hypot(yfit["c1"], yfit["s1"]))
     support = min_jerk((0.7 - lengths.max() / leg) / 0.25)
+    retreat_sway = 0.68
+    if retreat_transfer and dx < -abs(dy):
+        # A backing foot can drag, but after a mid-step stop the pelvis may
+        # already be over the support foot. Scale the extra sway by the
+        # remaining distance to that ankle to avoid tipping past the foot.
+        support_xy = feet[0, 1 - sides[0], :2]
+        span = rot_z_2d(-state.yaw, support_xy - path[0, :2])[1]
+        retreat_sway *= min(1.0, (span if sides[0] else -span) / nom.half_stance_y)
     if mode == "retreat":
-        sway *= max(1.0, 0.68 / amplitude)
+        sway *= max(1.0, retreat_sway / amplitude)
     elif turning_heavy:
         sway *= max(1.0, 0.55 / amplitude)
     elif retreat_transfer and mode == "shuffle" and dx < -abs(dy):
-        # A backing foot can stay loaded and drag. Increase weight transfer
-        # progressively on short retreats, keeping shuffle timing and lift.
         backing = min_jerk((-dx - abs(dy)) / (0.5 * nom.half_stance_y))
-        sway *= 1.0 + backing * max(0.0, 0.68 / amplitude - 1.0)
+        sway *= 1.0 + backing * max(0.0, retreat_sway / amplitude - 1.0)
     elif mode == "walk":
         sway *= 1.0 + (0.72 / amplitude - 1.0) * support
     if mode in ("turn", "shuffle"):
