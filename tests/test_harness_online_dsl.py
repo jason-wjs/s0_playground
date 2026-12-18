@@ -754,6 +754,25 @@ def test_control_intervals_cut_swing_without_advancing_a_grip_or_editing_the_pla
     np.testing.assert_array_equal(traj.sparse5_pos_W, original)
 
 
+def test_interrupted_turn_respects_combined_ankle_speed_at_the_requested_tick():
+    start = OnlineStartState.from_nominal("unitree_g1_plus", pelvis_xy_w=(0.5, 0.1), yaw_w=-1.2)
+    compiler = OnlineSparse5Compiler(g1_plus_motion=True)
+    traj = compiler.compile(start, {
+        "duration_s": 1.06, "base_move": {"target_xy": [0.8849324, 0.0], "turn_deg": 55.660516},
+    })
+    # The swing foot is fast horizontally. Adding an unconstrained landing
+    # ramp would take it over 3.2 m/s even though the full plan is legal.
+    k = 34
+    cut = traj.control_intervals(k / (len(traj.sparse5_pos_O) - 1))
+    for raw, part in ((traj.sparse5_pos_O, cut.sparse5_pos_O), (traj.sparse5_pos_W, cut.sparse5_pos_W)):
+        assert len(part) == k and raw[k, 4:, 2].max() > raw[-1, 4:, 2].max() + .01
+        np.testing.assert_array_equal(part[:, 4:, :2], raw[1:k + 1, 4:, :2])
+        np.testing.assert_allclose(part[-1, 4:, 2], raw[-1, 4:, 2], atol=.001)
+        feet = np.concatenate((raw[:1, 4:], part[:, 4:]))
+        speed = np.linalg.norm(np.diff(feet, axis=0), axis=2) * traj.fps
+        assert speed.max() <= compiler.max_ankle_speed_mps + 1e-5
+
+
 def test_guardrail_unreachable_wrist_and_crouch_or_step_recovery() -> None:
     """Out-of-reach wrist waypoint rejects with UNREACHABLE_WRIST, then succeeds when stepping closer."""
     dex3 = get_hand_spec("unitree_g1", "dex3_1")

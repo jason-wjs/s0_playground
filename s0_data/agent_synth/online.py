@@ -1222,6 +1222,28 @@ def parse_command(raw: dict[str, Any] | Sparse5Command) -> Sparse5Command:
 # ---------------------------------------------------------------------------
 
 
+def _landing_heights(path: np.ndarray, floor: float, ramp: np.ndarray, max_step: float) -> np.ndarray:
+    """Ease the foot down without spending the speed needed for horizontal travel."""
+    z = path[1:, 2] + ramp * (floor - path[1:, 2])
+    xy = np.diff(path[:, :2].astype(float), axis=0)
+    slack = max_step**2 - (xy * xy).sum(axis=1)
+    if np.all(np.diff(z, prepend=path[0, 2]) ** 2 <= slack):
+        return z
+    # With fixed XY, each interval can move at most sqrt(slack) vertically.
+    # Respect both the preceding sample and the remaining distance to stance.
+    travel = np.sqrt(np.maximum(slack, 0))
+    remaining = np.cumsum(travel[::-1])[::-1]
+    previous = float(path[0, 2])
+    if np.any(slack < 0) or abs(previous - floor) > remaining[0]:
+        raise CommandRejectedError("SPEED_LIMIT", "Cannot land within the requested observation interval.")
+    for i, step in enumerate(travel):
+        left = remaining[i] - step
+        lo = max(previous - step, floor - left)
+        hi = min(previous + step, floor + left)
+        previous = z[i] = max(lo, min(z[i], hi))
+    return z
+
+
 @dataclass
 class CompiledTrajectory:
     """Compiled 50 Hz whole-body sparse5 trajectory ready for policy tracking."""
@@ -1250,23 +1272,26 @@ class CompiledTrajectory:
         if not 1 <= stop <= total:
             raise ValueError("Invalid trajectory cut")
         section = slice(1, stop + 1)
-        def samples(pos, quat):
-            if stop == total or not self.notes["num_footsteps"]:
-                return pos[section], quat[section]
-            p, q = pos[section].copy(), quat[section].copy()
+
+        po, qo = self.sparse5_pos_O[section], self.sparse5_quat_O[section]
+        pw, qw = self.sparse5_pos_W[section], self.sparse5_quat_W[section]
+        if stop < total and self.notes["num_footsteps"]:
+            po, qo, pw, qw = po.copy(), qo.copy(), pw.copy(), qw.copy()
             count = min(stop, round(0.2 * self.fps) + 1)
             ramp = min_jerk(np.linspace(0, 1, count)) if count > 1 else np.ones(1)
             for foot in (4, 5):
-                floor = pos[-1, foot, 2]
-                if p[-1, foot, 2] <= floor + 0.001:
+                path = self.sparse5_pos_O[:, foot]
+                floor = float(path[-1, 2])
+                if path[stop, 2] <= floor + 0.001:
                     continue
-                landing = stop + np.flatnonzero(pos[stop:, foot, 2] <= floor + 0.001)[0]
-                p[-count:, foot, 2] += ramp * (floor - p[-count:, foot, 2])
-                q[-count:, foot] = quat_slerp_batch_wxyz(q[-count:, foot], quat[landing, foot], ramp)
-            return p, q
+                landing = stop + np.flatnonzero(path[stop:, 2] <= floor + 0.001)[0]
+                # O and W differ by SE(2) only. Project once in the local frame.
+                po[-count:, foot, 2] = pw[-count:, foot, 2] = _landing_heights(
+                    path[stop - count:stop + 1], floor, ramp, self.notes["ankle_speed_limit_mps"] / self.fps
+                )
+                for q, quat in ((qo, self.sparse5_quat_O), (qw, self.sparse5_quat_W)):
+                    q[-count:, foot] = quat_slerp_batch_wxyz(q[-count:, foot], quat[landing, foot], ramp)
 
-        pw, qw = samples(self.sparse5_pos_W, self.sparse5_quat_W)
-        po, qo = samples(self.sparse5_pos_O, self.sparse5_quat_O)
         return replace(
             self,
             sparse5_pos_W=pw, sparse5_quat_W=qw,
@@ -2624,6 +2649,7 @@ def compile_command(
         "max_base_speed_mps": round(speeds["max_base_speed_mps"], 4),
         "max_base_yaw_speed_radps": round(speeds["max_base_yaw_speed_radps"], 4),
         "max_ankle_speed_mps": round(speeds["max_ankle_speed_mps"], 4),
+        "ankle_speed_limit_mps": max_ankle_speed_mps,
         "num_footsteps": len(steps),
         "robot": prof.name,
         "arm_intents": dict(arm_intents),
