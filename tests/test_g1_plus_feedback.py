@@ -96,6 +96,13 @@ def test_only_explicit_O_wrist_uses_bounded_horizontal_correction():
     np.testing.assert_allclose(corrected, initial)
     assert _WristAnchor({"left": {"grip": "open"}}).apply(plan, root) is plan
 
+    hands["right"]["frame"] = "O"
+    pair = _WristAnchor(hands, stationary=True)
+    walking = _WristAnchor(hands)
+    full = walking.apply(plan, root)
+    shared = pair.apply(plan, root)
+    np.testing.assert_allclose(shared[:, 2:4, :3], (plan[:, 2:4, :3] + full[:, 2:4, :3]) / 2)
+
 
 @pytest.mark.parametrize("sole", ['type="capsule" size=".02 .01"', 'type="sphere" size=".03"'])
 def test_fk_uses_floating_base_above_mount_and_excludes_scene_hinges(sole):

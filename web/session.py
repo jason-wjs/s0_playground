@@ -75,13 +75,14 @@ class _WristAnchor:
     for holding, receipts, or scoring.
     """
 
-    def __init__(self, hands):
+    def __init__(self, hands, *, stationary=False):
         self.indices = [
             i for i, side in enumerate(SIDES, 2)
             if (hand := hands.get(side)) and hand.get("waypoints") and hand.get("frame", "O") == "O"
         ]
         self.offset = np.zeros(3)
         self.yaw = 0.0
+        self.share_correction = stationary and len(self.indices) == 2
 
     def apply(self, window, pelvis):
         if not self.indices:
@@ -105,6 +106,10 @@ class _WristAnchor:
         out = window.copy()
         arm = window[:, self.indices]
         out[:, self.indices, :3] = root[:3] + rot.O_to_world_vec(arm[..., :3] - root[:3] + self.offset)
+        if self.share_correction:
+            # Both arms feed the same base error back into a standing robot.
+            # Share the displacement between them to limit the support reaction.
+            out[:, 2:4, :3] = arm[..., :3] + 0.5 * (out[:, 2:4, :3] - arm[..., :3])
         out[:, self.indices, 3:] = rot.O_to_world_quat(arm[..., 3:])
         return out
 
@@ -291,6 +296,7 @@ class WebSimSession:
         self.compiler = OnlineSparse5Compiler(
             waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high))),
             g1_plus_motion=feedback_mode == "b2",
+            enable_com_balance=feedback_mode == "b2",
         )
         self.grip_modes = () if self.world.hand_id == "none" else ("open", "closed", "power", "pinch")
         self.governor = AgentCommandGovernor(
@@ -343,7 +349,8 @@ class WebSimSession:
             timing += (
                 ' To raise a held object as you stand, specify pelvis_z and repeat the current grip on each '
                 'carrying hand with frame="pelvis" and no waypoints. This keeps each palm offset relative to '
-                'the pelvis. Omit the hand to keep its contact height instead.'
+                'the pelvis. Omit the hand to keep its contact height. When rising or backing away after '
+                'release, set home=true on empty hands once they are clear of obstacles.'
             )
         return dict(
             robot=self.robot,
@@ -952,7 +959,9 @@ class WebSimSession:
             if self._cancel.is_set() or self._closed.is_set():
                 break
             if t == 0 and self.feedback_mode == "b2" and traj.notes["motion_duration_s"]:
-                self._anchor = _WristAnchor(command.get("hands", {}))
+                self._anchor = _WristAnchor(
+                    command.get("hands", {}), stationary="base_move" not in command and "ankles" not in command
+                )
             if target_w is not None and (t == 0 or gaze.get("stabilize")):
                 pos, rot = self._torso()
                 aim = look_at(rot.T @ (target_w - pos), mount=self._camera_mount)

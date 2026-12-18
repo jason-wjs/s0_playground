@@ -1727,18 +1727,36 @@ def _g1_com_x(pos: np.ndarray, torso_quat: np.ndarray) -> np.ndarray:
     )
 
 
-def _g1_hip_shift(pos: np.ndarray, quat: np.ndarray, ramp: np.ndarray) -> np.ndarray:
+def _g1_hip_shift(pos: np.ndarray, quat: np.ndarray, ramp: np.ndarray, *, bilateral_profile=None) -> np.ndarray:
     # Distal capsule centre lines at sole contact (ankle frame). The central
     # capsule ends at x=.039+.093, z=-.025. Its .010 radius extends downward
     # to the floor, not another .010 forward at the contact plane.
     yaw = _yaw_from_quat_batch(quat[0, 4:6])
-    tips = np.array([[0.132, 0], [0.130, 0.010], [0.123, 0.018], [0.100, 0.027]])
-    toe_x = np.cos(yaw)[:, None] * tips[:, 0] + np.abs(np.sin(yaw))[:, None] * tips[:, 1]
-    support_x_max = np.max(pos[0, 4:6, 0] + toe_x.max(axis=1))
-    excess = _g1_com_x(pos, quat[:, 1]).max() - (support_x_max - 0.020)
+    if bilateral_profile is not None:
+        # With both arms extended use the line between the two toes.
+        # Leave 32 mm to the full-width section of the foot at x=0.100 m
+        # for balance and payload changes.
+        support = pos[0, 4:6, 0].mean() + 0.132 * np.cos(yaw).mean() - 0.032
+    else:
+        tips = np.array([[0.132, 0], [0.130, 0.010], [0.123, 0.018], [0.100, 0.027]])
+        toe_x = np.cos(yaw)[:, None] * tips[:, 0] + np.abs(np.sin(yaw))[:, None] * tips[:, 1]
+        support = np.max(pos[0, 4:6, 0] + toe_x.max(axis=1)) - 0.020
+    excess = _g1_com_x(pos, quat[:, 1]).max() - support
     # Only the pelvis and torso translate. The ankle and wrist terms in
     # the fitted estimator reduce COM translation per metre of hip travel.
-    return ramp * np.clip(-excess / (1.0 - 0.188 - 2 * 0.060), -0.06, 0.0)
+    dx = ramp * np.clip(-excess / (1.0 - 0.188 - 2 * 0.060), -0.06, 0.0)
+    if bilateral_profile is not None and excess > 0:
+        # Limit the whole ramp to the remaining horizontal reach. This
+        # preserves smooth motion and leaves both world waypoints intact.
+        reach = bilateral_profile.arm_reach_m
+        scale = 1.0
+        for i, side in enumerate(("left", "right"), 2):
+            offset = _shoulder_offset_in_torso(bilateral_profile, side)
+            arm = pos[:, i] - pos[:, 1] - quat_rotate_vec(quat[:, 1], offset)
+            room = np.sqrt(np.maximum(0, reach**2 - (arm[:, 1:] ** 2).sum(axis=1))) - arm[:, 0]
+            scale = min(scale, (room / np.maximum(-dx, 1e-8)).min())
+        dx *= max(0.0, scale)
+    return dx
 
 
 def _synthesize_motion_pass(
@@ -2093,7 +2111,10 @@ def _synthesize_motion_pass(
     s5_pos_O = np.stack([pel_pos, torso_pos, lw_pos, rw_pos, lf_pos, rf_pos], axis=1)
     s5_quat_O = np.stack([pel_quat, torso_quat, lw_quat, rw_quat, lf_quat, rf_quat], axis=1)
     if enable_com_balance and prof.name in ("unitree_g1", "unitree_g1_plus") and not base_active and cmd.ankles is None:
-        dx = _g1_hip_shift(s5_pos_O, s5_quat_O, s_u)
+        bilateral = g1_plus_motion and all(
+            intents[side] == "reach" and cmd.hands[side].frame == "O" for side in ("left", "right")
+        )
+        dx = _g1_hip_shift(s5_pos_O, s5_quat_O, s_u, bilateral_profile=prof if bilateral else None)
         s5_pos_O[:, :2, 0] += dx[:, None]
         # Keep explicit pelvis-relative paths and home endpoints attached to
         # the shifted pelvis. O targets and planted ankles stay fixed.

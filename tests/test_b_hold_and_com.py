@@ -72,6 +72,30 @@ def test_hip_back_preserves_world_targets_and_continuity():
         np.testing.assert_array_equal(guarded.palm_target_pos_W[side], raw.palm_target_pos_W[side])
 
 
+def test_g1_plus_bilateral_balance_spends_only_available_reach():
+    from harness.env_adapter import DEX3_GRASP_POCKET_IN_WRIST
+
+    pocket = DEX3_GRASP_POCKET_IN_WRIST["left"]
+    start = OnlineStartState.from_nominal(
+        "unitree_g1_plus", yaw_w=0.6, hand_spec={"palm_offset_m": pocket["pos"], "palm_quat_wxyz": pocket["quat"]}
+    )
+    shifts = []
+    for x in (.44, .52, .59):
+        cmd = {
+            "duration_s": 1.5, "pelvis_z": .62, "torso_rpy_deg": [0, 25, 0],
+            "hands": {
+                side: {"frame": "O", "waypoints": [{"pos": [x, y, .792], "orientation": "inward"}]}
+                for side, y in (("left", .2), ("right", -.2))
+            },
+        }
+        raw = compile_command(start, cmd, g1_plus_motion=True)
+        balanced = compile_command(start, cmd, g1_plus_motion=True, enable_com_balance=True)
+        np.testing.assert_array_equal(raw.sparse5_pos_W[:, 2:], balanced.sparse5_pos_W[:, 2:])
+        np.testing.assert_array_equal(raw.sparse5_quat_W, balanced.sparse5_quat_W)
+        shifts.append(balanced.sparse5_pos_O[-1, 0, 0])
+    assert shifts[0] < 0 and shifts[1] < 0 and shifts[2] == 0
+
+
 @pytest.mark.parametrize(
     "extra",
     [
