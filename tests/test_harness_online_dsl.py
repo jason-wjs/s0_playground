@@ -715,6 +715,35 @@ def test_g1_plus_restart_uses_the_unloaded_foot(direction):
         assert np.linalg.norm(np.diff(pos[:, 0], axis=0), axis=1).max() * traj.fps <= 1.4
 
 
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_g1_plus_walk_turn_keeps_the_feet_apart_and_hits_the_requested_pose(direction):
+    start = OnlineStartState.from_nominal("unitree_g1_plus")
+    target = [0.84, 0.03 * direction]
+    turn = -69 * direction
+    cmd = {"duration_s": 3.6, "auto_slow": False, "base_move": {"target_xy": target, "turn_deg": turn}}
+    traj = compile_command(start, cmd, g1_plus_motion=True)
+    _assert_trajectory_invariants(traj, start)
+    pos = traj.sparse5_pos_O
+    assert len(pos) == 181
+    assert np.linalg.norm(pos[:, 4, :2] - pos[:, 5, :2], axis=1).min() > 0.18
+    np.testing.assert_allclose(pos[-1, 0, :2], target, atol=1e-6)
+    assert math.degrees(yaw_from_quat_wxyz(traj.sparse5_quat_O[-1, 0])) == pytest.approx(turn)
+
+
+def test_g1_plus_lateral_restart_transfers_weight_before_lifting_the_loaded_foot():
+    start = OnlineStartState.from_nominal("unitree_g1_plus")
+    for pose in (start.sparse5_pos_O, start.sparse5_pos_W):
+        pose[4:, 1] = [0.08, -0.26]
+    cmd = {"duration_s": 1.6, "auto_slow": False, "base_move": {"target_xy": [0.04, 0.2]}}
+    traj = compile_command(start, cmd, g1_plus_motion=True)
+    _assert_trajectory_invariants(traj, start)
+    pos = traj.sparse5_pos_O
+    assert len(pos) == 81
+    assert np.linalg.norm(np.diff(pos[:, 0], axis=0), axis=1).max() * traj.fps <= 1.4
+    assert pos[:35, 4, 2].max() > 0.05
+    np.testing.assert_allclose(pos[-1, 0, :2], [0.04, 0.2], atol=1e-6)
+
+
 def test_g1_plus_short_rise_retimes_the_same_stride_and_preserves_explicit_hand_goal():
     start = OnlineStartState.from_nominal("unitree_g1_plus")
     start.sparse5_pos_O[:4, 2] -= 0.12

@@ -1308,6 +1308,12 @@ class CompiledTrajectory:
 # ---------------------------------------------------------------------------
 
 
+def _g1_plus_sole_spacing(half_turn: float) -> float:
+    # Project both sets of G1+ sole capsules onto the lateral axis halfway
+    # between their headings. The toe extends 142 mm from the ankle.
+    return 2 * (0.040 + 0.142 * abs(math.sin(half_turn)))
+
+
 def _plan_footsteps_O(
     start: OnlineStartState,
     base_move: BaseMoveSpec,
@@ -1367,14 +1373,11 @@ def _plan_footsteps_O(
             swing = "right" if offset > 0 else "left"
             angle = turn_rad / n_strides
             landing = _nominal_foot_xy_from_pelvis(start_xy + target_xy / n_strides, angle, nom, swing, widen)
-            # Check signed separation along the mean foot heading's lateral
-            # axis. The G1+ sole capsules extend up to 40 mm sideways and
-            # 142 mm forward. Keep the normal order for multi-stride turns.
             span = left - landing if swing == "right" else landing - right
             stance = yaw_from_quat_wxyz(start.sparse5_quat_O[4 if swing == "right" else 5])
             half_turn = 0.5 * _angle_diff(angle, stance)
             width = rot_z_2d(-(stance + half_turn), span)[1]
-            if span[1] > 0 and width > 2 * (0.04 + 0.142 * abs(math.sin(half_turn))):
+            if span[1] > 0 and width > _g1_plus_sole_spacing(half_turn):
                 unloaded = swing
 
     # A short translation still needs the turn-in-place foot order. Move the
@@ -1411,25 +1414,34 @@ def _plan_footsteps_O(
     trail_side: Side = "right" if lead_side == "left" else "left"
 
     steps = []
-    if lateral:
-        # Lateral-dominant stepping: move lead then trail at each progress increment (zero leg crossing)
-        for k in range(1, n_strides + 1):
-            frac = k / n_strides
-            c_k = start_xy + frac * target_xy
-            y_k = frac * turn_rad
-            steps.append((lead_side, _nominal_foot_xy_from_pelvis(c_k, y_k, nom, lead_side, widen=widen), y_k))
-            steps.append((trail_side, _nominal_foot_xy_from_pelvis(c_k, y_k, nom, trail_side, widen=widen), y_k))
-    else:
-        # Forward/backward/diagonal alternating stride + closing step
-        for i in range(n_strides):
-            side: Side = lead_side if (i % 2 == 0) else trail_side
-            frac = (i + 1) / n_strides
-            c_k = start_xy + frac * target_xy
-            y_k = frac * turn_rad
-            steps.append((side, _nominal_foot_xy_from_pelvis(c_k, y_k, nom, side, widen=widen), y_k))
-        close_side: Side = "right" if steps[-1][0] == "left" else "left"
-        c_end = start_xy + target_xy
-        steps.append((close_side, _nominal_foot_xy_from_pelvis(c_end, turn_rad, nom, close_side, widen=widen), turn_rad))
+    stride_yaw = turn_rad / n_strides
+    check_spacing = g1_plus_motion and n_strides > 1
+    if check_spacing:
+        # A translation along O.x can become a sidestep partway through a turn.
+        # Keep 15 mm beyond the projected sole spacing for tracking error.
+        half = stride_yaw / 2
+        room = 2 * nom.half_stance_y * math.cos(half) - _g1_plus_sole_spacing(half) - 0.015
+    for i in range(n_strides):
+        if check_spacing:
+            angle = (i + 0.5) * stride_yaw
+            shift = (math.cos(angle) * target_xy[1] - math.sin(angle) * target_xy[0]) / n_strides
+            if (shift if lead_side == "left" else -shift) < -room:
+                # Bring the trailing foot alongside before advancing the outer
+                # foot. Lateral pairs already ended in double support.
+                if i and not lateral:
+                    center = start_xy + (i / n_strides) * target_xy
+                    yaw = (i / n_strides) * turn_rad
+                    xy = _nominal_foot_xy_from_pelvis(center, yaw, nom, lead_side, widen)
+                    steps.append((lead_side, xy, yaw))
+                lead_side, trail_side = trail_side, lead_side
+        frac = (i + 1) / n_strides
+        c_k = start_xy + frac * target_xy
+        y_k = frac * turn_rad
+        steps.append((lead_side, _nominal_foot_xy_from_pelvis(c_k, y_k, nom, lead_side, widen), y_k))
+        if lateral or i == n_strides - 1:
+            steps.append((trail_side, _nominal_foot_xy_from_pelvis(c_k, y_k, nom, trail_side, widen), y_k))
+        else:
+            lead_side, trail_side = trail_side, lead_side
 
     return steps, dist, abs(turn_rad)
 
@@ -1798,6 +1810,21 @@ def _synthesize_motion_pass(
                 mid_y = pos_raw[:, 4:6, 1].mean(axis=1)
                 pel_pos[:, 1] += weight * ramp * (mid_y - pel_pos[:, 1])
                 _support_guard(pel_pos[:, :2], pos_raw[:, 4:6, :2], np.column_stack((l_st, r_st)))
+
+            # A replan may have to lift the loaded foot to avoid crossing.
+            # Spread that transfer over initial double support instead of
+            # jumping across the feet's bisector at the first swing sample.
+            if cmd.base_move.footsteps is None:
+                left, right = start.sparse5_pos_O[4:, :2]
+                axis = left - right if steps[0][0] == "left" else right - left
+                offset = (pel_pos[0, :2] - 0.5 * (left + right)) @ axis
+                if offset > 0.2 * nom.half_stance_y * np.linalg.norm(axis):
+                    first = int(np.argmax(l_st != r_st))
+                    if first > 1:
+                        f = np.arange(1, first) / first
+                        blend = 0.8 * f + 0.2 * f * f * (3 - 2 * f)
+                        delta = pel_pos[first, :2] - pel_pos[0, :2]
+                        pel_pos[1:first, :2] = pel_pos[0, :2] + blend[:, None] * delta
 
         # Pelvis Z: smooth transition z_start -> z_target + zero-boundary knee-compliance drop
         walk_dz = pos_raw[:, 0, 2] - nom.z0
