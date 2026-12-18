@@ -14,7 +14,7 @@ from web.composer import BodyControl, compose_world
 from web.drivers.base import audit_turns_zero_leakage
 from web.recording import replay_episode_headless
 from web.registry import ROOT
-from web.session import WebSimSession
+from web.session import WebSimSession, _WristAnchor
 
 ROBOT = "unitree_g1_plus"
 POLICY = ROOT / "outputs/deploy/unitree_g1_plus_s2_v1/policy_s2.yaml"
@@ -45,6 +45,26 @@ def test_encoder_fk_has_no_free_root_or_scene_inputs():
     odo.integrate(np.array([0., 0., 1.]), 0.2)
     b = odo.update(data.qpos[odo.encoders])
     np.testing.assert_allclose(b[0, 3:], [np.cos(0.1), 0, 0, np.sin(0.1)], atol=1e-12)
+
+
+def test_only_explicit_O_wrist_uses_bounded_horizontal_correction():
+    hands = {"left": {"waypoints": [{}]}, "right": {"frame": "pelvis", "waypoints": [{}]}}
+    anchor = _WristAnchor(hands)
+    plan = np.zeros((11, 6, 7))
+    plan[..., 3] = 1
+    plan[:, 2, :3] = [.2, .18, .9]
+    initial = plan.copy()
+    root = plan[0, 0].copy()
+    root[:3] = [-.2, 0., -.15]
+    for step in range(50):
+        corrected = anchor.apply(plan, root)
+        if step == 0:
+            assert 0 < corrected[0, 2, 0] - .2 <= .01001
+    np.testing.assert_array_equal(plan, initial)
+    np.testing.assert_allclose(corrected[:, 2, 0], .26, atol=1e-5)
+    corrected[:, 2, 0] = .2
+    np.testing.assert_allclose(corrected, initial)
+    assert _WristAnchor({"left": {"grip": "open"}}).apply(plan, root) is plan
 
 
 def test_fk_uses_floating_base_above_mount_and_excludes_scene_hinges():

@@ -63,6 +63,49 @@ class _Exposure:
     points: dict[str, tuple] = field(default_factory=dict)
 
 
+class _WristAnchor:
+    """Keep O waypoints fixed as the estimated base lags the reference.
+
+    Sparse5 tracks the hands relative to its moving root. Express each requested
+    wrist in the current root frame and map it back to the planned root, before
+    the Governor applies its speed and reach limits. Never shift the goal used
+    for holding, receipts, or scoring.
+    """
+
+    def __init__(self, hands):
+        self.indices = [
+            i for i, side in enumerate(SIDES, 2)
+            if (hand := hands.get(side)) and hand.get("waypoints") and hand.get("frame", "O") == "O"
+        ]
+        self.offset = np.zeros(3)
+        self.yaw = 0.0
+
+    def apply(self, window, pelvis):
+        if not self.indices:
+            return window
+        root = window[0, 0]
+        error = (root[:3] - pelvis[:3]) * 0.85
+        error[2] = 0  # Ankle loading and knee flexion change the estimated floor height.
+        # A lagging low-pass filter moves the hand again *after* touchdown.
+        # Limit excursion and slew instead, up to 6 cm and 1 cm per tick.
+        error *= 0.06 / max(0.06, np.linalg.norm(error))
+        delta = error - self.offset
+        step = 0.5 * DT
+        self.offset += delta * (step / max(step, np.linalg.norm(delta)))
+        yaw = yaw_from_quat_wxyz(root[3:]) - yaw_from_quat_wxyz(pelvis[3:])
+        yaw = (yaw + math.pi) % (2 * math.pi) - math.pi
+        limit = math.radians(6.0)
+        step = math.radians(50.0) * DT
+        target = min(limit, max(-limit, yaw))
+        self.yaw += min(step, max(-step, target - self.yaw))
+        rot = ObsFrameO(np.zeros(3), self.yaw)
+        out = window.copy()
+        arm = window[:, self.indices]
+        out[:, self.indices, :3] = root[:3] + rot.O_to_world_vec(arm[..., :3] - root[:3] + self.offset)
+        out[:, self.indices, 3:] = rot.O_to_world_quat(arm[..., 3:])
+        return out
+
+
 def _finite_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
@@ -435,6 +478,7 @@ class WebSimSession:
         self.drift_windows = {}
         self.grip = dict.fromkeys(SIDES, "open")
         self._grip_change = dict.fromkeys(SIDES, 0)
+        self._anchor = None
         self._seq = 0
         if self.policy:
             self.policy.reset()
@@ -546,12 +590,14 @@ class WebSimSession:
     def _tick(self, window, settle=False):
         d, b = self.data, self.body
         self.sparse5_ref = window[0].copy()
+        pose = self._control_pose
+        if self._anchor is not None:
+            window = self._anchor.apply(window, pose[0])
         self._seq += 1
         self.governor.ingest(
-            Sparse5Frame(self.sparse5_ref, d.time, self._seq, future_keypoints=window),
+            Sparse5Frame(window[0], d.time, self._seq, future_keypoints=window),
             now_s=d.time,
         )
-        pose = self._control_pose
         governed = self.governor.step(pose[0, :2], now_s=d.time)
         if self.policy:
             target, _ = self.policy.step(
@@ -843,6 +889,8 @@ class WebSimSession:
         for t in range(limit):
             if self._cancel.is_set() or self._closed.is_set():
                 break
+            if t == 0 and self.feedback_mode == "b2" and traj.notes["motion_duration_s"]:
+                self._anchor = _WristAnchor(command.get("hands", {}))
             if target_w is not None and (t == 0 or gaze.get("stabilize")):
                 pos, rot = self._torso()
                 aim = look_at(rot.T @ (target_w - pos))
