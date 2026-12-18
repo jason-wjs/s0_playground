@@ -28,7 +28,6 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 import numpy as np
-from scipy.interpolate import BPoly
 
 from s0_data.agent_synth.dsl import (
     SPARSE5_ORDER,
@@ -53,7 +52,7 @@ from s0_data.agent_synth.dsl import (
     rot_z_2d,
 )
 
-from .core.locomotion import Locomotion, _support_guard, synthesize_locomotion
+from .core.locomotion import Locomotion, _support_guard, quintic_hermite, synthesize_locomotion
 from .core.upper_body import (
     clear_free_wrist,
     reach_bounds_z,
@@ -1516,10 +1515,7 @@ def _interpolate_pose_waypoints(
                 if n_avg > n_lim and n_avg > 1e-12:
                     v_avg = v_avg * (n_lim / n_avg)
                 vels[k] = v_avg
-        for d in range(3):
-            yi = [[float(all_p[k, d]), float(vels[k, d]), 0.0] for k in range(m + 1)]
-            poly = BPoly.from_derivatives(knots, yi)
-            pos_out[active_mask, d] = poly(t_act)
+        pos_out[active_mask] = quintic_hermite(knots, all_p, vels)(t_act)
 
     if not np.all(active_mask):
         pos_out[~active_mask] = all_p[-1][None, :]

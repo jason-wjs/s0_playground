@@ -38,6 +38,17 @@ class Locomotion(NamedTuple):
     min_duration_s: float
 
 
+def quintic_hermite(knots, points, velocities):
+    """Vector-valued C² interpolant with zero acceleration at each knot."""
+    # In Bernstein form the first control edge is v * dt / 5. Repeating
+    # that edge gives zero acceleration. Construct all segments at once.
+    dt = np.diff(knots)[:, None]
+    left, right = points[:-1], points[1:]
+    a = left + velocities[:-1] / 5 * dt
+    b = right - velocities[1:] / 5 * dt
+    return BPoly(np.stack((left, a, 2 * a - left, 2 * b - right, b, right)), knots)
+
+
 def _support_guard(xy, feet, stance):
     """Project only violations onto the stance side of the feet's bisector."""
     single = stance[:, 0] != stance[:, 1]
@@ -132,13 +143,9 @@ def synthesize_locomotion(
         lim = np.minimum(np.abs(vp), np.abs(vn))
         tangents[k] = np.where(same, np.sign(avg) * np.minimum(np.abs(avg), lim), 0.0)
     grid_k = np.arange(n + 1, dtype=np.float64)
-    center = np.empty((len(u), 3), dtype=np.float64)
-    turn_rate = np.empty((len(u), 3), dtype=np.float64)
-    for d_ax in range(3):
-        yi = [[float(knots_p[k, d_ax]), float(tangents[k, d_ax]), 0.0] for k in range(n + 1)]
-        poly = BPoly.from_derivatives(grid_k, yi)
-        center[:, d_ax] = poly(u)
-        turn_rate[:, d_ax] = poly.derivative()(u)
+    poly = quintic_hermite(grid_k, knots_p, tangents)
+    center = poly(u)
+    turn_rate = poly.derivative()(u)
     xy, yaw = center[:, :2], center[:, 2]
     env = min_jerk(np.minimum(u, n - u) / min(0.8, n / 2))
     # Weight transfer must reach full amplitude by the first liftoff and persist

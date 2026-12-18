@@ -103,13 +103,13 @@ def scenarios(mode="fast"):
     return cases
 
 
-def benchmark_online_latency(robot="unitree_g1", n=1000, enable_com_balance=False):
+def benchmark_online_latency(robot="unitree_g1", n=1000, enable_com_balance=False, *, feedback_mode="b0"):
     """Time compilation alone. Alternate deterministic variations of all seven command families."""
     if n < 1:
         raise ValueError("n must be positive")
     offset = [0.115, -0.047, 0] if robot == "unitree_g1_plus" else [0.11, -0.01, 0]
     start = OnlineStartState.from_nominal(robot, hand_spec={"palm_offset_m": offset})
-    compiler = OnlineSparse5Compiler(enable_com_balance=enable_com_balance)
+    compiler = OnlineSparse5Compiler(enable_com_balance=enable_com_balance, center_sidestep=feedback_mode == "b2")
     commands = []
     wide = scenarios()[2].motion
     for i in range(20 + n):
@@ -127,7 +127,9 @@ def benchmark_online_latency(robot="unitree_g1", n=1000, enable_com_balance=Fals
     times = []
     for command in commands:
         t0 = perf_counter_ns()
-        compiler.compile(start, command)
+        trajectory = compiler.compile(start, command)
+        if feedback_mode == "b2":
+            trajectory.control_intervals()
         times.append((perf_counter_ns() - t0) * 1e-6)
     times = times[20:]
     p50, p95, p99 = map(float, np.percentile(times, [50, 95, 99]))
@@ -379,7 +381,9 @@ def run_b_hold(policy_yaml, *, robot="unitree_g1", mode="fast", online_com_guard
                     )
                 report["cases"].extend(rows)
                 report["worst_across_seeds"].append(_worst(rows))
-    latency = None if skip_latency else benchmark_online_latency(robot, enable_com_balance=online_com_guard)
+    latency = None if skip_latency else benchmark_online_latency(
+        robot, enable_com_balance=online_com_guard, feedback_mode=feedback_mode
+    )
     report["latency"] = latency
     report["latency_skipped"] = bool(skip_latency)
     report["passed_count"] = sum(r["passed"] for r in report["cases"])

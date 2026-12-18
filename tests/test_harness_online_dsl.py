@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from s0_assets.hands import compute_virtual_palm_pose, get_hand_spec
+from s0_data.agent_synth.core.locomotion import quintic_hermite
 from s0_data.agent_synth.dsl import (
     SPARSE5_ORDER,
     get_default_nominal_pose,
@@ -44,6 +45,16 @@ from s0_data.agent_synth.online import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_quintic_hermite_nonuniform_knots():
+    t = np.array([0, 0.17, 0.9, 1.3])
+    p = np.array([[0, 0, 0], [0.1, 0.1, 0.1], [0.2, 0.2, -0.3], [0.3, 0, 0]])
+    v = np.array([[0, 0, 0], [0.2, 0.3, 0], [0.3, 0, 0], [0, 0, 0]])
+    path = quintic_hermite(t, p, v)
+    np.testing.assert_allclose(path(t), p, atol=1e-12)
+    np.testing.assert_allclose(path(t, nu=1), v, atol=1e-12)
+    np.testing.assert_allclose(path(t, nu=2), 0, atol=1e-12)
 
 
 # ---------------------------------------------------------------------------
