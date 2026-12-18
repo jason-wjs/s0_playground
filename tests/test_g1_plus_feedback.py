@@ -270,6 +270,28 @@ def test_native_dex3_order_and_grip_after_idle():
         assert abs(hands["left"]["finger_q_rad"][3] - hands["left"]["finger_q_rad"][5]) > 0.4
 
 
+def test_short_gaze_exposures_never_shorten_a_body_move_or_execute_past_a_stop():
+    with _session() as s:
+        look = {"duration_s": .1, "gaze": {"yaw_deg": 15}}
+        for command in (
+            {**look, "base_move": {"target_xy": [.1, 0]}},
+            {**look, "duration_s": .09},
+            {**look, "duration_s": 10.01},
+            {**look, "observe_at": [.41, .42]},
+            {**look, "observe_at": [.6, .2]},
+            {"duration_s": .4, "hands": {"right": {"grip": "closed", "grip_at": "end"}},
+             "observe_at": [.999], "pause_after_observe": True},
+        ):
+            assert s.execute(command)["status"] == "rejected"
+        assert not s.frames and s.grip["right"] == "open"
+        assert s.preview_command({**look, "duration_s": 10})["planned_steps"] == 500
+        ref = s.sparse5_ref.copy()
+        r = s.execute({**look, "observe_at": [.2, .8]})
+        assert r["steps_executed"] == 5
+        assert [o["exposure_sim_step"] for o in r["intermediate_observations"]] == [26, 29]
+        np.testing.assert_array_equal(s.sparse5_ref, ref)
+
+
 def test_b2_pause_stops_at_exposure_and_revokes_the_previous_observation(tmp_path):
     with _session() as s:
         obs = s.observe()

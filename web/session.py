@@ -34,6 +34,7 @@ from s0_data.agent_synth.online import (
     ObsFrameO,
     OnlineSparse5Compiler,
     OnlineStartState,
+    Sparse5Command,
     palm_axes_from_quat,
     pelvis_z_bounds,
     resolve_measured_waypoints,
@@ -761,7 +762,13 @@ class WebSimSession:
                 local = rot.T @ (target_w - pos)
             if not np.isfinite(local).all() or not math.isfinite(math.hypot(*target_w)):
                 raise ValueError("Gaze target is outside the finite coordinate range")
-        if gaze and BODY_FIELDS.isdisjoint(body):
+        if gaze and self.odometry is not None and body.keys() <= {"duration_s"}:
+            # HRD permits a short gaze-only exposure. Hold the body throughout.
+            duration = body.get("duration_s", 0.6)
+            if not _finite_number(duration) or not 0.1 <= duration <= 10:
+                raise CommandRejectedError("OUT_OF_RANGE", "Gaze-only duration must be 0.1 to 10 s.")
+            body = Sparse5Command(duration_s=duration)
+        elif gaze and BODY_FIELDS.isdisjoint(body):
             body.setdefault("duration_s", 0.6)
         traj = self.compiler.compile(start, body)
         for _, _, mode in traj.finger_schedule:
@@ -774,9 +781,16 @@ class WebSimSession:
                 )
         if self.feedback_mode == "b2":
             fractions = command.get("observe_at", [])
-            if command.get("pause_after_observe") and not fractions:
-                raise CommandRejectedError("INVALID_SCHEMA", "pause_after_observe requires observe_at.")
-            stop = min(fractions) if command.get("pause_after_observe") else None
+            if not fractions and ("observe_at" in command or command.get("pause_after_observe")):
+                raise CommandRejectedError("INVALID_SCHEMA", "Provide at least one observation fraction.")
+            if fractions:
+                total = len(traj.sparse5_pos_O) - 1
+                ticks = [max(1, round(f * total)) for f in fractions]
+                if ticks[-1] >= total or any(a >= b for a, b in zip(ticks, ticks[1:])):
+                    raise CommandRejectedError(
+                        "INVALID_SCHEMA", "Choose increasing, distinct 20 ms observation ticks before the last tick."
+                    )
+            stop = fractions[0] if command.get("pause_after_observe") else None
             traj = traj.control_intervals(stop)
         if traj.notes["motion_duration_s"] == 0:
             # The compiler includes both endpoints. Hold the previous reference

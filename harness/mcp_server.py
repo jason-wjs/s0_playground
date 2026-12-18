@@ -439,6 +439,19 @@ def tools_for_gaze(gaze_capability="locked", *, measurement_refs=False, grip_mod
         gaze["properties"]["stabilize"] = {"type": "boolean"}
         gaze["not"] = {"required": ["stabilize"], "not": {"required": ["target_O"]}}
     props["gaze"] = gaze
+    if measurement_refs:
+        command = execute["inputSchema"]["properties"]["command"]
+        body_duration = props["duration_s"]
+        props["duration_s"] = {
+            "type": "number", "minimum": 0.1, "maximum": 10,
+            "description": "0.4–8 s for body commands, 0.1–10 s for gaze alone.",
+        }
+        command["anyOf"] = [
+            {"properties": {"duration_s": body_duration}},
+            {"required": ["gaze"], "propertyNames": {
+                "enum": ["duration_s", "gaze", "observe_at", "pause_after_observe"],
+            }},
+        ]
     if gaze_capability == "full":
         props["observe_at"] = {
             "type": "array", "maxItems": 4,
