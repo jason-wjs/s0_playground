@@ -1,6 +1,7 @@
 """G1+ neck kinematics in torso coordinates and a 50 Hz PD setpoint generator."""
 
 import math
+from typing import NamedTuple
 
 import numpy as np
 
@@ -13,7 +14,6 @@ _PITCH = np.array([0.01356, 0.025298, 0.29421])
 _YAW = np.array([0.0, -0.0253, 0.08285])
 _CAMERA = np.array([0.049922, 0.028719, 0.072513])
 _TILT = 2 * math.atan2(0.385101, 0.922875)
-_FORWARD = np.array([math.cos(_TILT), 0, -math.sin(_TILT)])
 # Camera columns in the reference site frame are -Y, +Z, -X.
 SITE_FROM_CAMERA = np.array([[0, 0, -1], [-1, 0, 0], [0, 1, 0]])
 
@@ -28,32 +28,43 @@ def _rz(angle):
     return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
 
 
-def camera_pose(pitch_rad, yaw_rad):
+class CameraMount(NamedTuple):
+    """Fixed optical centre and rotation in the G1+ head link."""
+
+    pos: np.ndarray
+    rot: np.ndarray
+
+
+G1_PLUS_CAMERA = CameraMount(_CAMERA, _ry(_TILT) @ SITE_FROM_CAMERA)
+
+
+def camera_pose(pitch_rad, yaw_rad, *, mount=G1_PLUS_CAMERA):
     """Return optical center and MuJoCo camera rotation relative to torso_link."""
     pitch = _ry(pitch_rad)
     head = pitch @ _rz(yaw_rad)
-    return _PITCH + pitch @ _YAW + head @ _CAMERA, head @ _ry(_TILT) @ SITE_FROM_CAMERA
+    return _PITCH + pitch @ _YAW + head @ mount.pos, head @ mount.rot
 
 
-def forward_kinematics(pitch_rad, yaw_rad):
-    pos, rot = camera_pose(pitch_rad, yaw_rad)
+def forward_kinematics(pitch_rad, yaw_rad, *, mount=G1_PLUS_CAMERA):
+    pos, rot = camera_pose(pitch_rad, yaw_rad, mount=mount)
     return pos, -rot[:, 2]
 
 
-def _seeds(target):
+def _seeds(target, mount):
     # Undo pitch. The y component is invariant, and before yaw the ray is
     # camera + distance * forward. Its squared XZ radius gives a quadratic
     # in distance, including the vertical offset from pitch to yaw.
     x, y, z = target - _PITCH
     y -= _YAW[1]
-    center = _CAMERA + [0, 0, _YAW[2]]
-    b = center @ _FORWARD
+    center = mount.pos + [0, 0, _YAW[2]]
+    forward = -mount.rot[:, 2]
+    b = center @ forward
     disc = b * b + x * x + y * y + z * z - center @ center
     root = math.sqrt(max(0, disc))
     for distance in (-b + root, -b - root):
         if distance < 0 and root:
             continue
-        u, v, w = center + max(0, distance) * _FORWARD
+        u, v, w = center + max(0, distance) * forward
         lateral = math.sqrt(max(0, u * u + v * v - y * y))
         # Both signs matter near and beyond 90 degrees of yaw.
         for a in (lateral, -lateral):
@@ -62,14 +73,14 @@ def _seeds(target):
             yield (np.array([pitch, yaw]) + np.pi) % math.tau - np.pi
 
 
-def _residual(q, target):
-    pos, forward = forward_kinematics(*q)
+def _residual(q, target, mount):
+    pos, forward = forward_kinematics(*q, mount=mount)
     delta = target - pos
     distance = np.linalg.norm(delta)
     return forward - delta / max(distance, 1e-12)
 
 
-def look_at(target_O, torso_pos_O=(0, 0, 0), torso_rot_O=None):
+def look_at(target_O, torso_pos_O=(0, 0, 0), torso_rot_O=None, *, mount=G1_PLUS_CAMERA):
     """Aim at a metric point in O. With identity torso pose, O is torso_link."""
     target = np.asarray(target_O, dtype=float) - torso_pos_O
     if torso_rot_O is not None:
@@ -82,17 +93,17 @@ def look_at(target_O, torso_pos_O=(0, 0, 0), torso_rot_O=None):
     if scale > 1e100:
         target = (target / scale) * 1e100
     best = math.inf
-    for seed in _seeds(target):
+    for seed in _seeds(target, mount):
         q = np.clip(seed, _LO, _HI)
         for _ in range(6):
-            residual = _residual(q, target)
+            residual = _residual(q, target, mount)
             error = np.linalg.norm(residual)
             if error < best:
                 best, solution = error, q
             if error < 1e-10:
                 break
             jac = np.column_stack(
-                [(_residual(q + axis, target) - residual) / 1e-6 for axis in np.eye(2) * 1e-6]
+                [(_residual(q + axis, target, mount) - residual) / 1e-6 for axis in np.eye(2) * 1e-6]
             )
             h = jac.T @ jac + 1e-5 * np.eye(2)
             g = jac.T @ residual

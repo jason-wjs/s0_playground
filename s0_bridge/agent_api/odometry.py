@@ -12,18 +12,22 @@ import numpy as np
 
 
 def _sole_points(model, foot):
-    """Endpoints of each sole capsule axis in the ankle frame."""
-    ids = np.flatnonzero(
-        (model.geom_bodyid == foot) & (model.geom_type == mj.mjtGeom.mjGEOM_CAPSULE)
-    )
+    """Sole contact primitives in the ankle frame, including Full40 spheres."""
+    shape = model.geom_type
+    collides = (model.geom_contype != 0) | (model.geom_conaffinity != 0)
+    supported = (shape == mj.mjtGeom.mjGEOM_CAPSULE) | (shape == mj.mjtGeom.mjGEOM_SPHERE)
+    ids = np.flatnonzero((model.geom_bodyid == foot) & collides & supported)
     if not len(ids):
-        raise ValueError("G1+ odometry requires capsule soles")
-    axis = np.empty((len(ids), 3))
-    for v, quat in zip(axis, model.geom_quat[ids]):
+        raise ValueError("G1+ odometry requires capsule or sphere soles")
+    capsules = ids[shape[ids] == mj.mjtGeom.mjGEOM_CAPSULE]
+    spheres = ids[shape[ids] == mj.mjtGeom.mjGEOM_SPHERE]
+    axis = np.empty((len(capsules), 3))
+    for v, quat in zip(axis, model.geom_quat[capsules]):
         mj.mju_rotVecQuat(v, [0., 0., 1.], quat)
-    delta = axis * model.geom_size[ids, 1:2]
-    centers = model.geom_pos[ids]
-    return np.vstack((centers + delta, centers - delta)), np.tile(model.geom_size[ids, 0], 2)
+    delta = axis * model.geom_size[capsules, 1:2]
+    centers = model.geom_pos[capsules]
+    points = np.vstack((centers + delta, centers - delta, model.geom_pos[spheres]))
+    return points, model.geom_size[np.concatenate((capsules, capsules, spheres)), 0]
 
 
 class _ImuDrift:

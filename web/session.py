@@ -18,8 +18,10 @@ import numpy as np
 
 from harness.mcp_server import GAZE_CAPABILITIES
 from s0_bridge.agent_api.gaze import (
+    G1_PLUS_CAMERA,
     PITCH_LIMITS_DEG,
     YAW_LIMITS_DEG,
+    CameraMount,
     GazeController,
     camera_pose,
     look_at,
@@ -265,6 +267,22 @@ class WebSimSession:
             raise ValueError("B1/B2 require a native G1+ tracker and neck encoders")
         self.feedback_mode = feedback_mode
         self.odometry = G1Odometry(self.model, self.bids, prefix=self._prefix) if feedback_mode != "b0" else None
+        self._camera_mount = G1_PLUS_CAMERA
+        if self.odometry is not None:
+            # Fixed head calibration, never the live camera transform. Some
+            # benchmarks preserve their original eye during the neck upgrade.
+            eye = self.model.camera(self.world.head_cam_name)
+            head = self.model.body(self._prefix + "head_link").id
+            if eye.bodyid[0] != head or eye.mode[0] != mj.mjtCamLight.mjCAMLIGHT_FIXED:
+                raise ValueError("B1/B2 require a camera rigidly mounted on the G1+ head")
+            rot = np.empty(9)
+            mj.mju_quat2Mat(rot, eye.quat)
+            rot = rot.reshape(3, 3)
+            # Keep native replay bit-exact across the XML axes -> quaternion
+            # round trip. Tiny rotation roundoff can change a clipped IK step.
+            if not (np.array_equal(eye.pos, G1_PLUS_CAMERA.pos)
+                    and np.allclose(rot, G1_PLUS_CAMERA.rot, atol=1e-14, rtol=0)):
+                self._camera_mount = CameraMount(eye.pos.copy(), rot)
         low, high = np.degrees(self.model.joint(self._prefix + "waist_pitch_joint").range)
         self.compiler = OnlineSparse5Compiler(
             waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high))),
@@ -329,7 +347,10 @@ class WebSimSession:
             grip_modes=self.grip_modes,
             dex3_pocket=self.dex3_pocket,
             camera=self.world.head_cam_name,
-            camera_tilt_deg=45.30 if self.has_neck else HEAD_TILT_DEG,
+            camera_tilt_deg=(
+                round(math.degrees(math.asin(float(self._camera_mount.rot[2, 2]))), 2)
+                if self.has_neck else HEAD_TILT_DEG
+            ),
             gaze_capability=self.gaze_capability,
             measurement_refs=self.odometry is not None,
             pitch_bounds_deg=self.compiler.waist_pitch_bounds_deg,
@@ -728,7 +749,7 @@ class WebSimSession:
             self._renderer.disable_depth_rendering()
         height, width = depth.shape
         fx, fy, cx, cy = camera_intrinsics(width, height, exposure.camera["fovy_deg"])
-        origin, rotation = camera_pose(*self.data.qpos[self.body.aux_q])
+        origin, rotation = camera_pose(*self.data.qpos[self.body.aux_q], mount=self._camera_mount)
         torso, axes = self._torso(observation=True)
         for point in points.values():
             target = exposure.camera["obs_frame"].O_to_world_point(point)
@@ -930,7 +951,7 @@ class WebSimSession:
                 self._anchor = _WristAnchor(command.get("hands", {}))
             if target_w is not None and (t == 0 or gaze.get("stabilize")):
                 pos, rot = self._torso()
-                aim = look_at(rot.T @ (target_w - pos))
+                aim = look_at(rot.T @ (target_w - pos), mount=self._camera_mount)
                 self._gaze.goal[:] = aim["pitch_rad"], aim["yaw_rad"]
                 self._gaze_mode = "target_O"
             elif t == 0 and gaze:
@@ -1092,7 +1113,7 @@ class WebSimSession:
         proprioception = {}
         if self.has_neck:
             angles = self.data.qpos[self.body.aux_q] + self._encoder_rng.normal(0, self.encoder_noise_std_rad, 2)
-            pos, rot = camera_pose(*angles)
+            pos, rot = camera_pose(*angles, mount=self._camera_mount)
             torso_pos, torso_w = self._torso(observation=True)
             # Use the same encoder estimate for public pose and RGB-D unprojection.
             params["cam_pos_w"] = torso_pos + torso_w @ pos

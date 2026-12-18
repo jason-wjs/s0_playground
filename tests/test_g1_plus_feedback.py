@@ -97,18 +97,20 @@ def test_only_explicit_O_wrist_uses_bounded_horizontal_correction():
     assert _WristAnchor({"left": {"grip": "open"}}).apply(plan, root) is plan
 
 
-def test_fk_uses_floating_base_above_mount_and_excludes_scene_hinges():
-    model = mj.MjModel.from_xml_string("""
+@pytest.mark.parametrize("sole", ['type="capsule" size=".02 .01"', 'type="sphere" size=".03"'])
+def test_fk_uses_floating_base_above_mount_and_excludes_scene_hinges(sole):
+    model = mj.MjModel.from_xml_string(f"""
     <mujoco><worldbody>
       <body><joint/><geom type="sphere" size=".02"/></body>
       <body><freejoint/><geom type="sphere" size=".02"/>
         <body name="mount" pos="0 0 .793">
           <site name="imu"/>
           <body name="left" pos="0 .1 -.75">
-            <joint/><geom type="capsule" size=".02 .01"/>
+            <joint/><geom {sole}/>
+            <geom type="sphere" size=".2" contype="0" conaffinity="0"/>
           </body>
           <body name="right" pos="0 -.1 -.75">
-            <joint/><geom type="capsule" size=".02 .01"/>
+            <joint/><geom {sole}/>
           </body>
         </body>
       </body>
@@ -119,6 +121,30 @@ def test_fk_uses_floating_base_above_mount_and_excludes_scene_hinges():
     odo = G1Odometry(model, [mount] * 4 + [model.body(name).id for name in ("left", "right")])
     np.testing.assert_array_equal(odo.encoders, [8, 9])
     assert odo.update(np.zeros(2))[0, 2] == pytest.approx(.78)
+
+
+def test_nonstandard_head_mount_aligns_public_ray_and_gaze():
+    # A forward-looking Full40-style camera, much flatter than G1+'s stock eye.
+    world = compose_world(ROBOT, "dex3_1")
+    eye = world.model.camera(world.head_cam_name)
+    eye.pos[:] = [0.04644, 0.0, 0.04294]
+    eye.quat[:] = [0.5289483, 0.46926932, -0.46926932, -0.5289483]
+    eye.quat[:] /= np.linalg.norm(eye.quat)
+    with _session(world=world) as session:
+        assert 6 < session.agent_prompt_options["camera_tilt_deg"] < 8
+        target = np.array([1.2, -0.6, 1.07])
+        first = session.observe()
+        assert abs(first["cam_pose_O"]["forward"][2]) < 0.25
+        cmd = {"gaze": {"target_O": target.tolist(), "stabilize": True}, "duration_s": 1.5}
+        result = session.execute(cmd, first["observation_id"])
+        obs = result["observation"]
+        measured = session.data.camera(eye.name)
+        frame = session._judge_frame()
+        ray = frame.world_to_O_vec(-measured.xmat.reshape(3, 3)[:, 2])
+        np.testing.assert_allclose(ray, obs["cam_pose_O"]["forward"], atol=0.005)
+        np.testing.assert_allclose(frame.world_to_O_point(measured.xpos), obs["cam_pose_O"]["pos"], atol=0.005)
+        desired = session._obs[first["observation_id"]].judge.O_to_world_point(target) - measured.xpos
+        assert ray @ frame.world_to_O_vec(desired / np.linalg.norm(desired)) > np.cos(np.deg2rad(2.0))
 
 
 @pytest.mark.parametrize("mode", ["b1", "b2"])
