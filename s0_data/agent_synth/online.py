@@ -1289,7 +1289,7 @@ def _plan_footsteps_O(
     prof: MorphologyProfile,
     nom: NominalPose,
     *,
-    stable_lead: bool = False,
+    g1_plus_motion: bool = False,
 ) -> tuple[list[tuple[Side, np.ndarray, float]], float, float]:
     """Plan alternating footsteps in ``O`` and return ``(steps, path_len_m, abs_turn_rad)``."""
     if base_move.footsteps is not None:
@@ -1328,18 +1328,20 @@ def _plan_footsteps_O(
     max_step_len = 0.22 * prof.height_m
     max_step_yaw = math.radians(26.0)
 
-    # Pure turn in place
+    # A short translation still needs the turn-in-place foot order. Move the
+    # pivot between pairs so fine corrections survive a simultaneous turn.
     if dist < 0.04 and abs(turn_rad) > 1e-3:
         n_pairs = max(1, int(math.ceil(abs(turn_rad) / max_step_yaw)))
-        pivot_xy = start.sparse5_pos_O[0, :2].copy()
+        start_xy = start.sparse5_pos_O[0, :2]
         first_side: Side = "left" if turn_rad >= 0.0 else "right"
         second_side: Side = "right" if first_side == "left" else "left"
         steps = []
         for k in range(1, n_pairs + 1):
             y_k = turn_rad * (k / n_pairs)
+            pivot_xy = start_xy + target_xy * (k / n_pairs) if g1_plus_motion else start_xy
             steps.append((first_side, _nominal_foot_xy_from_pelvis(pivot_xy, y_k, nom, first_side, widen=widen), y_k))
             steps.append((second_side, _nominal_foot_xy_from_pelvis(pivot_xy, y_k, nom, second_side, widen=widen), y_k))
-        return steps, 0.0, abs(turn_rad)
+        return steps, dist if g1_plus_motion else 0.0, abs(turn_rad)
 
     # General translation (+ optional turn)
     n_strides = max(1, int(math.ceil(dist / max_step_len)), int(math.ceil(abs(turn_rad) / max_step_yaw)))
@@ -1353,7 +1355,7 @@ def _plan_footsteps_O(
         proj_l = float(np.dot(start.sparse5_pos_O[4, :2], motion_dir))
         proj_r = float(np.dot(start.sparse5_pos_O[5, :2], motion_dir))
         lead_side = "left" if proj_l <= proj_r else "right"
-        if stable_lead and abs(proj_l - proj_r) < 0.005:
+        if g1_plus_motion and abs(proj_l - proj_r) < 0.005:
             # Settling and encoder noise can flip a straight walk's first
             # swing, changing the torso pose at a mid-step camera exposure.
             lead_side = "right" if motion_dir[0] > 0 else "left"
@@ -2383,7 +2385,7 @@ def compile_command(
 
     if cmd.base_move is not None:
         steps, base_path_len_m, base_turn_rad = _plan_footsteps_O(
-            start, cmd.base_move, prof, nom, stable_lead=g1_plus_motion
+            start, cmd.base_move, prof, nom, g1_plus_motion=g1_plus_motion
         )
         if steps:
             r_state = RobotState(

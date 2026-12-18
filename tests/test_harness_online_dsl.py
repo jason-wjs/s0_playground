@@ -670,6 +670,20 @@ def test_short_sidestep_and_retreat_retain_the_original_sway():
         np.testing.assert_array_equal(old.sparse5_pos_W, new.sparse5_pos_W)
 
 
+@pytest.mark.parametrize("xy, turn", [([0.036, 0], 25), ([-0.03, 0.02], -40), ([0, 0.001], 75)])
+def test_g1_plus_keeps_fine_translation_during_turns(xy, turn):
+    start = OnlineStartState.from_nominal("unitree_g1_plus", pelvis_xy_w=(1.2, -0.8), yaw_w=0.5)
+    cmd = {"base_move": {"target_xy": xy, "turn_deg": turn}}
+    traj = compile_command(start, cmd, g1_plus_motion=True)
+    _assert_trajectory_invariants(traj, start)
+    np.testing.assert_allclose(traj.sparse5_pos_O[-1, 0, :2] - start.sparse5_pos_O[0, :2], xy, atol=1e-6)
+    pivot = compile_command(start, {"base_move": {"turn_deg": turn}}, g1_plus_motion=True)
+    assert traj.notes["num_footsteps"] == pivot.notes["num_footsteps"]
+    np.testing.assert_allclose(
+        traj.sparse5_pos_O[-1, 4:, :2] - pivot.sparse5_pos_O[-1, 4:, :2], [xy, xy], atol=1e-6
+    )
+
+
 def test_g1_plus_equal_feet_have_a_repeatable_swing_but_clear_stagger_wins():
     def lead(delta):
         start = OnlineStartState.from_nominal("unitree_g1_plus")
