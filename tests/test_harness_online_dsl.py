@@ -609,6 +609,38 @@ def test_short_sidestep_and_retreat_retain_the_original_sway():
         np.testing.assert_array_equal(old.sparse5_pos_W, new.sparse5_pos_W)
 
 
+def test_g1_plus_equal_feet_have_a_repeatable_swing_but_clear_stagger_wins():
+    def lead(delta):
+        start = OnlineStartState.from_nominal("unitree_g1_plus")
+        start.sparse5_pos_O[4, 0] += delta
+        start.sparse5_pos_W[4, 0] += delta
+        cmd = {"duration_s": 1.8, "base_move": {"target_xy": [0.3, 0]}}
+        pos = compile_command(start, cmd, center_steps=True).sparse5_pos_O
+        return int(np.argmax(pos[:20, 4:, 2].max(axis=0)))
+
+    assert lead(-0.001) == lead(0.001)
+    assert lead(-0.025) != lead(0.025)
+
+
+def test_g1_plus_short_rise_retimes_the_same_stride_and_preserves_explicit_hand_goal():
+    start = OnlineStartState.from_nominal("unitree_g1_plus")
+    start.sparse5_pos_O[:4, 2] -= 0.12
+    start.sparse5_pos_W[:4, 2] -= 0.12
+    cmd = {
+        "duration_s": 1.2,
+        "base_move": {"target_xy": [-0.16, 0]},
+        "pelvis_z": 0.76,
+        "torso_rpy_deg": [0, 0, 0],
+        "hands": {"right": {"frame": "O", "waypoints": [{"pos": [0.22, -0.19, 0.89]}]}},
+    }
+    a = compile_command(start, cmd)
+    b = compile_command(start, cmd, center_steps=True)
+    assert len(a.sparse5_pos_O) == len(b.sparse5_pos_O) == 61
+    assert b.sparse5_pos_O[20, 0, 2] > a.sparse5_pos_O[20, 0, 2]
+    np.testing.assert_allclose(a.sparse5_pos_O[[0, -1]], b.sparse5_pos_O[[0, -1]], atol=1e-7)
+    np.testing.assert_allclose(a.palm_target_pos_W["right"], b.palm_target_pos_W["right"], atol=1e-7)
+
+
 def test_step_centering_on_a_turn_keeps_footprints_and_endpoints():
     start = OnlineStartState.from_nominal("unitree_g1_plus", yaw_w=1.1)
     cmd = {"duration_s": 2.5, "base_move": {"target_xy": [0.72, -0.12], "turn_deg": 30}}

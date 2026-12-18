@@ -1286,6 +1286,8 @@ def _plan_footsteps_O(
     base_move: BaseMoveSpec,
     prof: MorphologyProfile,
     nom: NominalPose,
+    *,
+    stable_lead: bool = False,
 ) -> tuple[list[tuple[Side, np.ndarray, float]], float, float]:
     """Plan alternating footsteps in ``O`` and return ``(steps, path_len_m, abs_turn_rad)``."""
     if base_move.footsteps is not None:
@@ -1349,6 +1351,10 @@ def _plan_footsteps_O(
         proj_l = float(np.dot(start.sparse5_pos_O[4, :2], motion_dir))
         proj_r = float(np.dot(start.sparse5_pos_O[5, :2], motion_dir))
         lead_side = "left" if proj_l <= proj_r else "right"
+        if stable_lead and abs(proj_l - proj_r) < 0.005:
+            # Settling and encoder noise can flip a straight walk's first
+            # swing, changing the torso pose at a mid-step camera exposure.
+            lead_side = "right" if motion_dir[0] > 0 else "left"
     trail_side: Side = "right" if lead_side == "left" else "left"
 
     start_xy = start.sparse5_pos_O[0, :2].copy()
@@ -1382,12 +1388,15 @@ def _resample_chunk(
     left_stance: np.ndarray,
     right_stance: np.ndarray,
     target_frames: int,
+    ease_in: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Resample ``(N_src, 6, 3/4)`` trajectory to ``target_frames`` via linear pos + SLERP quat."""
     n_src = pos.shape[0]
-    if n_src == target_frames:
+    if n_src == target_frames and not ease_in:
         return pos, quat, left_stance, right_stance
     idx_f = np.linspace(0.0, float(n_src - 1), target_frames)
+    if ease_in:
+        idx_f *= 1 - ease_in * (1 - idx_f / (n_src - 1))
     i0 = np.floor(idx_f).astype(np.int64)
     i1 = np.minimum(i0 + 1, n_src - 1)
     alpha = idx_f - i0
@@ -1699,12 +1708,24 @@ def _synthesize_motion_pass(
     # --- 1. Pelvis & Ankles (Locomotion vs Stationary / Direct Ankle Override) ---
     base_active = base_chunk_nat is not None and len(steps) > 0
     if base_active:
+        # Rise into support before accelerating a one-stride retreat. Warp
+        # the phase, not the clock. Explicit steps and flat walks keep their
+        # timing, and the usual speed checks still apply to every sample.
+        rise = 0.0
+        if center_steps and prof.name == "unitree_g1_plus" and len(steps) == 2 and cmd.base_move.footsteps is None:
+            path = base_chunk_nat.sparse5_pos[:, 0, :2]
+            dx, dy = path[-1] - path[0]
+            if dx < -abs(dy):
+                rise = min_jerk((z_target - z_start) / 0.06)
+        if rise:
+            s_u = min_jerk(u / (1 - 0.35 * rise))
         pos_raw, quat_raw, l_st, r_st = _resample_chunk(
             base_chunk_nat.sparse5_pos,
             base_chunk_nat.sparse5_quat,
             base_chunk_nat.left_stance,
             base_chunk_nat.right_stance,
             n_frames,
+            ease_in=0.45 * rise,
         )
         # Pelvis XY exact from synthesize_locomotion (pos_raw[0, 0, :2] == start.sparse5_pos_O[0, :2])
         pel_pos = np.empty((n_frames, 3), dtype=np.float64)
@@ -2335,7 +2356,9 @@ def compile_command(
     base_nat_dur_s = 0.0
 
     if cmd.base_move is not None:
-        steps, base_path_len_m, base_turn_rad = _plan_footsteps_O(start, cmd.base_move, prof, nom)
+        steps, base_path_len_m, base_turn_rad = _plan_footsteps_O(
+            start, cmd.base_move, prof, nom, stable_lead=center_steps and prof.name == "unitree_g1_plus"
+        )
         if steps:
             r_state = RobotState(
                 pelvis_xy=start.sparse5_pos_O[0, :2].copy(),
