@@ -231,7 +231,7 @@ def test_loaded_timeout_and_resume():
         json.dumps(result, allow_nan=False)
 
 
-def test_run_b_hold_skip_latency_cannot_claim_all_passed(monkeypatch, tmp_path):
+def test_run_b_hold_skip_latency_cannot_claim_all_passed(monkeypatch, tmp_path, capsys):
     from types import SimpleNamespace
 
     import scripts.eval_b_hold as eb
@@ -275,12 +275,15 @@ def test_run_b_hold_skip_latency_cannot_claim_all_passed(monkeypatch, tmp_path):
     rc = eb.main(["--policy-yaml", str(policy), "--output", str(out), "--mode", "full", "--skip-latency"])
     rep_skip = json.loads(out.read_text())
     assert rc == 1
+    assert "B-Hold 90/90 FAIL" in capsys.readouterr().out
     assert rep_skip["cases_all_passed"] is True
     assert rep_skip["latency"] is None
     assert rep_skip["latency_skipped"] is True
     assert rep_skip["all_passed"] is False
 
-    rep_ok = eb.run_b_hold(policy, mode="full", skip_latency=False)
+    assert eb.main(["--policy-yaml", str(policy), "--output", str(out), "--mode", "full"]) == 0
+    assert "B-Hold 90/90 PASS" in capsys.readouterr().out
+    rep_ok = json.loads(out.read_text())
     assert rep_ok["cases_all_passed"] is True
     assert rep_ok["latency_skipped"] is False
     assert rep_ok["all_passed"] is True

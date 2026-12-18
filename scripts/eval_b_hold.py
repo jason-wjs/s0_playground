@@ -412,7 +412,8 @@ def main(argv=None):
     report = run_b_hold(**vars(args))
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
-    print(f"B-Hold {report['passed_count']}/{len(report['cases'])} PASS  {output}")
+    status = "PASS" if report["all_passed"] else "FAIL"
+    print(f"B-Hold {report['passed_count']}/{len(report['cases'])} {status}  {output}")
     return 0 if report["all_passed"] else 1
 
 
