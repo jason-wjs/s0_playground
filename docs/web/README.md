@@ -55,6 +55,8 @@ The mode stays fixed when reloading a world. B1 and B2 require G1+ with a native
 
 G1+ Dex3 in B1 and B2 supports `open`, `closed`, `power`, `pinch` and `lateral`. The seven values in `finger_q_rad` follow the native harness order, with three thumb joints, two index joints and two middle joints. Finger closure reports encoder motion relative to the requested preset. Check the image for contact or object retention. Web's `closed` is a moderate wrap. Use `power` to request full closure on both Web and HRD.
 
+**Grasp approach.** When an open Dex3 reaches forward and up in frame O and closes at the end, B2 lifts the fingertips earlier on the first segment. This applies with a stationary base and no ankle commands. The path rejoins the specified first waypoint with the original velocity and acceleration. It uses the commanded grip and waypoint geometry alone. Check clearance around shelves, table edges and other obstacles in the observation.
+
 **Standing with a load.** In B2, request `pelvis_z` and repeat the current non-open grip in the moving frame on each carrying hand. With automatic arms, this turns the measured palm offset at command start into a pelvis-relative waypoint. The normal reach and speed limits apply. An explicit waypoint still takes priority. Omit the hand for an in-place rise that keeps the hand at contact height.
 
 ```json

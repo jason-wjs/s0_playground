@@ -621,6 +621,8 @@ class OnlineStartState:
     palm_quat_in_wrist_r: np.ndarray = field(default_factory=lambda: _IDENT_QUAT.copy())
     profile: MorphologyProfile | None = None
     nominal_pose: NominalPose | None = None
+    # Commanded open hands at the start, independent of contact or object state.
+    open_hands: tuple[Side, ...] = ()
 
     def __post_init__(self) -> None:
         self.robot = canonical_robot_name(self.robot) if self.profile is None else str(self.robot)
@@ -1689,7 +1691,7 @@ def _synthesize_motion_pass(
     *,
     stretch_explicit_durations: bool = False,
     enable_com_balance: bool = False,
-    center_steps: bool = False,
+    g1_plus_motion: bool = False,
 ) -> tuple[
     np.ndarray,  # s5_pos_O (N, 6, 3)
     np.ndarray,  # s5_quat_O (N, 6, 4)
@@ -1712,7 +1714,7 @@ def _synthesize_motion_pass(
         # the phase, not the clock. Explicit steps and flat walks keep their
         # timing, and the usual speed checks still apply to every sample.
         rise = 0.0
-        if center_steps and len(steps) == 2 and cmd.base_move.footsteps is None:
+        if g1_plus_motion and len(steps) == 2 and cmd.base_move.footsteps is None:
             path = base_chunk_nat.sparse5_pos[:, 0, :2]
             dx, dy = path[-1] - path[0]
             if dx < -abs(dy):
@@ -1732,7 +1734,7 @@ def _synthesize_motion_pass(
         pel_pos[:, :2] = pos_raw[:, 0, :2]
         pel_pos[0, :2] = start.sparse5_pos_O[0, :2]
 
-        if center_steps:
+        if g1_plus_motion:
             # Reduce excess G1 sway on forward walks and long sidesteps.
             # Preserve the full weight transfer for retreats and short shuffles.
             # Blend before composing hand paths so explicit O targets stay fixed.
@@ -1946,6 +1948,20 @@ def _synthesize_motion_pass(
                 stretch_explicit_durations=stretch_explicit_durations,
             )
             pp_frame, pq_frame = _interpolate_pose_waypoints(times, p0_frame, q0_frame, pts, quats, knots)
+            if (
+                g1_plus_motion and not base_active and cmd.ankles is None and side in start.open_hands
+                and hcmd.frame == "O" and hcmd.grip_at == "end" and hcmd.grip not in (None, "open")
+            ):
+                # Lift extended fingertips before reaching forward past an edge.
+                # A C2 bump ends at the first knot with zero velocity and
+                # acceleration. All waypoints and downstream limits stay intact.
+                dx, _, dz = pts[0] - p0_frame
+                back = min(0.30 * dx, 0.25 * dz, 0.04)
+                if back > 0.0:
+                    phase = np.minimum(times / knots[1], 1.0)
+                    arc = (4.0 * phase * (1.0 - phase)) ** 3
+                    pp_frame[:, 0] -= back * arc
+                    pp_frame[:, 2] += min(0.15 * dz, 0.75 * back) * arc
             if hcmd.frame == "O":
                 pp_arr = pp_frame
                 pq_arr = pq_frame
@@ -2447,7 +2463,7 @@ def compile_command(
             steps,
             base_chunk_nat,
             enable_com_balance=enable_com_balance,
-            center_steps=g1_plus_motion,
+            g1_plus_motion=g1_plus_motion,
             stretch_explicit_durations=stretch_explicit_durations,
         )
         speeds, wrist_side_speeds, ankle_side_speeds = _measure_peak_speeds(s5_pos_O, s5_quat_O, cmd, fps)

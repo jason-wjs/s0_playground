@@ -600,6 +600,32 @@ def test_g1_plus_sidestep_retains_footprints_and_both_hand_frames(dy):
     _assert_trajectory_invariants(centered, start)
 
 
+def test_g1_plus_grasp_approach_only_shapes_the_first_open_hand_segment():
+    start = OnlineStartState.from_nominal("unitree_g1_plus")
+    p = start.palm_pose_O("right")[0]
+    waypoints = [
+        {"pos": (p + [0.11, 0.00, 0.18]).tolist(), "t_frac": 0.5},
+        {"pos": (p + [0.18, 0.01, 0.15]).tolist(), "t_frac": 1.0},
+    ]
+
+    def plan(**options):
+        hand = {"waypoints": waypoints, "grip": "power", **options}
+        cmd = {"duration_s": 2.0, "hands": {"right": hand}}
+        return compile_command(start, cmd, g1_plus_motion=True)
+
+    plain = plan()
+    start.open_hands = ("right",)
+    arc = plan()
+    delta = arc.sparse5_pos_W - plain.sparse5_pos_W
+    assert delta[25, 3, 2] > 0 > delta[25, 3, 0]
+    np.testing.assert_array_equal(delta[50:], 0)
+    np.testing.assert_array_equal(delta[:, [0, 1, 2, 4, 5]], 0)
+    np.testing.assert_array_equal(arc.sparse5_quat_W, plain.sparse5_quat_W)
+    assert arc.finger_schedule == plain.finger_schedule
+    for unchanged in (plan(grip="open"), plan(grip_at="start")):
+        np.testing.assert_array_equal(unchanged.sparse5_pos_W, plain.sparse5_pos_W)
+
+
 def test_explicit_pelvis_grip_moves_with_rise_using_the_measured_offset():
     nominal = OnlineStartState.from_nominal("unitree_g1_plus")
     crouch = compile_command(nominal, {

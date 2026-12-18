@@ -744,6 +744,8 @@ class WebSimSession:
                 raise CommandRejectedError("OBSERVATION_STALE", "Unknown observation. Observe again.")
             frame = self._obs[observation_id].control
         start = self._start(frame)
+        if self.feedback_mode == "b2" and self.dex3_pocket:
+            start.open_hands = tuple(side for side in SIDES if self.grip[side] == "open")
         body = _body_command(command, self.gaze_capability)
         gaze = command.get("gaze", {})
         target_w = None
