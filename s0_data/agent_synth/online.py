@@ -1374,17 +1374,19 @@ def _plan_footsteps_O(
         return span[1] > 0 and width > _g1_plus_sole_spacing(half_turn) + margin
 
     lateral = abs(target_xy[1]) > 0.08 and abs(target_xy[1]) >= 0.5 * abs(target_xy[0])
+    loaded: Side | None = None
     unloaded: Side | None = None
     straight = abs(target_xy[1]) <= 0.04 and abs(turn_rad) <= 0.12
-    if g1_plus_motion and not lateral and (n_strides == 1 or straight):
+    if g1_plus_motion and not lateral:
         # A mid-step stop can leave the pelvis directly over one foot.
         # Lifting it first forces a discontinuous shift across the bisector.
         left, right = start.sparse5_pos_O[4:, :2]
         axis = left - right
         offset = (start_xy - 0.5 * (left + right)) @ axis
         if abs(offset) > 0.35 * nom.half_stance_y * np.linalg.norm(axis):
+            loaded = "left" if offset > 0 else "right"
             swing = "right" if offset > 0 else "left"
-            if first_landing_clear(swing, 0.0):
+            if (n_strides == 1 or straight) and first_landing_clear(swing, 0.0):
                 unloaded = swing
 
     # A short translation still needs the turn-in-place foot order. Move the
@@ -1439,8 +1441,13 @@ def _plan_footsteps_O(
                 and abs(shifts[-1]) > room >= max(map(abs, shifts[:-1]))):
             left_last = shifts[-1] > 0
             left_first = left_last if n_strides % 2 else not left_last
-            if left_first != (lead_side == "left") and first_landing_clear(trail_side, 0.015):
-                lead_side, trail_side = trail_side, lead_side
+            if left_first != (lead_side == "left") and trail_side != loaded:
+                # At a restart, advancing a foot already well ahead leaves
+                # the other foot too far behind for the second swing.
+                span = start.sparse5_pos_O[4, :2] - start.sparse5_pos_O[5, :2]
+                advance = (span if left_first else -span) @ target_xy
+                if advance <= nom.half_stance_y * dist and first_landing_clear(trail_side, 0.015):
+                    lead_side, trail_side = trail_side, lead_side
     for i in range(n_strides):
         if check_spacing:
             shift = shifts[i]
