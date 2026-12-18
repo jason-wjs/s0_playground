@@ -1360,6 +1360,19 @@ def _plan_footsteps_O(
     max_step_yaw = math.radians(26.0)
     n_strides = max(1, int(math.ceil(dist / max_step_len)), int(math.ceil(abs(turn_rad) / max_step_yaw)))
     start_xy = start.sparse5_pos_O[0, :2].copy()
+    stride_yaw = turn_rad / n_strides
+
+    def first_landing_clear(swing: Side, margin: float) -> bool:
+        landing = _nominal_foot_xy_from_pelvis(start_xy + target_xy / n_strides, stride_yaw, nom, swing, widen)
+        support = 4 if swing == "right" else 5
+        span = landing - start.sparse5_pos_O[support, :2]
+        if swing == "right":
+            span = -span
+        stance = yaw_from_quat_wxyz(start.sparse5_quat_O[support])
+        half_turn = 0.5 * _angle_diff(stride_yaw, stance)
+        width = rot_z_2d(-(stance + half_turn), span)[1]
+        return span[1] > 0 and width > _g1_plus_sole_spacing(half_turn) + margin
+
     lateral = abs(target_xy[1]) > 0.08 and abs(target_xy[1]) >= 0.5 * abs(target_xy[0])
     unloaded: Side | None = None
     straight = abs(target_xy[1]) <= 0.04 and abs(turn_rad) <= 0.12
@@ -1371,13 +1384,7 @@ def _plan_footsteps_O(
         offset = (start_xy - 0.5 * (left + right)) @ axis
         if abs(offset) > 0.35 * nom.half_stance_y * np.linalg.norm(axis):
             swing = "right" if offset > 0 else "left"
-            angle = turn_rad / n_strides
-            landing = _nominal_foot_xy_from_pelvis(start_xy + target_xy / n_strides, angle, nom, swing, widen)
-            span = left - landing if swing == "right" else landing - right
-            stance = yaw_from_quat_wxyz(start.sparse5_quat_O[4 if swing == "right" else 5])
-            half_turn = 0.5 * _angle_diff(angle, stance)
-            width = rot_z_2d(-(stance + half_turn), span)[1]
-            if span[1] > 0 and width > _g1_plus_sole_spacing(half_turn):
+            if first_landing_clear(swing, 0.0):
                 unloaded = swing
 
     # A short translation still needs the turn-in-place foot order. Move the
@@ -1414,17 +1421,29 @@ def _plan_footsteps_O(
     trail_side: Side = "right" if lead_side == "left" else "left"
 
     steps = []
-    stride_yaw = turn_rad / n_strides
     check_spacing = g1_plus_motion and n_strides > 1
     if check_spacing:
         # A translation along O.x can become a sidestep partway through a turn.
         # Keep 15 mm beyond the projected sole spacing for tracking error.
         half = stride_yaw / 2
         room = 2 * nom.half_stance_y * math.cos(half) - _g1_plus_sole_spacing(half) - 0.015
+        shifts = [
+            (math.cos(a) * target_xy[1] - math.sin(a) * target_xy[0]) / n_strides
+            for a in ((k + 0.5) * stride_yaw for k in range(n_strides))
+        ]
+        # If only the last interval needs a specific lead foot, work
+        # backwards to start on the correct side. This avoids a closing
+        # step in the middle of a turn. With only two strides, removing
+        # that step can double the distance of the trailing foot's swing.
+        if (n_strides >= 3 and not lateral and unloaded is None
+                and abs(shifts[-1]) > room >= max(map(abs, shifts[:-1]))):
+            left_last = shifts[-1] > 0
+            left_first = left_last if n_strides % 2 else not left_last
+            if left_first != (lead_side == "left") and first_landing_clear(trail_side, 0.015):
+                lead_side, trail_side = trail_side, lead_side
     for i in range(n_strides):
         if check_spacing:
-            angle = (i + 0.5) * stride_yaw
-            shift = (math.cos(angle) * target_xy[1] - math.sin(angle) * target_xy[0]) / n_strides
+            shift = shifts[i]
             if (shift if lead_side == "left" else -shift) < -room:
                 # Bring the trailing foot alongside before advancing the outer
                 # foot. Lateral pairs already ended in double support.

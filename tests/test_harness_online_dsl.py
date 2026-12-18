@@ -730,6 +730,20 @@ def test_g1_plus_walk_turn_keeps_the_feet_apart_and_hits_the_requested_pose(dire
     assert math.degrees(yaw_from_quat_wxyz(traj.sparse5_quat_O[-1, 0])) == pytest.approx(turn)
 
 
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_g1_plus_plans_first_swing_for_the_last_turn(direction):
+    start = OnlineStartState.from_nominal("unitree_g1_plus")
+    move = {"target_xy": [.8, 0.0], "turn_deg": direction * 43.0}
+    cmd = {"duration_s": 2., "base_move": move, "auto_slow": False}
+    traj = compile_command(start, cmd, g1_plus_motion=True)
+    _assert_trajectory_invariants(traj, start)
+    pos = traj.sparse5_pos_O
+    assert len(pos) == 101 and traj.notes["num_footsteps"] == 4
+    assert np.linalg.norm(pos[:, 4, :2] - pos[:, 5, :2], axis=1).min() > .18
+    np.testing.assert_allclose(pos[-1, 0, :2], move["target_xy"], atol=1e-6)
+    assert math.degrees(yaw_from_quat_wxyz(traj.sparse5_quat_O[-1, 0])) == pytest.approx(move["turn_deg"])
+
+
 def test_g1_plus_lateral_restart_transfers_weight_before_lifting_the_loaded_foot():
     start = OnlineStartState.from_nominal("unitree_g1_plus")
     for pose in (start.sparse5_pos_O, start.sparse5_pos_W):
