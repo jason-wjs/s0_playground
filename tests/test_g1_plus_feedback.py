@@ -1,0 +1,99 @@
+"""Public feedback, inference isolation and replay on the native G1+ plant."""
+
+import json
+
+import mujoco as mj
+import numpy as np
+import pytest
+
+from harness.broker import RobotBroker
+from s0_bridge.agent_api.odometry import G1Odometry
+from web.composer import BodyControl, compose_world
+from web.drivers.base import audit_turns_zero_leakage
+from web.recording import replay_episode_headless
+from web.registry import ROOT
+from web.session import WebSimSession
+
+ROBOT = "unitree_g1_plus"
+POLICY = ROOT / "outputs/deploy/unitree_g1_plus_s2_v1/policy_s2.yaml"
+
+
+def _session(mode="b2", **kwargs):
+    if not POLICY.is_file() or not POLICY.with_suffix(".onnx").is_file():
+        pytest.skip("Native G1+ bundle unavailable")
+    return WebSimSession(robot=ROBOT, hand_id="dex3_1", policy_yaml=POLICY, feedback_mode=mode, **kwargs)
+
+
+def test_encoder_fk_has_no_free_root_or_scene_inputs():
+    world = compose_world(ROBOT, "dex3_1", "g1p_bilateral_can_search")
+    model = world.model
+    data = mj.MjData(model)
+    body = BodyControl(world)
+    body.reset(data, 0)
+    ids = [model.body(name).id for name in world.robot_spec.sparse5_bodies]
+    odo = G1Odometry(model, ids)
+    assert len(odo.encoders) == 29 + 2 + 14
+    assert np.all(odo.encoders >= 7)
+    a = odo.update(data.qpos[odo.encoders])
+    assert a[0, 2] == pytest.approx(data.qpos[2], abs=0.03)
+    data.qpos[:3] += [7.0, -12.0, 0.3]
+    data.qpos[3:7] = [0.0, 0.0, 0.0, 1.0]
+    mj.mj_forward(model, data)
+    np.testing.assert_allclose(odo.update(data.qpos[odo.encoders]), a, atol=1e-12)
+    odo.integrate(np.array([0., 0., 1.]), 0.2)
+    b = odo.update(data.qpos[odo.encoders])
+    np.testing.assert_allclose(b[0, 3:], [np.cos(0.1), 0, 0, np.sin(0.1)], atol=1e-12)
+
+
+@pytest.mark.parametrize("mode", ["b1", "b2"])
+def test_public_feedback_is_proprioceptive(mode, tmp_path):
+    with _session(mode) as session:
+        broker = RobotBroker(session, tmp_path)
+        obs = broker.handle_request("observe")
+        assert obs["exposure_sim_step"] == 0
+        assert len(obs["hands"]["right"]["finger_q_rad"]) == 7
+        res = broker.handle_request("execute", {
+            "observation_id": obs["observation_id"],
+            "command": {"duration_s": 0.6, "gaze": {"yaw_deg": 12}},
+        })
+        assert res["status"] == "ok"
+        assert res["steps_executed"] == res["observation"]["exposure_sim_step"] == 30
+        assert res["proprio_receipt"]["neck_yaw_deg"] == res["observation"]["neck"]["yaw_deg"]
+        assert res["proprio_receipt"]["left_finger_closure"] == 0.0
+        assert "cmd_vs_measured" in session.commands[0]
+    log = tmp_path / "agent_turns.jsonl"
+    for hidden in ("cmd_vs_measured", "drift_m", "torque_sat", "self_coll", "judge_frame", "base_odom"):
+        assert hidden not in log.read_text()
+    assert audit_turns_zero_leakage(log, tmp_path) == []
+
+
+def test_b2_telemetry_cannot_move_the_robot(monkeypatch, tmp_path):
+    def sample(s):
+        obs = s.observe()
+        result = s.execute({
+            "duration_s": 1.4, "base_move": {"target_xy": [0.21, 0.04], "turn_deg": 10},
+            "gaze": {"target_O": [0.5, -0.1, 0.6], "stabilize": True},
+        }, obs["observation_id"])
+        assert result["status"] == "ok"
+        s._call(lambda: [s._idle() for _ in range(10)])
+        return np.stack([f["qpos"] for f in s.frames]), result["observation"]
+
+    with _session() as s:
+        baseline, before = sample(s)
+        path = s.save_episode(tmp_path / "episode")
+        measure = s._measure
+
+        def shifted():
+            pose = measure()
+            pose[:, :3] += [1.0, -3.0, -0.8]
+            return pose
+
+        monkeypatch.setattr(s, "_measure", shifted)
+        s.reset()
+        changed, after = sample(s)
+        assert s.snapshot["cmd_vs_measured"]["pelvis_pos_err_m"] > 0.5
+        np.testing.assert_array_equal(changed, baseline)
+        for key in ("hands", "neck", "pelvis_z_m", "upright"):
+            assert after[key] == before[key]
+    assert json.loads((path / "manifest.json").read_text())["feedback_mode"] == "b2"
+    assert replay_episode_headless(path)["max_qpos_diff"] == 0.0

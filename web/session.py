@@ -10,6 +10,7 @@ import time
 from collections import deque
 from concurrent.futures import Future
 from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 
 import mujoco as mj
@@ -24,14 +25,17 @@ from s0_bridge.agent_api.gaze import (
     look_at,
 )
 from s0_bridge.agent_api.governor import AgentCommandGovernor, GovernorConfig
+from s0_bridge.agent_api.odometry import G1Odometry
 from s0_bridge.agent_api.schema import Sparse5Frame
 from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig, Sparse5RuntimePolicy
 from s0_data.agent_synth.online import (
     CommandRejectedError,
+    ObsFrameO,
     OnlineSparse5Compiler,
     OnlineStartState,
     palm_axes_from_quat,
     pelvis_z_bounds,
+    se2_from_pelvis,
     wrist_to_palm_pose,
     yaw_from_quat_wxyz,
 )
@@ -44,6 +48,16 @@ from .scenes.empty_sandbox import b1_commands
 DT = 0.02
 SIDES = ("left", "right")
 BODY_FIELDS = {"base_move", "pelvis_z", "torso_rpy_deg", "hands", "ankles"}
+
+
+@dataclass(frozen=True)
+class _Exposure:
+    rgb: np.ndarray
+    depth: np.ndarray
+    camera: dict
+    control: ObsFrameO
+    judge: ObsFrameO
+    tick: int
 
 
 def _finite_number(value):
@@ -141,6 +155,7 @@ class WebSimSession:
         pd_source="policy",
         effort_source="policy",
         allow_cross_robot=False,
+        feedback_mode="b0",
     ):
         if world is not None and neck_mode is not None and world.neck_mode != neck_mode:
             raise ValueError("Requested neck mode differs from the composed world")
@@ -189,6 +204,14 @@ class WebSimSession:
             )
             self.window = self.policy.W
             self.body.configure(self.policy)
+        if feedback_mode not in ("b0", "b1", "b2"):
+            raise ValueError("Expected feedback_mode b0, b1 or b2")
+        if feedback_mode != "b0" and (
+            self.robot != "unitree_g1_plus" or not self.has_neck or not self.policy or allow_cross_robot
+        ):
+            raise ValueError("B1/B2 require a native G1+ tracker and neck encoders")
+        self.feedback_mode = feedback_mode
+        self.odometry = G1Odometry(self.model, self.bids) if feedback_mode != "b0" else None
         low, high = np.degrees(self.model.joint("waist_pitch_joint").range)
         self.compiler = OnlineSparse5Compiler(
             waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high)))
@@ -337,7 +360,41 @@ class WebSimSession:
         return self._call(lambda: self._reset(self.seed if seed is None else seed))
 
     def _measure(self):
+        """Simulator evidence for independent evaluation, never a B2 control input."""
         return np.column_stack((self.data.xpos[self.bids], self.data.xquat[self.bids]))
+
+    def _update_measurements(self):
+        self.sparse5_meas = self._measure()
+        if self.odometry is not None:
+            self._estimated = self.odometry.update(self.data.qpos[self.odometry.encoders])
+
+    @property
+    def _control_pose(self):
+        return self._estimated if self.feedback_mode == "b2" else self.sparse5_meas
+
+    def _torso(self, *, observation=False):
+        if self.odometry is not None and (observation or self.feedback_mode == "b2"):
+            return self._estimated[1, :3], self.odometry.body_rotation(self.bids[1])
+        torso = self.data.body(self.bids[1])
+        return torso.xpos, torso.xmat.reshape(3, 3)
+
+    def _judge_frame(self):
+        """Offline scoring only. Freeze the physical target at exposure, never at arrival."""
+        return se2_from_pelvis(self.sparse5_meas[0, :3], self.sparse5_meas[0, 3:])
+
+    def _anchor_judge(self, frame, physical):
+        # The fixed transform lets the judge score odometric references in world
+        # coordinates. It must never be applied to the policy or its references.
+        rotation = ObsFrameO(np.zeros(3), physical.yaw_w - frame.yaw_w)
+        self._judge_transform = ObsFrameO(
+            physical.origin_w - rotation.O_to_world_vec(frame.origin_w), rotation.yaw_w
+        )
+
+    def judge_reference(self, ref):
+        if self.feedback_mode != "b2":
+            return ref
+        pos, quat = self._judge_transform.O_to_world_pose(ref[:, :3], ref[:, 3:])
+        return np.column_stack((pos, quat))
 
     def _reset(self, seed):
         # Clear prior cancellation only once the owner actually begins resetting.
@@ -349,7 +406,7 @@ class WebSimSession:
         self.history = []
         self.commands = []
         self.frames = []
-        self._obs = {}
+        self._obs: dict[str, _Exposure] = {}
         self.latest_observation_id = None
         self.fell = False
         self.idle_ticks = 0
@@ -365,21 +422,26 @@ class WebSimSession:
         if self.policy:
             self.policy.reset()
             self.policy.activate()
-        self.sparse5_meas = self._measure()
-        self.sparse5_ref = self.sparse5_meas.astype(np.float32)
+        if self.odometry is not None:
+            self.odometry.reset()
+        self._update_measurements()
+        self.sparse5_ref = self._control_pose.astype(np.float32)
         self.governor.reset(self.sparse5_ref, now_s=self.data.time)
         for _ in range(25):
             if self._closed.is_set():
                 break
             self._tick(self._hold(), settle=True)
-        self.sparse5_ref = self.sparse5_meas.astype(np.float32)
+        self.sparse5_ref = self._control_pose.astype(np.float32)
         self.governor.reset(self.sparse5_ref, now_s=self.data.time)
         start = self._start()
+        if self.feedback_mode == "b2":
+            self._anchor_judge(start.obs_frame, self._judge_frame())
         self._offsets = [start.palm_offset_for_side(s) for s in SIDES]
         self._publish(0.0, False)
 
-    def _start(self, frame=None):
-        pos, quat = self.sparse5_meas[:, :3], self.sparse5_meas[:, 3:]
+    def _start(self, frame=None, *, observation=False):
+        pose = self._estimated if observation and self.odometry is not None else self._control_pose
+        pos, quat = pose[:, :3], pose[:, 3:]
         start = OnlineStartState.from_world(self.robot, pos, quat, hand_spec=self.hand_spec)
         if frame is not None:
             if (
@@ -450,13 +512,14 @@ class WebSimSession:
             Sparse5Frame(self.sparse5_ref, d.time, self._seq, future_keypoints=window),
             now_s=d.time,
         )
-        governed = self.governor.step(self.sparse5_meas[0, :2], now_s=d.time)
+        pose = self._control_pose
+        governed = self.governor.step(pose[0, :2], now_s=d.time)
         if self.policy:
             target, _ = self.policy.step(
                 d.qpos[b.q],
                 d.qvel[b.v],
-                self.sparse5_meas[0, 3:],
-                d.qvel[3:6],
+                pose[0, 3:],
+                d.sensor("imu-pelvis-angular-velocity").data if self.feedback_mode == "b2" else d.qvel[3:6],
                 governed,
                 input_in_target_order=True,
             )
@@ -464,12 +527,19 @@ class WebSimSession:
             target = b.standing_target(d)
         if self.gaze_capability != "locked":
             b.aux_target[:] = self._gaze.step(DT)
-        sat = b.step(d, target, self.grip)
-        self.sparse5_meas = self._measure()
+        sat = b.step(d, target, self.grip, odometry=self.odometry)
+        self._update_measurements()
+        root = self._control_pose[0]
+        if self.feedback_mode == "b2":
+            upright = 1 - 2 * (root[4] ** 2 + root[5] ** 2)
+            finite = np.isfinite(self._control_pose).all()
+        else:
+            upright = d.xmat[self.bids[0], 8]
+            finite = np.isfinite(d.qpos).all()
         self.fell |= bool(
-            self.sparse5_meas[0, 2] < 0.45 * self.spec.morphology.standing_pelvis_z_m
-            or d.xmat[self.bids[0], 8] < 0.5
-            or not np.isfinite(d.qpos).all()
+            root[2] < 0.45 * self.spec.morphology.standing_pelvis_z_m
+            or upright < 0.5
+            or not finite
             or d.warning.number[mj.mjtWarning.mjWARN_BADQACC]
         )
         if settle:
@@ -492,6 +562,7 @@ class WebSimSession:
 
     def _publish(self, sat, collision):
         d = self.data
+        target = self.judge_reference(self.sparse5_ref)
         self.snapshot = {
             "sim_time_s": float(d.time),
             "qpos": d.qpos.copy(),
@@ -506,7 +577,7 @@ class WebSimSession:
             "torque_sat_pct": float(sat * 100),
             "self_coll_pct": float(collision * 100),
             "cmd_vs_measured": _errors(
-                self._palms(self.sparse5_ref), self._palms(self.sparse5_meas), self.grip
+                self._palms(target), self._palms(self.sparse5_meas), self.grip
             ),
             "idle_ticks": self.idle_ticks,
             "idle_touch_loss_s": self._last_touch_loss.copy(),
@@ -517,7 +588,7 @@ class WebSimSession:
         if observation_id is not None:
             if observation_id not in self._obs:
                 raise CommandRejectedError("OBSERVATION_STALE", "Unknown observation. Observe again.")
-            frame = self._obs[observation_id][2]["obs_frame"]
+            frame = self._obs[observation_id].control
         start = self._start(frame)
         body = _body_command(command, self.gaze_capability)
         gaze = command.get("gaze", {})
@@ -526,8 +597,8 @@ class WebSimSession:
             # Reject overflow before recording or changing either controller.
             with np.errstate(over="ignore", invalid="ignore"):
                 target_w = start.obs_frame.O_to_world_point(gaze["target_O"])
-                torso = self.data.body(self.bids[1])
-                local = torso.xmat.reshape(3, 3).T @ (target_w - torso.xpos)
+                pos, rot = self._torso()
+                local = rot.T @ (target_w - pos)
             if not np.isfinite(local).all() or not math.isfinite(math.hypot(*target_w)):
                 raise ValueError("Gaze target is outside the finite coordinate range")
         if gaze and BODY_FIELDS.isdisjoint(body):
@@ -586,10 +657,36 @@ class WebSimSession:
         source = source or ("agent" if observation_id else "manual")
         if source not in ("agent", "manual"):
             raise ValueError("Unknown command source")
-        return self._call(lambda: self._execute(command_dict, observation_id, source, observe, realtime))
+
+        def dispatch():
+            result = self._execute(command_dict, observation_id, source, observe, realtime)
+            if self.feedback_mode == "b0" or result["status"] == "rejected":
+                return result
+            # _execute also feeds the offline judge. Never forward its position,
+            # collision or drift measurements to the agent in the public arms.
+            keys = (
+                "status", "stop_reason", "steps_executed", "duration_s", "sim_time_s",
+                "fell", "idle_ticks", "observation", "intermediate_observations",
+            )
+            public = {k: result[k] for k in keys if k in result}
+            obs = public.get("observation")
+            if obs is not None:
+                public["proprio_receipt"] = {
+                    "grip": {side: obs["hands"][side]["grip"] for side in SIDES},
+                    "neck_pitch_deg": obs["neck"]["pitch_deg"],
+                    "neck_yaw_deg": obs["neck"]["yaw_deg"],
+                    "pelvis_z_m": obs["pelvis_z_m"],
+                    "upright": obs["upright"],
+                    **{f"{side}_{key}": obs["hands"][side][key]
+                       for side in SIDES for key in ("finger_closure", "finger_tracking_err_rad")
+                       if key in obs["hands"][side]},
+                }
+            return public
+
+        return self._call(dispatch)
 
     def _execute(
-        self, command, observation_id, source, observe, realtime, frame=None, max_steps=None
+        self, command, observation_id, source, observe, realtime, frame=None, max_steps=None, judge_frame=None
     ):
         start_tick = len(self.frames)
         entry = {
@@ -613,6 +710,12 @@ class WebSimSession:
                 self.commands.append(entry)
             return rejected
         entry["frame"] = [frame.origin_w.tolist(), frame.yaw_w]
+        if self.feedback_mode == "b2":
+            if observation_id is not None:
+                judge_frame = self._obs[observation_id].judge
+            judge_frame = judge_frame or self._judge_frame()
+            self._anchor_judge(frame, judge_frame)
+            entry["judge_frame"] = [judge_frame.origin_w.tolist(), judge_frame.yaw_w]
         self.commands.append(entry)
         self._idle_start = None
         poses = np.concatenate([traj.sparse5_pos_W, traj.sparse5_quat_W], axis=-1)
@@ -626,8 +729,8 @@ class WebSimSession:
             if self._cancel.is_set() or self._closed.is_set():
                 break
             if target_w is not None and (t == 0 or gaze.get("stabilize")):
-                torso = self.data.body(self.bids[1])
-                aim = look_at(torso.xmat.reshape(3, 3).T @ (target_w - torso.xpos))
+                pos, rot = self._torso()
+                aim = look_at(rot.T @ (target_w - pos))
                 self._gaze.goal[:] = aim["pitch_rad"], aim["yaw_rad"]
             elif t == 0:
                 for i, key in enumerate(("pitch_deg", "yaw_deg")):
@@ -652,10 +755,10 @@ class WebSimSession:
                 self._cancel.wait(max(0, deadline - time.monotonic()))
         count = len(self.frames) - start_tick
         errors = _errors(
-            self._palms(self.sparse5_ref),
+            self._palms(self.judge_reference(self.sparse5_ref)),
             self._palms(self.sparse5_meas),
             self.grip,
-            frame,
+            judge_frame or frame,
         )
         if paused_for_replan:
             status = "paused_for_replan"
@@ -761,7 +864,7 @@ class WebSimSession:
         rgb, depth = render_rgbd(self._renderer, self.data, self.world.head_cam_name)
         cam = self.data.camera(self.world.head_cam_name)
         fovy = float(self.model.cam_fovy[cam.id])
-        start = self._start()
+        start = self._start(observation=True)
         params = {
             "fovy_deg": fovy,
             "obs_frame": start.obs_frame,
@@ -770,10 +873,9 @@ class WebSimSession:
         if self.has_neck:
             angles = self.data.qpos[self.body.aux_q] + self._encoder_rng.normal(0, self.encoder_noise_std_rad, 2)
             pos, rot = camera_pose(*angles)
-            torso_body = self.data.body(self.bids[1])
-            torso_w = torso_body.xmat.reshape(3, 3)
+            torso_pos, torso_w = self._torso(observation=True)
             # Use the same encoder estimate for public pose and RGB-D unprojection.
-            params["cam_pos_w"] = torso_body.xpos + torso_w @ pos
+            params["cam_pos_w"] = torso_pos + torso_w @ pos
             params["cam_rot_w"] = torso_w @ rot
             proprioception["neck"] = {
                 "pitch_deg": math.degrees(angles[0]),
@@ -792,7 +894,10 @@ class WebSimSession:
         self._obs_count += 1
         oid = f"obs_{self._obs_count:06d}"
         self.latest_observation_id = oid
-        self._obs[oid] = (rgb, depth, params)
+        # B1 keeps historical execution feedback for the paired ablation.
+        # RGB-D unprojection uses the encoder estimate in both B1/B2.
+        control_frame = self._start().obs_frame if self.feedback_mode == "b1" else start.obs_frame
+        self._obs[oid] = _Exposure(rgb, depth, params, control_frame, self._judge_frame(), len(self.frames))
         if len(self._obs) > 16:
             self._obs.pop(next(iter(self._obs)))
         hands = {}
@@ -801,7 +906,9 @@ class WebSimSession:
             normal, fingers, thumb = palm_axes_from_quat(quat, side)
             if self.dex3_pocket:
                 # Distal thumb links point along local -Y (left) and +Y (right).
-                axis = self.data.body(f"{side}_hand_thumb_2_link").xmat.reshape(3, 3)[:, 1]
+                thumb_id = self.model.body(f"{side}_hand_thumb_2_link").id
+                axis = (self.odometry.body_rotation(thumb_id) if self.odometry is not None
+                        else self.data.xmat[thumb_id].reshape(3, 3))[:, 1]
                 thumb = start.obs_frame.world_to_O_vec(-axis if side == "left" else axis)
             hands[side] = {
                 "palm_pos_O": pos.tolist(),
@@ -810,7 +917,11 @@ class WebSimSession:
                 "thumb_dir_O": thumb.tolist(),
                 "grip": self.grip[side],
             }
+            if self.odometry is not None and self.dex3_pocket:
+                hands[side].update(self.world.hand_controller.proprioception(self.data, side, self.grip[side]))
         torso = Rotation.from_quat(np.roll(start.sparse5_quat_O[1], -1))
+        if self.odometry is not None:
+            proprioception["exposure_sim_step"] = len(self.frames)
         return {
             **proprioception,
             "observation_id": oid,
@@ -819,8 +930,8 @@ class WebSimSession:
             "sim_time_s": self.data.time,
             "fell": self.fell,
             "hands": hands,
-            "upright": bool(not self.fell and self.data.xmat[self.bids[0], 8] >= 0.75),
-            "pelvis_z_m": float(self.sparse5_meas[0, 2]),
+            "upright": bool(not self.fell and 1 - 2 * np.sum(start.sparse5_quat_O[0, 1:3] ** 2) >= 0.75),
+            "pelvis_z_m": float(start.sparse5_pos_O[0, 2]),
             "torso_rpy_deg": torso.as_euler("xyz", degrees=True).tolist(),
             "camera": {
                 "width": 480,
@@ -848,7 +959,8 @@ class WebSimSession:
                 "reason": "STALE_OBSERVATION_ID",
                 "message": "Observe again.",
             }
-        rgb, depth, params = self._obs[oid]
+        exposure = self._obs[oid]
+        rgb, depth, params = exposure.rgb, exposure.depth, exposure.camera
         if regions:
             result = {
                 "regions": perceive_regions_in_O(depth, values, **params),
@@ -902,7 +1014,9 @@ def _run_b1_scenarios(s, hold_s):
         result.update(
             status=receipt["status"],
             steps_executed=result["total_ticks"] - result["idle_ticks"],
-            cmd_vs_measured=receipt.get("cmd_vs_measured", {}),
+            cmd_vs_measured=receipt.get("cmd_vs_measured", {}) if s.feedback_mode == "b0" else (
+                s.commands[-1]["cmd_vs_measured"] if receipt["status"] == "ok" else {}
+            ),
         )
         if unpaused:
             result.update(
@@ -925,19 +1039,21 @@ def run_b1_parity_benchmark(
     output_json=None,
     *,
     hand_id: str = "none",
+    feedback_mode: str = "b0",
 ):
     """Run the original harness commands and evaluate the unchanged B1 gates."""
     from harness.cli import evaluate_b1_empty_gates
 
     if not policy_yaml or not math.isfinite(hold_s) or hold_s <= 0:
         raise ValueError("Parity requires a tracker and a positive, finite hold duration")
-    with WebSimSession(robot=robot, policy_yaml=policy_yaml, hand_id=hand_id) as s:
+    with WebSimSession(robot=robot, policy_yaml=policy_yaml, hand_id=hand_id, feedback_mode=feedback_mode) as s:
         scenarios = _run_b1_scenarios(s, hold_s)
     gates_passed = evaluate_b1_empty_gates(scenarios)
     baseline = ROOT / "outputs/harness_eval/empty_env_baseline.json"
     baseline_compared = bool(baseline.is_file() and robot == "unitree_g1")
     report = {
         "suite": "B-Web-0",
+        "feedback_mode": feedback_mode,
         "robot": robot,
         "hand": hand_id,
         "grip_measurement": "command intent only" if hand_id == "none" else "measured finger closure",

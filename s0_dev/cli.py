@@ -116,6 +116,7 @@ def main():
 
     for command in (probe, exp):
         add_control_args(command)
+        command.add_argument("--feedback-mode", choices=("b0", "b1", "b2"), default="b0")
         command.add_argument("--robot", choices=("unitree_g1", "unitree_g1_plus"),
                              default=None if command is probe else "unitree_g1")
     check = sub.add_parser("preflight", help="validate inputs and freeze job.yaml")
@@ -169,6 +170,7 @@ def main():
                 workers=args["workers"],
                 slices=slices,
                 legacy_dex3=args["legacy_dex3"],
+                feedback_mode=args["feedback_mode"],
                 robot=args["robot"], pd_source=args["pd_source"], effort_source=args["effort_source"],
                 neck_mode=args["neck_mode"], allow_cross_robot=args["allow_cross_robot"],
             )

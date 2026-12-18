@@ -161,10 +161,12 @@ def _support_margin(com, feet_xyz):
 def _wait(session, gap, next_step, advance=None):
     # Capture the observation frame before inference latency can move the robot.
     observe_at = next_step.get("observe_at", gap) if next_step else None
-    frame = None
+    frame = judge = None
     for tick in range(gap + 1):
         if tick == observe_at:
             frame = session._start().obs_frame
+            if session.feedback_mode == "b2":
+                judge = session._judge_frame()
         if tick == gap:
             break
         if advance:
@@ -173,11 +175,12 @@ def _wait(session, gap, next_step, advance=None):
             session._idle()
         if session.fell:
             break
-    return frame
+    return frame, judge
 
 
 def _arrival(session, frame):
-    measured, raw = session._palms(session.sparse5_meas), session._palms(session.sparse5_ref)
+    measured = session._palms(session.sparse5_meas)
+    raw = session._palms(session.judge_reference(session.sparse5_ref))
     delta = measured[:, :3] - raw[:, :3]
     parts = {"pelvis_pos": 0, "left_palm": 2, "right_palm": 3}
     xyz = {
@@ -196,7 +199,8 @@ def _hold_report(session, before, initial):
     for i, f in enumerate(frames, 1):
         poses[i] = session._palms(np.column_stack((f["sparse5_meas_pos"], f["sparse5_meas_quat"])))
     qv = np.array([f["qvel"][session.body.v] for f in frames])
-    metrics = _hold_metrics(poses, qv, session._palms(session.sparse5_ref), tail_ticks=min(TAIL, len(frames)))
+    raw = session._palms(session.judge_reference(session.sparse5_ref))
+    metrics = _hold_metrics(poses, qv, raw, tail_ticks=min(TAIL, len(frames)))
     return {
         "tail_3s": tail_metrics(poses[:, :, :3]),
         "hold_metrics": {k.replace("tail5s_", "tail_"): v for k, v in metrics.items()},
@@ -223,9 +227,14 @@ def _play(session, case, *, fixed=None, condition="dex3_1"):
     try:
         if condition == "dex3_1_load05kg":
             force[2] = -0.5 * 9.81
-        frame = None
+        frame = judge = None
+        if fixed and session.feedback_mode == "b2":
+            # Fixed trajectories already specify their own evaluation coordinates.
+            from s0_data.agent_synth.online import ObsFrameO
+
+            session._judge_transform = ObsFrameO(np.zeros(3), 0.0)
         if not fixed:
-            frame = _wait(session, case.get("initial_idle_ticks", 0), steps[0])
+            frame, judge = _wait(session, case.get("initial_idle_ticks", 0), steps[0])
         for i, step in enumerate(steps, 1):
             if fixed:
                 _wait(session, step["start_tick"] - len(session.frames), None, advance)
@@ -239,15 +248,15 @@ def _play(session, case, *, fixed=None, condition="dex3_1"):
                 receipt = {"status": "fell" if session.fell else "ok"}
             else:
                 source = "manual" if condition == "none" else "agent"
-                receipt = session._execute(step["command"], None, source, False, False, frame=frame)
+                receipt = session._execute(step["command"], None, source, False, False, frame=frame, judge_frame=judge)
             before = len(session.frames)
             row = {"step": i, "status": receipt["status"], "execute_ticks": before - start, "idle_ticks": 0}
             rows.append(row)
             if receipt["status"] == "ok":
                 initial = session.sparse5_meas.copy()
-                row.update(_arrival(session, frame))
+                row.update(_arrival(session, judge or frame))
                 next_step = steps[i] if i < len(steps) and not fixed else None
-                frame = _wait(session, step.get("idle_ticks", 0), next_step, advance)
+                frame, judge = _wait(session, step.get("idle_ticks", 0), next_step, advance)
                 row["idle_ticks"] = len(session.frames) - before
                 if session.fell:
                     row["status"] = "fell"
@@ -307,6 +316,7 @@ def probe(
     condition="dex3_1",
     no_drift_feedback=False,
     fixed_ref_npz=None,
+    feedback_mode="b0",
     robot=None,
     pd_source="policy",
     effort_source="policy",
@@ -334,6 +344,7 @@ def probe(
         neck_mode=neck_mode, allow_cross_robot=allow_cross_robot,
         hand_id="none" if condition == "none" else "dex3_1",
         policy_yaml=policy,
+        feedback_mode=feedback_mode,
         seed=case["seed"],
         legacy_dex3=legacy_dex3,
         paused=True,
@@ -353,6 +364,8 @@ def probe(
         "s0_data/agent_synth/online.py",
         "harness/env_adapter.py",
         "s0_bridge/agent_api/governor.py",
+        "s0_bridge/agent_api/odometry.py",
+        "s0_bridge/agent_api/gaze.py",
         "s0_bridge/runtime/sparse5_policy.py",
         "s0_dev/probe.py",
         "s0_dev/hold_metrics.py",
@@ -369,6 +382,7 @@ def probe(
         "initial_idle_ticks": fixed[0][0]["start_tick"] if fixed else case.get("initial_idle_ticks", 0),
         "mode": case.get("mode", "dsl"),
         "condition": condition,
+        "feedback_mode": feedback_mode,
         "no_drift_feedback": no_drift_feedback,
         "arrival_frame": "world" if fixed else "O",
         **({"ref_npz_sha256": sha256(ref_path)} if fixed else {}),

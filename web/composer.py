@@ -240,14 +240,14 @@ class BodyControl(JointControl):
         target[self.ankles] += np.tile(torque, 2) / self.kp[self.ankles]
         return target
 
-    def step(self, data, target, grip):
+    def step(self, data, target, grip, *, odometry=None):
         model = self.world.model
         if self.neck_locked:
             self.aux_target.fill(0)
         saturation = 0
         substeps = round(PHYSICS_HZ / CONTROL_HZ)
         lo, hi = model.actuator_ctrlrange.T
-        for _ in range(substeps):
+        for i in range(substeps):
             raw = self.kp * (target - data.qpos[self.q]) - self.kd * data.qvel[self.v]
             tau = np.clip(raw, -self.limits, self.limits)
             data.ctrl[self.direct] = tau[self.serial]
@@ -266,5 +266,11 @@ class BodyControl(JointControl):
             self.world.hand_controller.apply(data, grip)
             np.clip(data.ctrl, lo, hi, out=data.ctrl)
             mj.mj_step(model, data)
+            # Euler mj_step returns pre-integration sensor samples. The first
+            # one was already consumed at the previous control boundary.
+            if odometry is not None and i:
+                odometry.integrate(data.sensor("imu-pelvis-angular-velocity").data, model.opt.timestep)
         mj.mj_forward(model, data)
+        if odometry is not None:
+            odometry.integrate(data.sensor("imu-pelvis-angular-velocity").data, model.opt.timestep)
         return saturation / (substeps * len(self.q))

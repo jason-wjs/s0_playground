@@ -306,7 +306,7 @@ def _hold(session, case, row):
 
     from .hold_metrics import _hold_metrics
 
-    raw = session._palms(session.sparse5_ref)
+    raw = session._palms(session.judge_reference(session.sparse5_ref))
     poses = np.empty((case.idle_ticks + 1, 6, 7))
     poses[0] = session.sparse5_meas
     qv = np.empty((case.idle_ticks, len(session.body.v)))
@@ -454,9 +454,10 @@ def _evaluate(case, session=None):
 
 
 def run_explore(policy_yaml, *, split, workers=8, slices=None, legacy_dex3=False, robot="unitree_g1",
-                pd_source="policy", effort_source="policy", neck_mode="neutral_pd", allow_cross_robot=False):
+                pd_source="policy", effort_source="policy", neck_mode="neutral_pd", allow_cross_robot=False,
+                feedback_mode="b0"):
     options = dict(robot=robot, pd_source=pd_source, effort_source=effort_source,
-                   neck_mode=neck_mode, allow_cross_robot=allow_cross_robot)
+                   neck_mode=neck_mode, allow_cross_robot=allow_cross_robot, feedback_mode=feedback_mode)
     start = time.monotonic()
     selected = set(SLICES if slices is None else slices)
     if workers < 1 or not selected or not selected.issubset(SLICES):
@@ -482,6 +483,7 @@ def run_explore(policy_yaml, *, split, workers=8, slices=None, legacy_dex3=False
     return {
         **results[0][3],
         "schema": "s0.capability_explore.v1",
+        "feedback_mode": feedback_mode,
         "split": split,
         "policy_yaml": str(policy_yaml),
         "policy_onnx_sha256": onnx,
@@ -505,6 +507,7 @@ def main(argv=None):
     add_control_args(parser)
     parser.add_argument("--robot", choices=("unitree_g1", "unitree_g1_plus"), default="unitree_g1")
     parser.add_argument("--policy", type=Path, required=True)
+    parser.add_argument("--feedback-mode", choices=("b0", "b1", "b2"), default="b0")
     parser.add_argument("--split", choices=("dev", "heldout"), required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=8)
@@ -514,7 +517,7 @@ def main(argv=None):
     slices = None if args.slices is None else [s.strip() for s in args.slices.split(",")]
     report = run_explore(
         args.policy, split=args.split, workers=args.workers, slices=slices, legacy_dex3=args.legacy_dex3,
-        robot=args.robot, **control_options(args)
+        robot=args.robot, feedback_mode=args.feedback_mode, **control_options(args)
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")

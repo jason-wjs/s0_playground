@@ -279,6 +279,17 @@ class HandController:
             self._modes[side] = mode
             self._target[self._slices[side]] = self._targets[side][mode]
 
+    def proprioception(self, data: mj.MjData, side: str, grip: str) -> dict:
+        """Finger encoders relative to the requested preset, independent of scene contacts."""
+        q = data.qpos[self._q[self._slices[side]]]
+        target = self._targets[side][self._preset(side, grip)]
+        closure = 0.0 if grip == "open" else float(q @ target / max(target @ target, 1e-6))
+        return {
+            "finger_q_rad": q.round(4).tolist(),
+            "finger_closure": round(closure, 4),
+            "finger_tracking_err_rad": round(float(np.mean(np.abs(q - target))), 4),
+        }
+
     def compute_pd_torques(self, data: mj.MjData) -> dict[int, float]:
         """Write only the hand controls and return torques indexed by actuator ID."""
         tau = self.hand.pd_kp * (self._target - data.qpos[self._q]) - self.hand.pd_kd * data.qvel[self._v]

@@ -18,6 +18,8 @@ def main(argv=None):
     parser.add_argument("--robot", choices=ROBOTS, default=ROBOTS[0])
     parser.add_argument("--hand", default="none", help="Hand ID supported by the selected robot")
     parser.add_argument("--gaze-capability", choices=GAZE_CAPABILITIES, default="full")
+    parser.add_argument("--feedback-mode", choices=("b0", "b1", "b2"), default="b0",
+                        help="G1+ legacy (b0), public observations (b1), or encoder and IMU control (b2)")
     parser.add_argument("--allow-cross-robot", action="store_true")
     parser.add_argument("--scene", choices=get_scenes(), default="empty_sandbox")
     modes = parser.add_mutually_exclusive_group()
@@ -35,6 +37,8 @@ def main(argv=None):
     parser.add_argument("--hold-s", type=float, default=5.0)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
+    if args.feedback_mode != "b0" and (args.headless_hands or args.headless_scenes):
+        parser.error("Historical hands/scene matrices only support b0")
     if args.legacy_dex3 and not args.headless_scenes:
         parser.error("--legacy-dex3 is only for --headless-scenes")
     baselines = Path("runs/web/baselines")
@@ -93,7 +97,8 @@ def main(argv=None):
         if not 0 < args.hold_s < float("inf"):
             parser.error("--hold-s must be finite and positive")
         output = args.output or baselines / "b_web0_parity.json"
-        report = run_b1_parity_benchmark(policy, args.robot, args.hold_s, output, hand_id=args.hand)
+        report = run_b1_parity_benchmark(policy, args.robot, args.hold_s, output, hand_id=args.hand,
+                                         feedback_mode=args.feedback_mode)
         rows = report["scenarios"]
         for name, row in rows.items():
             print(name, "PASS" if row["passed"] else "FAIL")
@@ -116,6 +121,7 @@ def main(argv=None):
         deploy_root=args.deploy_root,
         policy_yaml=policy,
         gaze_capability=args.gaze_capability,
+        feedback_mode=args.feedback_mode,
         allow_cross_robot=args.allow_cross_robot,
     )
     try:

@@ -122,6 +122,7 @@ def test_interrupted_case_restores_wrenches_and_governor(monkeypatch, kind):
         frames=[],
         fell=False,
         sparse5_ref=np.zeros((6, 7)),
+        judge_reference=lambda pose: pose,
         sparse5_meas=np.zeros((6, 7)),
         _palms=lambda poses: poses,
         body=SimpleNamespace(v=[0]),

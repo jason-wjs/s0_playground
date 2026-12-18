@@ -17,10 +17,13 @@ _IMAGE = _fields("image_mime image_jpeg_b64")
 _BUDGET = _fields("sim_time_budget_s sim_time_remaining_s steps_remaining")
 _HAND = {
     "grip": None,
+    "finger_q_rad": _VECTOR,
+    "finger_closure": float,
+    "finger_tracking_err_rad": float,
     **dict.fromkeys(("palm_pos_O", "palm_normal_O", "fingers_dir_O", "thumb_dir_O"), _VECTOR),
 }
 _OBSERVATION = {
-    **_fields("observation_id task_prompt sim_time_s pelvis_z_m upright fell"),
+    **_fields("observation_id task_prompt sim_time_s pelvis_z_m upright fell exposure_sim_step"),
     **_BUDGET,
     "torso_rpy_deg": _VECTOR,
     "hands": {"left": _HAND, "right": _HAND},
@@ -58,6 +61,15 @@ _RECEIPT = {
     ),
     **_BUDGET,
     "cmd_vs_measured": _TRACKING,
+    "proprio_receipt": {
+        "grip": _fields("left right"),
+        "upright": bool,
+        **dict.fromkeys((
+            "neck_pitch_deg", "neck_yaw_deg", "pelvis_z_m",
+            "left_finger_closure", "right_finger_closure",
+            "left_finger_tracking_err_rad", "right_finger_tracking_err_rad",
+        ), float),
+    },
     "observation": _OBSERVATION,
     "intermediate_observations": [{**_OBSERVATION, **_IMAGE}],
 }

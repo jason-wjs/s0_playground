@@ -44,6 +44,7 @@ class ViserWebApp:
         policy_yaml=None,
         gaze_capability="full",
         allow_cross_robot=False,
+        feedback_mode="b0",
     ):
         # Fail synchronously if the host prohibits sockets. Viser binds on a worker.
         with socket.socket():
@@ -52,6 +53,7 @@ class ViserWebApp:
         self.session = session or WebSimSession(
             robot=robot, hand_id=hand_id, scene=scene, policy_yaml=policy_yaml,
             gaze_capability=gaze_capability, allow_cross_robot=allow_cross_robot,
+            feedback_mode=feedback_mode,
         )
         self._stop = threading.Event()
         self._view_lock = threading.RLock()
@@ -134,6 +136,8 @@ class ViserWebApp:
         self.banner = g.add_html("")
         with g.add_folder("Session Setup", expand_by_default=False):
             self.robot = g.add_dropdown("Robot", ROBOTS, initial_value=s.robot)
+            if s.feedback_mode != "b0":
+                g.add_markdown(f"**G1+ feedback** · {s.feedback_mode.upper()}")
             self.gaze_capability = g.add_dropdown(
                 "Gaze capability", GAZE_CAPABILITIES,
                 initial_value=s.gaze_capability if s.has_neck else "full",
@@ -596,6 +600,7 @@ class ViserWebApp:
             pd_source=self.session.body.pd_source,
             effort_source=self.session.body.effort_source,
             allow_cross_robot=self.session.body.allow_cross_robot,
+            feedback_mode=self.session.feedback_mode,
         )
         self.session.close()
         with self._view_lock:

@@ -54,6 +54,7 @@ def _snapshot(session):
         "scene_role": world.scene.role,
         "closed_chain": world.closed_chain,
         "neck_mode": world.neck_mode,
+        "feedback_mode": session.feedback_mode,
         "gaze_capability": session.gaze_capability,
         "neck_locked": session.body.neck_locked,
         "encoder_noise_std_rad": session.encoder_noise_std_rad,
@@ -111,6 +112,7 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
         scene=manifest["scene_id"],
         closed_chain=manifest["closed_chain"],
         neck_mode=manifest.get("neck_mode", "neutral_pd"),
+        feedback_mode=manifest.get("feedback_mode", "b0"),
         gaze_capability=(
             "full" if manifest.get("neck_mode") in ("sweep", "step") and not manifest.get("neck_locked")
             else manifest.get("gaze_capability", "full")
@@ -161,6 +163,7 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
                         False,
                         frame,
                         max_steps,
+                        ObsFrameO(*entry["judge_frame"]) if "judge_frame" in entry else None,
                     )
                 )
                 if result["status"] != entry["status"]:

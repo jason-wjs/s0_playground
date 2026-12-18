@@ -155,8 +155,10 @@ def _perturb(session, seed):
     limits = session.model.jnt_range[session.world.body_joint_ids]
     d.qpos[body.q] = np.clip(d.qpos[body.q] + np.radians(rng.uniform(-2, 2, len(body.q))), *limits.T)
     mj.mj_forward(session.model, d)
-    session.sparse5_meas = session._measure()
-    session.sparse5_ref = session.sparse5_meas.astype(np.float32)
+    session._update_measurements()
+    session.sparse5_ref = session._control_pose.astype(np.float32)
+    if session.feedback_mode == "b2":
+        session._anchor_judge(session._start().obs_frame, session._judge_frame())
     session.governor.reset(session.sparse5_ref, now_s=d.time)
 
 
@@ -207,8 +209,13 @@ def _resume(session, command, row):
         return
     actual = session._palms(session.sparse5_meas)
     target = np.array([traj.palm_target_pos_W[side][-1] for side in ("left", "right")])
+    pelvis_target = traj.sparse5_pos_W[-1, 0]
+    if session.feedback_mode == "b2":
+        # The same physical endpoint at tick 50, in the command's frozen frame.
+        target = session._judge_transform.O_to_world_point(target)
+        pelvis_target = session._judge_transform.O_to_world_point(pelvis_target)
     palm = float(np.linalg.norm(actual[2:4, :3] - target, axis=1).max() * 1000)
-    pelvis = float(np.linalg.norm(actual[0, :3] - traj.sparse5_pos_W[-1, 0]) * 1000)
+    pelvis = float(np.linalg.norm(actual[0, :3] - pelvis_target) * 1000)
     row.update(
         resume_1s_palm_err_mm=palm, resume_1s_pelvis_err_mm=pelvis, resume_1s_ok=palm <= 25 and pelvis <= 25
     )
@@ -258,7 +265,7 @@ def _run_case(session, scenario, path, condition, seed):
         if not row["rejected"] and not session.fell and _finite(session):
             # Every approach in this suite has a stationary base. Separate
             # the raw hold endpoint from transients during approach/resume.
-            shift = np.linalg.norm(session.sparse5_ref[0, :2] - initial_xy)
+            shift = np.linalg.norm(session.judge_reference(session.sparse5_ref)[0, :2] - initial_xy)
             row["com_hip_shift_mm"] = round(float(shift) * 1000, 4)
             wrists = session.sparse5_ref[2:4, :3] - session.sparse5_ref[1, :3]
             row["hw_037m_clip_mm"] = max(0.0, float(np.linalg.norm(wrists, axis=1).max()) - 0.37) * 1000
@@ -288,7 +295,7 @@ def _run_case(session, scenario, path, condition, seed):
 
 def _hold(session, probe, scenario, row):
     # sparse5_ref is upstream of governor.step. Never substitute its clipped output.
-    raw = session._palms(session.sparse5_ref)
+    raw = session._palms(session.judge_reference(session.sparse5_ref))
     poses = np.empty((scenario.ticks + 1, 6, 7))
     poses[0] = session.sparse5_meas
     qv = np.empty((scenario.ticks, len(session.body.v)))
@@ -332,13 +339,15 @@ def _worst(rows):
 
 
 def run_b_hold(policy_yaml, *, robot="unitree_g1", mode="fast", online_com_guard=False, skip_latency=False,
-               pd_source="policy", effort_source="policy", neck_mode="neutral_pd", allow_cross_robot=False):
+               pd_source="policy", effort_source="policy", neck_mode="neutral_pd", allow_cross_robot=False,
+               feedback_mode="b0"):
     policy_yaml = Path(policy_yaml).expanduser().resolve(strict=True)
     cases = scenarios(mode)
     seeds = range(3 if mode == "full" else 1)
     conditions = CONDITIONS if mode == "full" else ("dex3_1",)
     report = {
         "suite": "B-Hold",
+        "feedback_mode": feedback_mode,
         "git_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "policy_yaml": str(policy_yaml),
         "robot": robot,
@@ -352,7 +361,7 @@ def run_b_hold(policy_yaml, *, robot="unitree_g1", mode="fast", online_com_guard
         hand = "none" if condition == "none" else "dex3_1"
         with WebSimSession(robot=robot, policy_yaml=policy_yaml, hand_id=hand, paused=True,
                            pd_source=pd_source, effort_source=effort_source, neck_mode=neck_mode,
-                           allow_cross_robot=allow_cross_robot) as session:
+                           allow_cross_robot=allow_cross_robot, feedback_mode=feedback_mode) as session:
             report.update(session.body.metadata())
             if report.setdefault("policy_sha256", session.tracker_sha256) != session.tracker_sha256:
                 raise RuntimeError("Tracker changed during benchmark")
@@ -385,6 +394,7 @@ def main(argv=None):
     parser.add_argument("--policy-yaml", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("fast", "full"), default="fast")
+    parser.add_argument("--feedback-mode", choices=("b0", "b1", "b2"), default="b0")
     add_control_args(parser)
     parser.add_argument("--robot", choices=("unitree_g1", "unitree_g1_plus"), default="unitree_g1")
     parser.add_argument("--online-com-guard", action="store_true")
