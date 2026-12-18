@@ -988,7 +988,12 @@ class WebSimSession:
             if not self.paused or realtime:
                 deadline += DT
                 if not live or t + 1 < limit:
-                    self._cancel.wait(max(0, deadline - time.monotonic()))
+                    # As in idle, retain each physical sample but do not
+                    # compress subsequent ticks to repay a slow exposure.
+                    now = time.monotonic()
+                    if live:
+                        deadline = max(deadline, now)
+                    self._cancel.wait(max(0, deadline - now))
         count = len(self.frames) - start_tick
         errors = _errors(
             self._palms(self.judge_reference(self.sparse5_ref)),

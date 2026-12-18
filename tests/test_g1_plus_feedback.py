@@ -391,28 +391,41 @@ def test_live_camera_warms_before_start_without_issuing_an_observation(monkeypat
         assert s.observe()["observation_id"] == "obs_000001"
 
 
-def test_live_terminal_exposure_uses_the_final_control_interval(monkeypatch):
+@pytest.mark.parametrize("slow_view", [False, True])
+def test_live_exposures_never_add_a_terminal_interval_or_burst_after_a_stall(monkeypatch, slow_view):
     with _session() as s:
         def measure():
             clock = [10.0]
+            starts = []
+            tick = s._tick
+
+            def step(window):
+                starts.append(clock[0])
+                tick(window)
+
             def advance(seconds):
                 clock[0] += seconds
 
             def expose():
-                advance(0.012)
-                return {"exposure_sim_step": s._seq}
+                advance(0.075 if slow_view and len(starts) == 15 else 0.012)
+                return {"exposure_sim_step": s._seq, "observation_id": str(s._seq)}
 
             with monkeypatch.context() as patch:
                 patch.setattr("web.session.time", SimpleNamespace(monotonic=lambda: clock[0]))
                 patch.setattr(s, "paused", False)
                 patch.setattr(s._cancel, "wait", advance)
+                patch.setattr(s, "_tick", step)
                 patch.setattr(s, "_observe", expose)
-                receipt = s._execute({"gaze": {"pitch_deg": 2}}, None, "manual", True, False)
-                return receipt, clock[0], s._next_tick
+                command = {"duration_s": 0.6, "gaze": {"pitch_deg": 2}, "observe_at": [0.5]}
+                receipt = s._execute(command, None, "manual", True, False)
+                return receipt, clock[0], s._next_tick, starts
 
-        result, end, next_tick = s._call(measure)
+        result, end, next_tick, starts = s._call(measure)
         assert result["observation"]["exposure_sim_step"] == 25 + result["steps_executed"]
-        assert end == pytest.approx(10 + result["duration_s"])
+        assert len(starts) == result["steps_executed"] == 30
+        assert result["intermediate_observations"][0]["exposure_sim_step"] == 40
+        np.testing.assert_allclose(np.diff(starts[15:]), 0.020)
+        assert end == pytest.approx(10 + result["duration_s"] + (0.055 if slow_view else 0))
         assert next_tick == end
 
 
