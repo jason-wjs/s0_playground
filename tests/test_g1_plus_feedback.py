@@ -535,7 +535,17 @@ def test_measured_reach_executes_and_replays_but_cannot_follow_a_moved_object(tm
     assert replay_episode_headless(inline_path)["max_qpos_diff"] == 0.0
     commands = path / "commands.jsonl"
     entry = json.loads(commands.read_text().splitlines()[0])
+    # Changing the answer key or the claimed duration does not alter qpos.
+    commands.write_text(json.dumps({**entry, "judge_frame": [[1, 0, 0], 0]}))
+    with pytest.raises(ValueError, match="scoring frame"):
+        replay_episode_headless(path)
+    commands.write_text(json.dumps({**entry, "steps_executed": 1}))
+    with pytest.raises(ValueError, match="duration"):
+        replay_episode_headless(path)
     entry["command"]["hands"]["right"]["waypoints"][0]["pos"][2] += 0.1
     commands.write_text(json.dumps(entry) + "\n")
     with pytest.raises(ValueError, match="Measured command"):
+        replay_episode_headless(path)
+    np.savez(path / "trajectory.npz", qpos=[[float("nan")]], idle_ticks=[0])
+    with pytest.raises(ValueError, match="trajectory"):
         replay_episode_headless(path)

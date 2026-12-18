@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import numpy as np
 
-from s0_data.agent_synth.online import ObsFrameO, resolve_measured_waypoints
+from s0_data.agent_synth.online import ObsFrameO, resolve_measured_waypoints, se2_from_pelvis
 
 from .registry import ROOT
 
@@ -111,6 +111,8 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
     with np.load(folder / "trajectory.npz", allow_pickle=False) as z:
         recorded = z["qpos"]
         idle = z["idle_ticks"]
+    if recorded.ndim != 2 or not np.isfinite(recorded).all() or idle.shape != recorded.shape[:1]:
+        raise ValueError("Invalid recorded trajectory")
     commands = [json.loads(line) for line in (folder / "commands.jsonl").read_text().splitlines()]
     with WebSimSession(
         robot=manifest["robot"],
@@ -136,6 +138,9 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
             "tracker_yaml_sha256", s.yaml_sha256
         ):
             raise ValueError("Tracker checksum mismatch")
+        if recorded.shape[1] != s.model.nq:
+            raise ValueError("Recorded trajectory does not match the plant")
+        first_step, initial = s._seq, s.snapshot
 
         def advance(tick):
             missing = tick - len(s.frames)
@@ -166,6 +171,18 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
                             or any(not key.startswith(entry["observation_id"] + "/") for key in used)):
                         raise ValueError("Measured command replay mismatch")
                 frame = ObsFrameO(*entry["frame"])
+                judge = None
+                if s.feedback_mode == "b2":
+                    # The physical anchor affects the score but not the controls.
+                    # Rebuild it at exposure: a shifted anchor can replay identical qpos.
+                    tick = (entry["exposure_sim_step"] - first_step
+                            if "exposure_sim_step" in entry else entry["start_tick"])
+                    if not 0 <= tick <= len(s.frames):
+                        raise ValueError("Invalid exposure tick")
+                    exposure = s.frames[tick - 1] if tick else initial
+                    judge = se2_from_pelvis(exposure["sparse5_meas_pos"][0], exposure["sparse5_meas_quat"][0])
+                    if entry.get("judge_frame") != [judge.origin_w.tolist(), judge.yaw_w]:
+                        raise ValueError("Physical scoring frame mismatch at exposure")
                 max_steps = int(steps_executed) if entry["status"] == "cancelled" else None
                 result = s._call(
                     partial(
@@ -177,14 +194,19 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
                         False,
                         frame,
                         max_steps,
-                        ObsFrameO(*entry["judge_frame"]) if "judge_frame" in entry else None,
+                        judge,
                     )
                 )
                 if result["status"] != entry["status"]:
                     raise ValueError("Command replay status mismatch")
+                if result["steps_executed"] != steps_executed:
+                    raise ValueError("Command duration mismatch")
         s._call(lambda: advance(len(recorded)))
-        diff = max(
-            (float(np.max(abs(f["qpos"] - row))) for f, row in zip(s.frames, recorded, strict=True)),
-            default=0.0,
-        )
+        if not np.array_equal(idle, [f["idle_ticks"] for f in s.frames]):
+            raise ValueError("Idle ticks do not match the replay")
+        diff = 0.0
+        for f, row in zip(s.frames, recorded, strict=True):
+            if not np.isfinite(f["qpos"]).all():
+                raise ValueError("Non-finite qpos in replay")
+            diff = max(diff, float(np.max(abs(f["qpos"] - row))))
         return {**s.finish(), "max_qpos_diff": diff, "frames": len(s.frames)}
