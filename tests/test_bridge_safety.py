@@ -274,6 +274,30 @@ def test_p0_4_strict_mapper_and_policy_validation() -> None:
         assert "Non-finite" in str(exc)
 
 
+def test_governor_repeated_targets_follow_the_full_slew_recurrence():
+    gov = AgentCommandGovernor.from_robot_spec(get_robot_spec("unitree_g1_plus"))
+    rng = np.random.default_rng(507)
+    kp = np.zeros((6, 7), dtype=np.float32)
+    kp[:, 3] = 1.0
+    gov.reset(kp, now_s=0)
+    for i in range(16):
+        target = kp.copy()
+        target[:, :3] = rng.normal(0, 0.1, (6, 3))
+        target[:, 3:] = rng.normal(size=(6, 4))
+        window = np.repeat(target[None], gov.W + 1, axis=0)
+        if i % 2:
+            window[-1] = kp  # A late change after a long constant prefix.
+        for _ in range(3):
+            gov.ingest(Sparse5Frame(target, 0, i, future_keypoints=window), now_s=0)
+            expected = gov._raw_window.copy()
+            previous = gov._last_safe_frame
+            for k, item in enumerate(expected):
+                expected[k] = gov._rate_limit_pair(previous, item, gov.cfg.control_dt)
+                previous = expected[k]
+            expected = gov._clamp_arm_reach(expected)
+            np.testing.assert_array_equal(gov.step(None, now_s=0), expected)
+
+
 def test_p1_2_governor_no_phantom_drift_on_timeout_or_no_odom() -> None:
     spec = get_robot_spec("unitree_g1")
     gov = AgentCommandGovernor.from_robot_spec(spec, window_steps=10, drift_kp=1.0, drift_vmax=0.4, timeout_s=0.1)

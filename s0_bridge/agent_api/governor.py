@@ -183,8 +183,14 @@ class AgentCommandGovernor:
             win = self._raw_window.copy()
             if self.cfg.enable_rate_limit:
                 win[0] = self._rate_limit_pair(self._last_safe_frame, win[0], self.cfg.control_dt)
+                constant = self.W > 1 and np.all(win[2:] == win[1])
                 for k in range(1, self.W + 1):
                     win[k] = self._rate_limit_pair(win[k - 1], win[k], self.cfg.control_dt)
+                    # During a hold, an identical input and identical previous
+                    # output imply the same result for all remaining pairs.
+                    if constant and np.array_equal(win[k], win[k - 1]):
+                        win[k + 1:] = win[k]
+                        break
 
         if self.cfg.enable_reach_clamp:
             win = self._clamp_arm_reach(win)
