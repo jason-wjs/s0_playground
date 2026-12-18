@@ -1680,7 +1680,7 @@ def _synthesize_motion_pass(
     *,
     stretch_explicit_durations: bool = False,
     enable_com_balance: bool = False,
-    center_sidestep: bool = False,
+    center_steps: bool = False,
 ) -> tuple[
     np.ndarray,  # s5_pos_O (N, 6, 3)
     np.ndarray,  # s5_quat_O (N, 6, 4)
@@ -1711,13 +1711,16 @@ def _synthesize_motion_pass(
         pel_pos[:, :2] = pos_raw[:, 0, :2]
         pel_pos[0, :2] = start.sparse5_pos_O[0, :2]
 
-        if center_sidestep and prof.name == "unitree_g1_plus":
-            # Keep weight transfer for short steps. On longer side steps the
-            # G1 prior overshoots, especially with both hands out in front.
-            # Apply this before composing hand paths so O targets stay fixed.
-            dx, dy = np.abs(pel_pos[-1, :2] - pel_pos[0, :2])
-            if dy > max(dx, 0.4):
-                weight = 0.25 * min_jerk((dy - 0.4) / 0.4) * min_jerk((dy - dx) / nom.half_stance_y)
+        if center_steps and prof.name == "unitree_g1_plus":
+            # Reduce excess G1 sway on forward walks and long sidesteps.
+            # Preserve the full weight transfer for retreats and short shuffles.
+            # Blend before composing hand paths so explicit O targets stay fixed.
+            dx, dy = pel_pos[-1, :2] - pel_pos[0, :2]
+            lateral = min_jerk((abs(dy) - abs(dx)) / nom.half_stance_y)
+            slide = min_jerk((abs(dy) - 0.4) / 0.4)
+            forward = min_jerk(dx / (2 * nom.half_stance_y))
+            weight = 0.25 * (lateral * slide + (1 - lateral) * forward)
+            if weight:
                 ramp = min_jerk(np.minimum(times, motion_dur_s - times) / 0.25)
                 mid_y = pos_raw[:, 4:6, 1].mean(axis=1)
                 pel_pos[:, 1] += weight * ramp * (mid_y - pel_pos[:, 1])
@@ -2187,7 +2190,7 @@ def compile_command(
     auto_slow: bool | None = None,
     waist_pitch_bounds_deg: tuple[float, float] | None = None,
     enable_com_balance: bool = False,
-    center_sidestep: bool = False,
+    center_steps: bool = False,
 ) -> CompiledTrajectory:
     """Compile a high-level ``Sparse5Command`` from live ``OnlineStartState`` into a 50 Hz trajectory."""
     t_start = time.perf_counter()
@@ -2411,7 +2414,7 @@ def compile_command(
             steps,
             base_chunk_nat,
             enable_com_balance=enable_com_balance,
-            center_sidestep=center_sidestep,
+            center_steps=center_steps,
             stretch_explicit_durations=stretch_explicit_durations,
         )
         speeds, wrist_side_speeds, ankle_side_speeds = _measure_peak_speeds(s5_pos_O, s5_quat_O, cmd, fps)
@@ -2604,7 +2607,7 @@ class OnlineSparse5Compiler:
     auto_slow: bool = True
     waist_pitch_bounds_deg: tuple[float, float] | None = None
     enable_com_balance: bool = False
-    center_sidestep: bool = False
+    center_steps: bool = False
 
     def compile(
         self,
@@ -2634,7 +2637,7 @@ class OnlineSparse5Compiler:
             auto_slow=eff_auto,
             waist_pitch_bounds_deg=self.waist_pitch_bounds_deg,
             enable_com_balance=self.enable_com_balance,
-            center_sidestep=self.center_sidestep,
+            center_steps=self.center_steps,
         )
 
 

@@ -148,6 +148,33 @@ def test_b2_pause_stops_at_exposure_and_revokes_the_previous_observation(tmp_pat
     assert replay_episode_headless(path)["max_qpos_diff"] == 0.0
 
 
+def test_surprise_cancellation_lands_without_extra_steps_or_advancing_hand_targets(tmp_path):
+    with _session() as s:
+        command = {
+            "duration_s": 1.8, "base_move": {"target_xy": [0.42, 0]},
+            "gaze": {"yaw_deg": 60},
+            "hands": {"right": {
+                "frame": "O", "waypoints": [{"pos": [0.69, -0.2, 0.88]}],
+                "grip": "power", "grip_at": "end",
+            }},
+        }
+        plan = s.preview_command(command)
+        pos = plan["positions"]
+        peak = np.argmax(abs(pos[:, 4, 2] - pos[:, 5, 2]))
+        assert abs(pos[peak, 4, 2] - pos[peak, 5, 2]) > 0.03
+        receipt = s._call(lambda: s._execute(command, None, "manual", False, False, max_steps=peak + 1))
+        assert receipt["status"] == "cancelled"
+        assert receipt["steps_executed"] == peak + 1 == len(s.frames)
+        np.testing.assert_array_equal(s.frames[-1]["sparse5_ref_pos"], pos[peak])
+        np.testing.assert_array_equal(s.sparse5_ref[3, :3], pos[peak, 3])
+        assert s.sparse5_ref[4, 2] == s.sparse5_ref[5, 2]
+        for _ in range(40):
+            s._call(s._idle)
+        assert not s.fell and s.grip["right"] == "open"
+        path = s.save_episode(tmp_path / "cancelled")
+    assert replay_episode_headless(path)["max_qpos_diff"] == 0.0
+
+
 def _reach(pos, frame="O"):
     return {"duration_s": 1.4, "hands": {"right": {"frame": frame, "waypoints": [{"pos": pos}]}}}
 

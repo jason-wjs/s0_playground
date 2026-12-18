@@ -32,6 +32,7 @@ class GovernorConfig:
     enable_drift_feedback: bool = True
     enable_reach_clamp: bool = True
     enable_rate_limit: bool = True
+    walking_forward_kp: float | None = None
 
 
 class AgentCommandGovernor:
@@ -45,6 +46,7 @@ class AgentCommandGovernor:
         self._last_hold: float = 0.0
         self._last_q_hand: np.ndarray | None = None
         self._last_cmd_time_s: float | None = None
+        self._walk_weight = 0.0
         self.timed_out: bool = False
 
     @classmethod
@@ -82,6 +84,7 @@ class AgentCommandGovernor:
         return None if self._last_q_hand is None else self._last_q_hand.copy()
 
     def reset(self, initial_keypoints: np.ndarray, *, now_s: float | None = None) -> None:
+        self._walk_weight = 0.0
         kp = np.asarray(initial_keypoints, dtype=np.float32).reshape(6, 7).copy()
         kp[:, 3:7] = quat_normalize(kp[:, 3:7])
         self._last_safe_frame = kp
@@ -148,11 +151,23 @@ class AgentCommandGovernor:
         """
         p_ref_xy = win[0, 0, :2]
         p_sim_xy = np.asarray(sim_pelvis_xy, dtype=np.float32).reshape(2)
-        corr_vel = np.clip(
-            self.cfg.drift_kp * (p_ref_xy - p_sim_xy),
-            -self.cfg.drift_vmax,
-            self.cfg.drift_vmax,
-        ).astype(np.float32)
+        error = p_ref_xy - p_sim_xy
+        velocity = self.cfg.drift_kp * error
+        if self.cfg.walking_forward_kp is not None:
+            # Use planned foot travel, not the lateral pelvis sway. Fade the
+            # longitudinal correction back to the hold gain after touchdown.
+            step = win[-1, 4:, :2] - win[0, 4:, :2]
+            if (step ** 2).sum(axis=1).max() > 0.0005 ** 2:
+                self._walk_weight = 1.0
+            else:
+                self._walk_weight = max(0.0, self._walk_weight - self.cfg.control_dt / 0.3)
+            if self._walk_weight:
+                w, x, y, z = win[0, 0, 3:]
+                yaw = np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+                forward = np.array([np.cos(yaw), np.sin(yaw)], dtype=np.float32)
+                gain = self.cfg.walking_forward_kp - self.cfg.drift_kp
+                velocity += self._walk_weight * (gain * (error @ forward) * forward)
+        corr_vel = np.clip(velocity, -self.cfg.drift_vmax, self.cfg.drift_vmax).astype(np.float32)
         k_steps = np.arange(1, self.W + 1, dtype=np.float32)[:, None, None]  # (W, 1, 1)
         win[1:, :, :2] = win[1:, :, :2] + corr_vel[None, None, :] * (k_steps * self.cfg.control_dt)
         return win
@@ -176,6 +191,7 @@ class AgentCommandGovernor:
         if self._last_cmd_time_s is None or (now - self._last_cmd_time_s) > self.cfg.timeout_s:
             # Safe hold-on-timeout: freeze at last safe pose
             self.timed_out = True
+            self._walk_weight = 0.0
             win = np.repeat(self._last_safe_frame[None, :, :], self.W + 1, axis=0)
         else:
             self.timed_out = False

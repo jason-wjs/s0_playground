@@ -28,6 +28,7 @@ from s0_bridge.agent_api.governor import AgentCommandGovernor, GovernorConfig
 from s0_bridge.agent_api.odometry import G1Odometry
 from s0_bridge.agent_api.schema import Sparse5Frame
 from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig, Sparse5RuntimePolicy
+from s0_data.agent_synth.core.geometry import quat_from_yaw
 from s0_data.agent_synth.online import (
     CommandRejectedError,
     ObsFrameO,
@@ -217,7 +218,7 @@ class WebSimSession:
         low, high = np.degrees(self.model.joint("waist_pitch_joint").range)
         self.compiler = OnlineSparse5Compiler(
             waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high))),
-            center_sidestep=feedback_mode == "b2",
+            center_steps=feedback_mode == "b2",
         )
         self.grip_modes = () if self.world.hand_id == "none" else ("open", "closed", "power", "pinch")
         self.governor = AgentCommandGovernor(
@@ -225,6 +226,7 @@ class WebSimSession:
                 window_steps=self.window,
                 drift_kp=0.5,
                 drift_vmax=0.25,
+                walking_forward_kp=3.0 if feedback_mode == "b2" else None,
                 arm_reach_m=0.72 * self.spec.morphology.height_m / 1.29,
                 max_lin_vel_mps=2.5,
                 max_ang_vel_radps=8.0,
@@ -466,6 +468,28 @@ class WebSimSession:
 
     def _hold(self):
         return np.repeat(self.sparse5_ref[None], self.window + 1, axis=0)
+
+    def _hold_cancelled_step(self, command):
+        """Choose a supported idle target from the last command actually sent.
+
+        A surprise stop has no braking horizon. Lower the swing foot in place
+        and reduce the pelvis offset over the new support. Let the regular
+        governor limit the transition, without advancing time or the grip plan.
+        """
+        ref = self.sparse5_ref.copy()
+        feet = ref[4:]
+        shift = 0.5 * (feet[:, :2].mean(axis=0) - ref[0, :2])
+        ref[:2, :2] += shift
+        for idx, side in enumerate(SIDES, 2):
+            hand = command.get("hands", {}).get(side, {})
+            if not hand.get("waypoints") or hand.get("frame", "O") != "O":
+                ref[idx, :2] += shift
+        high = feet[np.argmax(feet[:, 2])]
+        floor = feet[:, 2].min()
+        if high[2] > floor + 0.001:
+            high[2] = floor
+            high[3:] = quat_from_yaw(yaw_from_quat_wxyz(high[3:]))
+        self.sparse5_ref = ref
 
     def _idle(self):
         if self._idle_start is None:
@@ -860,6 +884,12 @@ class WebSimSession:
             entry["intermediate_observation_ids"] = [obs["observation_id"] for obs in intermediate]
         if self.feedback_mode == "b2":
             result["planned_steps"] = entry["planned_steps"]
+            if status == "cancelled" and count:
+                if traj.notes["num_footsteps"]:
+                    self._hold_cancelled_step(command)
+                if self.gaze_capability != "locked":
+                    self._gaze.hold(self.data.qpos[self.body.aux_q])
+                    self._gaze_mode = "angles"
             if paused_for_replan:
                 result["stop_reason"] = "observe_at"
         if paused_for_replan:

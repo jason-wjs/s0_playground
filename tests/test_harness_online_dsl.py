@@ -589,7 +589,7 @@ def test_g1_plus_sidestep_retains_footprints_and_both_hand_frames(dy):
         },
     }
     original = compile_command(start, cmd)
-    centered = compile_command(start, cmd, center_sidestep=True)
+    centered = compile_command(start, cmd, center_steps=True)
     old, new = original.sparse5_pos_W, centered.sparse5_pos_W
     assert old.shape == new.shape and np.max(abs(old[:, 0] - new[:, 0])) > .01
     np.testing.assert_array_equal(old[[0, -1]], new[[0, -1]])
@@ -600,13 +600,23 @@ def test_g1_plus_sidestep_retains_footprints_and_both_hand_frames(dy):
     _assert_trajectory_invariants(centered, start)
 
 
-def test_short_and_forward_steps_retain_the_original_sway():
+def test_short_sidestep_and_retreat_retain_the_original_sway():
     start = OnlineStartState.from_nominal("unitree_g1_plus")
-    for xy in ([0, 0.28], [0.72, -0.12]):
+    for xy in ([0, 0.28], [-0.22, 0], [0, 0]):
         cmd = {"duration_s": 2.5, "base_move": {"target_xy": xy}}
         old = compile_command(start, cmd)
-        new = compile_command(start, cmd, center_sidestep=True)
+        new = compile_command(start, cmd, center_steps=True)
         np.testing.assert_array_equal(old.sparse5_pos_W, new.sparse5_pos_W)
+
+
+def test_step_centering_on_a_turn_keeps_footprints_and_endpoints():
+    start = OnlineStartState.from_nominal("unitree_g1_plus", yaw_w=1.1)
+    cmd = {"duration_s": 2.5, "base_move": {"target_xy": [0.72, -0.12], "turn_deg": 30}}
+    old = compile_command(start, cmd).sparse5_pos_O
+    new = compile_command(start, cmd, center_steps=True).sparse5_pos_O
+    assert np.max(np.abs(old[:, 0, 1] - new[:, 0, 1])) > 0.01
+    np.testing.assert_array_equal(old[:, 4:], new[:, 4:])
+    np.testing.assert_array_equal(old[[0, -1]], new[[0, -1]])
 
 
 def test_control_intervals_cut_swing_without_advancing_a_grip_or_editing_the_plan():

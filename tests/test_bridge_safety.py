@@ -12,7 +12,7 @@ import numpy as np
 import yaml
 
 from s0_assets.registry import get_robot_spec
-from s0_bridge.agent_api.governor import AgentCommandGovernor
+from s0_bridge.agent_api.governor import AgentCommandGovernor, GovernorConfig
 from s0_bridge.agent_api.schema import Sparse5Frame
 from s0_bridge.runtime.joint_mapper import JointMapper
 from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig, Sparse5RuntimePolicy
@@ -296,6 +296,24 @@ def test_governor_repeated_targets_follow_the_full_slew_recurrence():
                 previous = expected[k]
             expected = gov._clamp_arm_reach(expected)
             np.testing.assert_array_equal(gov.step(None, now_s=0), expected)
+
+
+def test_walking_correction_tracks_heading_and_decays_at_rest():
+    gov = AgentCommandGovernor(GovernorConfig(drift_kp=0.5, walking_forward_kp=3.0))
+    kp = np.zeros((6, 7), np.float32)
+    kp[:, (3, 6)] = np.sqrt(0.5)  # facing +Y
+    gov.reset(kp, now_s=0.0)
+    win = np.repeat(kp[None], gov.W + 1, axis=0)
+    win[-1, 4, 1] = 0.01
+    gov.ingest(Sparse5Frame(kp, 0, 1, future_keypoints=win), now_s=0.0)
+    walk = gov.step(np.array([-0.04, -0.04]), now_s=0)
+    np.testing.assert_allclose(walk[0], kp, atol=1e-6)
+    np.testing.assert_allclose(walk[-1, 0, :2], [0.004, 0.024], atol=1e-6)
+    for i in range(1, 17):
+        gov.ingest(Sparse5Frame(kp, 0.02 * i, 1 + i), now_s=0.02 * i)
+        hold = gov.step(np.array([-0.04, -0.04]), now_s=0.02 * i)
+    np.testing.assert_allclose(hold[-1, 0, :2], [0.004, 0.004], atol=1e-6)
+    np.testing.assert_allclose(gov.step(None, now_s=0.33)[-1], kp, atol=1e-6)
 
 
 def test_p1_2_governor_no_phantom_drift_on_timeout_or_no_odom() -> None:
