@@ -627,6 +627,11 @@ def build_codex_system_prompt(
             "Call `robot_observe` first. Use the fresh observation returned by each execute. "
             "Use `robot_perceive` or `robot_perceive_region` when you need to inspect the geometry first."
         )
+        if gaze_capability in ("target", "stabilize", "full"):
+            camera_tip += (
+                " gaze.target_O also accepts the same pixel or measurement reference as a hand waypoint. "
+                "Use offset_O=[0,0,0] to look at the surface while reaching near it."
+            )
         if gaze_capability in ("stabilize", "full"):
             camera_tip += (
                 " During a walk or crouch, pair target_O with stabilize=true to keep the point in view. "

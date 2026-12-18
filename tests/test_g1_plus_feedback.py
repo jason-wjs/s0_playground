@@ -455,6 +455,9 @@ def test_measured_waypoints_require_current_public_points_and_a_fixed_frame():
     assert '"grip_at"' not in json.dumps(tools_for_gaze("full", measurement_refs=True, grip_modes=()))
     assert "norm_xy" in json.dumps(tools)
     assert "measurement_id" not in json.dumps(tools_for_gaze("full"))
+    execute = next(t for t in tools if t["name"] == "robot_execute")
+    command = execute["inputSchema"]["properties"]["command"]["properties"]
+    assert "norm_xy" in json.dumps(command["gaze"]["properties"]["target_O"])
     prompt = build_codex_system_prompt("Reach", 2, measurement_refs=True)
     assert "norm_xy" in prompt and "then `robot_perceive`" not in prompt
     assert "cmd-vs-measured" not in json.dumps(tools)
@@ -473,9 +476,19 @@ def test_measured_waypoints_require_current_public_points_and_a_fixed_frame():
     )
     assert expansion == numeric
     assert resolve_measured_waypoints(request, samples, observation_id="o1")[0] == numeric
+    # One exposure, two distinct offsets, only one depth read.
+    readings = []
+    shared = {**request, "gaze": {"target_O": dict(pixel, offset_O=[0, 0, 0]), "stabilize": True}}
+    both, used = resolve_measured_waypoints(
+        shared, {}, observation_id="o1", measure=lambda xy: readings.append(xy) or points["p"],
+    )
+    assert readings == [[450, 560]] and used == samples
+    assert both == {**numeric, "gaze": {"target_O": points["p"], "stabilize": True}}
+    assert resolve_measured_waypoints({"gaze": shared["gaze"]}, samples, observation_id="o1")[0]["gaze"] == both["gaze"]
     with pytest.raises(CommandRejectedError):
         resolve_measured_waypoints(request, samples, observation_id="o2")
     for bad in (
+        {"gaze": {"target_O": dict(pixel, offset_O=[0, 0])}},
         _reach(ref, "pelvis"), _reach(dict(ref, measurement_id="other")),
         _reach(dict(ref, norm_xy=[450, 560])), _reach(dict(pixel, norm_xy=[False, 2])),
         _reach(dict(pixel, norm_xy=[450, 1001])), _reach(dict(pixel, norm_xy=[1, np.nan])),
@@ -496,7 +509,9 @@ def test_measured_reach_executes_and_replays_but_cannot_follow_a_moved_object(tm
             xy = [1000 * np.median(x) / (r.shape[1] - 1), 1000 * np.median(y) / (r.shape[0] - 1)]
             oid = obs["observation_id"]
             point = s.perceive([xy], oid)["points"][0]
-            return oid, _reach({"measurement_id": point["measurement_id"], "offset_O": [-0.09, 0.0, 0.06]}), xy
+            target = {"measurement_id": point["measurement_id"], "offset_O": [0, 0, 0]}
+            reach = _reach(dict(target, offset_O=[-0.09, 0.0, 0.06]))
+            return oid, {**reach, "gaze": {"target_O": target, "stabilize": True}}, xy
 
         oid, request, xy = public_point()
         s._call(lambda: [s._idle() for _ in range(15)])
@@ -516,6 +531,7 @@ def test_measured_reach_executes_and_replays_but_cannot_follow_a_moved_object(tm
         broker = RobotBroker(s, tmp_path / "inline-log")
         oid = broker.handle_request("observe")["observation_id"]
         inline = _reach({"norm_xy": list(map(float, xy)), "offset_O": [-0.09, 0.0, 0.06]})
+        inline["gaze"] = {"target_O": {"norm_xy": list(map(float, xy)), "offset_O": [0, 0, 0]}, "stabilize": True}
         s._call(lambda: [s._idle() for _ in range(15)])
         receipt = broker.handle_request("execute", {"command": inline, "observation_id": oid})
         assert receipt["status"] == "ok"

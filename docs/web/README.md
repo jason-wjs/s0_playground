@@ -69,7 +69,7 @@ B2 enables the online balance adjustment for stationary reaches. For two simulta
 {"pelvis_z": 0.75, "duration_s": 1.4, "hands": {"right": {"frame": "pelvis", "grip": "power"}}}
 ```
 
-**Shorter reaches.** With B1 or B2, use a point from the latest `robot_perceive` result or supply the normalized pixel directly. For example, replace the position of a hand waypoint in frame O with one of the following objects.
+**Shared hand and gaze targets.** With B1 or B2, use a point from the latest `robot_perceive` result or supply the normalized pixel directly. Either object below can replace an O-frame hand waypoint's `pos` or a spatial `gaze.target_O`.
 
 ```json
 {"measurement_id": "ID_FROM_THE_LATEST_VIEW", "offset_O": [-0.09, 0, 0.06]}
@@ -78,7 +78,9 @@ B2 enables the online balance adjustment for stationary reaches. For two simulta
 {"norm_xy": [510, 620], "offset_O": [-0.09, 0, 0.06]}
 ```
 
-Pixels use a 0–1000 scale. Offsets are in metres along O axes. A pixel measures a visible surface, which can differ from the object's centre. An updated depth check can reject a changed surface during a wait. It cannot distinguish objects at the same depth. Reobserve after a stale point. Use numerical waypoints when exchanging traces with a harness that has no point references.
+Pixels use a 0–1000 scale. Offsets are in metres along O axes. To look at a surface while reaching near it, reuse the pixel for both targets with `offset_O: [0, 0, 0]` for the gaze. This samples one depth in one image. With `stabilize: true` the neck tracks that location during the command. It does not follow a moving object.
+
+A visible surface can differ from the object's centre. An updated depth check can reject a changed surface during a wait. It cannot distinguish objects at the same depth. Reobserve after a stale point. Use the recorded numeric command when exchanging traces with a harness that has no point references.
 
 **Time and interrupts.** In B2, `duration_s` plus `wait_s` counts 20 ms intervals after the initial pose. Check `planned_steps` for stretching. Give body commands 0.4–8 s. A gaze-only request can take 0.1–10 s. A short request samples the moving neck and does not guarantee it has reached its target.
 

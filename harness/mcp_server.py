@@ -427,9 +427,10 @@ def tools_for_gaze(gaze_capability="locked", *, measurement_refs=False, grip_mod
         "minProperties": 1,
     }
     if gaze_capability != "angle":
-        gaze["properties"]["target_O"] = {
+        point = {
             "type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
         }
+        gaze["properties"]["target_O"] = {"oneOf": [point, reference]} if measurement_refs else point
         # A spatial target and direct angles are mutually exclusive.
         gaze["oneOf"] = [
             {"anyOf": [{"required": [key]} for key in angles]},

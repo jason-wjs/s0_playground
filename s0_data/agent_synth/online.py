@@ -113,50 +113,60 @@ def resolve_measured_waypoints(
     command: dict, points_O: dict, *, observation_id: str | None = None,
     measure: Callable[[list[float]], list[float]] | None = None,
 ) -> tuple[dict, dict]:
-    """Resolve hand targets from a single public RGB-D exposure.
+    """Resolve hand and gaze targets from a single public RGB-D exposure.
 
     Direct pixels use the same unprojection as robot_perceive. Replay supplies
     the recorded samples without a camera. Numeric commands pass through intact.
     """
-    hands = command.get("hands") if isinstance(command, dict) else None
-    if not isinstance(hands, dict):
+    if not isinstance(command, dict):
         return command, {}
     resolved, used = command, {}
-    for side, hand in hands.items():
-        waypoints = hand.get("waypoints") if isinstance(hand, dict) else None
-        if not isinstance(waypoints, list):
-            continue  # Invalid numeric commands are diagnosed by the DSL parser.
-        for i, wp in enumerate(waypoints):
-            ref = wp.get("pos") if isinstance(wp, dict) else None
-            if not isinstance(ref, dict):
-                continue
-            if hand.get("frame", "O") != "O" or set(ref) not in (
-                {"measurement_id", "offset_O"}, {"norm_xy", "offset_O"},
-            ):
-                raise CommandRejectedError("INVALID_SCHEMA", "Use one measurement_id or norm_xy and offset_O in O.")
-            offset = ref["offset_O"]
-            if not (isinstance(offset, list) and len(offset) == 3
-                    and all(type(x) in (int, float) and math.isfinite(x) for x in offset)):
-                raise CommandRejectedError("INVALID_SCHEMA", "offset_O must contain three finite metres.")
-            if "norm_xy" in ref:
-                xy = ref["norm_xy"]
-                if not (isinstance(xy, list) and len(xy) == 2
-                        and all(type(x) in (int, float) and 0 <= x <= 1000 for x in xy)):
-                    raise CommandRejectedError("INVALID_SCHEMA", "Expected norm_xy in [0,1000].")
-                if not observation_id:
-                    raise CommandRejectedError("STALE_MEASUREMENT", "Select a point in the latest observation.")
-                key = f"{observation_id}/xy:{float(xy[0])},{float(xy[1])}"
-                if measure is not None and key not in used:
-                    used[key] = measure(xy)
-            else:
-                key = ref["measurement_id"]
-            if not isinstance(key, str) or (key not in points_O and key not in used):
-                raise CommandRejectedError("STALE_MEASUREMENT", "Measure the point again in the latest view.")
-            if resolved is command:
-                resolved = deepcopy(command)
-            point = _ensure_finite_vec(used.get(key, points_O.get(key)), 3, "pos_O")
-            used[key] = point.tolist()
-            resolved["hands"][side]["waypoints"][i]["pos"] = (point + offset).tolist()
+
+    def target(ref, frame="O"):
+        if frame != "O" or set(ref) not in (
+            {"measurement_id", "offset_O"}, {"norm_xy", "offset_O"},
+        ):
+            raise CommandRejectedError("INVALID_SCHEMA", "Use one measurement_id or norm_xy and offset_O in O.")
+        offset = ref["offset_O"]
+        if not (isinstance(offset, list) and len(offset) == 3
+                and all(type(x) in (int, float) and math.isfinite(x) for x in offset)):
+            raise CommandRejectedError("INVALID_SCHEMA", "offset_O must contain three finite metres.")
+        if "norm_xy" in ref:
+            xy = ref["norm_xy"]
+            if not (isinstance(xy, list) and len(xy) == 2
+                    and all(type(x) in (int, float) and 0 <= x <= 1000 for x in xy)):
+                raise CommandRejectedError("INVALID_SCHEMA", "Expected norm_xy in [0,1000].")
+            if not observation_id:
+                raise CommandRejectedError("STALE_MEASUREMENT", "Select a point in the latest observation.")
+            key = f"{observation_id}/xy:{float(xy[0])},{float(xy[1])}"
+            if measure is not None and key not in used:
+                used[key] = measure(xy)
+        else:
+            key = ref["measurement_id"]
+        if not isinstance(key, str) or (key not in points_O and key not in used):
+            raise CommandRejectedError("STALE_MEASUREMENT", "Measure the point again in the latest view.")
+        point = _ensure_finite_vec(used.get(key, points_O.get(key)), 3, "pos_O")
+        used[key] = point.tolist()
+        return (point + offset).tolist()
+
+    gaze = command.get("gaze")
+    if isinstance(gaze, dict) and isinstance(gaze.get("target_O"), dict):
+        resolved = deepcopy(command)
+        resolved["gaze"]["target_O"] = target(gaze["target_O"])
+
+    hands = command.get("hands")
+    if isinstance(hands, dict):
+        for side, hand in hands.items():
+            waypoints = hand.get("waypoints") if isinstance(hand, dict) else None
+            if not isinstance(waypoints, list):
+                continue  # Invalid numeric commands are diagnosed by the DSL parser.
+            for i, wp in enumerate(waypoints):
+                ref = wp.get("pos") if isinstance(wp, dict) else None
+                if not isinstance(ref, dict):
+                    continue
+                if resolved is command:
+                    resolved = deepcopy(command)
+                resolved["hands"][side]["waypoints"][i]["pos"] = target(ref, hand.get("frame", "O"))
     return resolved, used
 
 
