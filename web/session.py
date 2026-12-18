@@ -284,6 +284,8 @@ class WebSimSession:
         # Use the same virtual grasp centers as the G1 B1 command set. No added mass.
         self.hand_spec = None
         self.dex3_pocket = self.world.hand_id == "dex3_1" and not self.world.legacy_dex3
+        if self.dex3_pocket and self.odometry is not None:
+            self.grip_modes += ("lateral",)
         if self.dex3_pocket or (self.world.hand_id == "none" and self.robot in ("unitree_g1", "unitree_g1_plus")):
             from harness.env_adapter import DEX3_GRASP_POCKET_IN_WRIST
 
@@ -335,7 +337,7 @@ class WebSimSession:
     def _owner(self):
         deadline = time.monotonic() + DT
         try:
-            while True:
+            while not self._closed.is_set():
                 now = time.monotonic()
                 overdue = not self.paused and not self.fell and now >= deadline
                 if overdue:
@@ -556,11 +558,11 @@ class WebSimSession:
 
         # Project measured finger closure onto the requested preset, as in the B1 hold gate.
         for side, mode in self.grip.items():
-            if self.world.hand_id == "none" or mode not in ("closed", "power", "pinch"):
+            if self.world.hand_id == "none" or mode == "open":
                 continue
             if self._seq - self._grip_change[side] < 25:
                 continue
-            preset = {"closed": "close", "power": "power_grasp", "pinch": "pinch"}[mode]
+            preset = {"closed": "close", "power": "power_grasp"}.get(mode, mode)
             target = self.world.hand_controller.hand.presets[preset][side]
             angles = np.array([self.data.joint(self._prefix + name).qpos[0] for name in target])
             desired = np.array(list(target.values()))
@@ -576,7 +578,7 @@ class WebSimSession:
         """Operator-only tactile warning. A loss of contact does not prove a drop."""
         for index, side in enumerate(SIDES):
             history = self._touch_history[side]
-            if self.grip[side] not in ("closed", "power", "pinch"):
+            if self.grip[side] == "open":
                 history.clear()
                 continue
             force = self.world.hand_controller.get_finger_contact_force(
@@ -613,6 +615,13 @@ class WebSimSession:
         if self.gaze_capability != "locked":
             b.aux_target[:] = self._gaze.step(DT)
         sat = b.step(d, target, self.grip, odometry=self.odometry)
+        if self.feedback_mode == "b2":
+            # The simulator can auto-reset on invalid dynamics. Reject that
+            # rollout before sampling encoders. A solver fault is neither a
+            # fall label for the agent nor a valid reset for dead reckoning.
+            if np.any(d.warning.number[mj.mjtWarning.mjWARN_BADQPOS:mj.mjtWarning.mjWARN_BADCTRL + 1]):
+                self._closed.set()
+                raise FloatingPointError("Invalid MuJoCo state or control during B2 rollout")
         self._update_measurements()
         root = self._control_pose[0]
         if self.feedback_mode == "b2":
@@ -620,12 +629,11 @@ class WebSimSession:
             finite = np.isfinite(self._control_pose).all()
         else:
             upright = d.xmat[self.bids[0], 8]
-            finite = np.isfinite(d.qpos).all()
+            finite = np.isfinite(d.qpos).all() and not d.warning.number[mj.mjtWarning.mjWARN_BADQACC]
         self.fell |= bool(
             root[2] < 0.45 * self.spec.morphology.standing_pelvis_z_m
             or upright < 0.5
             or not finite
-            or d.warning.number[mj.mjtWarning.mjWARN_BADQACC]
         )
         if settle:
             return

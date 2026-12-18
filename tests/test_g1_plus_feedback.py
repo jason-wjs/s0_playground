@@ -158,6 +158,37 @@ def test_b2_telemetry_cannot_move_the_robot(monkeypatch, tmp_path):
     assert replay_episode_headless(path)["max_qpos_diff"] == 0.0
 
 
+def test_invalid_dynamics_aborts_instead_of_returning_a_fall():
+    with _session() as s:
+        s.data.warning.number[mj.mjtWarning.mjWARN_BADQACC] = 1
+        with pytest.raises(FloatingPointError, match="MuJoCo"):
+            s.execute({"duration_s": 0.6}, observe=False)
+        assert not s.fell and not s.frames
+        with pytest.raises(RuntimeError, match="closed"):
+            s.observe()
+
+
+def test_native_dex3_order_and_grip_after_idle():
+    from harness.env_adapter import DEX3_JOINT_SUFFIXES, get_dex3_preset
+
+    with _session() as s:
+        assert s.grip_modes == ("open", "closed", "power", "pinch", "lateral")
+        modes = {"left": "pinch", "right": "lateral"}
+        command = {"duration_s": 0.6, "hands": {side: {"grip": mode, "grip_at": "start"}
+                                               for side, mode in modes.items()}}
+        assert s.execute(command, observe=False)["status"] == "ok"
+        s._call(lambda: [s._idle() for _ in range(10)])
+        hands = s.observe()["hands"]
+        for side, mode in modes.items():
+            names = [f"{side}_hand_{suffix}_joint" for suffix in DEX3_JOINT_SUFFIXES]
+            actual = np.array([s.data.joint(n).qpos[0] for n in names])
+            assert hands[side]["grip"] == mode
+            np.testing.assert_array_equal(hands[side]["finger_q_rad"], actual.round(4))
+            preset = s.world.hand_controller.hand.presets[mode][side]
+            np.testing.assert_allclose([preset[n] for n in names], get_dex3_preset(mode, side))
+        assert abs(hands["left"]["finger_q_rad"][3] - hands["left"]["finger_q_rad"][5]) > 0.4
+
+
 def test_b2_pause_stops_at_exposure_and_revokes_the_previous_observation(tmp_path):
     with _session() as s:
         obs = s.observe()

@@ -53,6 +53,8 @@ The mode stays fixed when reloading a world. B1 and B2 require G1+ with a native
 
 **Coordinate frame.** Each observation defines a local frame O on the floor below the pelvis, with X forward, Y left and Z up. Every point in a command refers to that exposure. The estimator starts upright, integrates the pelvis gyro and infers translation from near-ground sole points. It assumes continuous support on a level surface. Common foot slip, slopes and gyro bias can move the estimate. Refresh the view after travel. The simulation judge separately fixes the physical goal at exposure and never recentres it at arrival.
 
+G1+ Dex3 in B1 and B2 supports `open`, `closed`, `power`, `pinch` and `lateral`. The seven values in `finger_q_rad` follow the native harness order, with three thumb joints, two index joints and two middle joints. Finger closure reports encoder motion relative to the requested preset. Check the image for contact or object retention. Web's `closed` is a moderate wrap. Use `power` to request full closure on both Web and HRD.
+
 **Shorter reaches.** With B1 or B2, use a point from the latest `robot_perceive` result or supply the normalized pixel directly. For example, replace the position of a hand waypoint in frame O with one of the following objects.
 
 ```json

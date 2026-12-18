@@ -227,6 +227,17 @@ class HandController:
         self.hand = load_hand_manifest(hand_id)
         self.smooth_grip = hand_id == "dex3_1" and not legacy_dex3
         if self.smooth_grip:
+            from harness.env_adapter import DEX3_JOINT_SUFFIXES, DEX3_PRESETS
+
+            # Mounted XML places the middle finger before the index finger.
+            # Only permute public readings, never the motor or PD arrays.
+            self._public_order = {}
+            self.hand.presets["lateral"] = {}
+            for side in _SIDES:
+                names = attach_meta[f"{side}_joint_names"]
+                public = [f"{side}_hand_{suffix}_joint" for suffix in DEX3_JOINT_SUFFIXES]
+                self._public_order[side] = [names.index(name) for name in public]
+                self.hand.presets["lateral"][side] = dict(zip(public, DEX3_PRESETS["lateral"][side], strict=True))
             # A normal closure need not drive both fingers to the power grasp limit.
             for angles in self.hand.presets["close"].values():
                 for name, angle in angles.items():
@@ -284,8 +295,9 @@ class HandController:
         q = data.qpos[self._q[self._slices[side]]]
         target = self._targets[side][self._preset(side, grip)]
         closure = 0.0 if grip == "open" else float(q @ target / max(target @ target, 1e-6))
+        reported = q[self._public_order[side]] if self.smooth_grip else q
         return {
-            "finger_q_rad": q.round(4).tolist(),
+            "finger_q_rad": reported.round(4).tolist(),
             "finger_closure": round(closure, 4),
             "finger_tracking_err_rad": round(float(np.mean(np.abs(q - target))), 4),
         }
