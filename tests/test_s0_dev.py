@@ -1058,6 +1058,9 @@ def test_b_hold_invalid_exit_or_artifact_is_insufficient(hold_run):
     rejected()
     for change in (
         {"suite": "other"},
+        {"feedback_mode": "unknown"},
+        {"feedback_mode": "b2"},  # this legacy G1 fixture has no neck encoders
+        {"online_com_guard": "false"},
         {"cases": []},
         {"cases": report["cases"][:-1], "passed_count": report["passed_count"] - 1},
         {"latency_skipped": True},

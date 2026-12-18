@@ -257,6 +257,10 @@ def _b_hold(job, report, mode, parent, expected_checkpoints=None):
     _require(report["robot"] == job.robot and job.robot in ("unitree_g1", "unitree_g1_plus") and not job.closed_chain, "Wrong B-Hold robot")
     suite_mode = report["mode"]
     _require(suite_mode in ("fast", "full") and (mode != "final" or suite_mode == "full"), "Wrong B-Hold mode")
+    # Reports predating sensor-only control always used simulator feedback.
+    feedback = report.get("feedback_mode", "b0")
+    _require(feedback in ("b0", "b1", "b2"), "Unknown B-Hold feedback mode")
+    _require(type(report.get("online_com_guard")) is bool, "Invalid B-Hold CoM guard")
     policy = Path(report["policy_yaml"]).resolve()
     _require((str(policy) == job.parent_policy["yaml_path"]) == parent, "Wrong B-Hold policy")
     if expected_checkpoints is not None:
@@ -316,7 +320,10 @@ def _b_hold(job, report, mode, parent, expected_checkpoints=None):
         if values:
             metrics["b_hold_" + key] = max(values)
     control_id = _control_identity(job, report)
-    return (suite_mode, report["online_com_guard"], sorted(ids), control_id), metrics, expected_all
+    if feedback != "b0":
+        _require(job.robot == "unitree_g1_plus" and control_id[2] != "locked"
+                 and not report.get("cross_robot_eval"), "B1/B2 require native G1+ and neck encoders")
+    return (suite_mode, feedback, report["online_com_guard"], sorted(ids), control_id), metrics, expected_all
 
 
 def baseline_metrics(job: DevJob, directory: Path) -> dict:
