@@ -152,7 +152,9 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
                 s.apply_push(**entry["command"])
             else:
                 if "requested_command" in entry:
-                    numeric, used = resolve_measured_waypoints(entry["requested_command"], entry["points_O"])
+                    numeric, used = resolve_measured_waypoints(
+                        entry["requested_command"], entry["points_O"], observation_id=entry["observation_id"]
+                    )
                     if (numeric != entry["command"] or used != entry["points_O"]
                             or any(not key.startswith(entry["observation_id"] + "/") for key in used)):
                         raise ValueError("Measured command replay mismatch")

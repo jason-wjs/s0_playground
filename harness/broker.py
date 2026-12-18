@@ -616,8 +616,10 @@ def build_codex_system_prompt(
             )
     if measurement_refs:
         camera_tip += (
-            ' In frame O, a hand waypoint may use "pos":{"measurement_id":"<ID from robot_perceive>",'
-            '"offset_O":[0,0,0.05]} for a target 5 cm above the measured surface. '
+            ' In frame O, when a surface is clearly visible, use "pos":{"norm_xy":[500,500],'
+            '"offset_O":[0,0,0.05]} to reach 5 cm above its measured depth in one call. '
+            'Replace the example pixel with your [x,y] in 0–1000 or use "measurement_id" from robot_perceive '
+            'in place of "norm_xy". Avoid background and edges. '
             'Use the latest observation only. Reobserve and remeasure if the target moves or a reference expires. '
             'Use finger errors and the next image to check a grasp. Actual contact is unknown.'
         )

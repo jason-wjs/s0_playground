@@ -134,6 +134,7 @@ def _reach(pos, frame="O"):
 def test_measured_waypoints_require_current_public_points_and_a_fixed_frame():
     tools = tools_for_gaze("full", measurement_refs=True)
     assert len(tools) == 5 and "measurement_id" in json.dumps(tools)
+    assert "norm_xy" in json.dumps(tools)
     assert "measurement_id" not in json.dumps(tools_for_gaze("full"))
     points = {"p": [0.4, -0.1, 0.8]}
     ref = {"measurement_id": "p", "offset_O": [-0.05, 0, 0.03]}
@@ -142,8 +143,19 @@ def test_measured_waypoints_require_current_public_points_and_a_fixed_frame():
     assert used == points and cmd == _reach(ref)
     np.testing.assert_allclose(numeric["hands"]["right"]["waypoints"][0]["pos"], [0.35, -0.1, 0.83])
     assert resolve_measured_waypoints(numeric, {})[0] is numeric
+    pixel = {"norm_xy": [450, 560], "offset_O": ref["offset_O"]}
+    request = _reach(pixel)
+    expansion, samples = resolve_measured_waypoints(
+        request, {}, observation_id="o1", measure=lambda xy: points["p"],
+    )
+    assert expansion == numeric
+    assert resolve_measured_waypoints(request, samples, observation_id="o1")[0] == numeric
+    with pytest.raises(CommandRejectedError):
+        resolve_measured_waypoints(request, samples, observation_id="o2")
     for bad in (
         _reach(ref, "pelvis"), _reach(dict(ref, measurement_id="other")),
+        _reach(dict(ref, norm_xy=[450, 560])), _reach(dict(pixel, norm_xy=[False, 2])),
+        _reach(dict(pixel, norm_xy=[450, 1001])), _reach(dict(pixel, norm_xy=[1, np.nan])),
         _reach(dict(ref, offset_O=[True, 0, 0])), _reach(dict(ref, offset_O=[1, 0, np.nan])),
         _reach(dict(ref, world_pose=[0, 0, 0])),
     ):
@@ -161,9 +173,9 @@ def test_measured_reach_executes_and_replays_but_cannot_follow_a_moved_object(tm
             xy = [1000 * np.median(x) / (r.shape[1] - 1), 1000 * np.median(y) / (r.shape[0] - 1)]
             oid = obs["observation_id"]
             point = s.perceive([xy], oid)["points"][0]
-            return oid, _reach({"measurement_id": point["measurement_id"], "offset_O": [-0.09, 0.0, 0.06]})
+            return oid, _reach({"measurement_id": point["measurement_id"], "offset_O": [-0.09, 0.0, 0.06]}), xy
 
-        oid, request = public_point()
+        oid, request, xy = public_point()
         s._call(lambda: [s._idle() for _ in range(15)])
         assert s.execute(request, oid)["status"] == "ok"
         assert s.commands[0]["requested_command"] == request
@@ -178,12 +190,26 @@ def test_measured_reach_executes_and_replays_but_cannot_follow_a_moved_object(tm
         np.testing.assert_array_equal([f["qpos"] for f in s.frames], positions)
 
         s.reset()
-        oid, request = public_point()
+        broker = RobotBroker(s, tmp_path / "inline-log")
+        oid = broker.handle_request("observe")["observation_id"]
+        inline = _reach({"norm_xy": list(map(float, xy)), "offset_O": [-0.09, 0.0, 0.06]})
+        s._call(lambda: [s._idle() for _ in range(15)])
+        receipt = broker.handle_request("execute", {"command": inline, "observation_id": oid})
+        assert receipt["status"] == "ok"
+        assert s.commands[0]["command"] == numeric
+        np.testing.assert_array_equal([f["qpos"] for f in s.frames], positions)
+        inline_path = s.save_episode(tmp_path / "inline")
+        assert "norm_xy" in (tmp_path / "inline-log/agent_turns.jsonl").read_text()
+
+        s.reset()
+        oid, request, _ = public_point()
         s.data.joint("can_free").qpos[1] -= 0.12  # Test-only scene intervention.
         s._call(lambda: [s._idle() for _ in range(15)])
         assert s.execute(request, oid)["reason"] == "STALE_MEASUREMENT"
+        assert s.execute(inline, oid)["reason"] == "STALE_MEASUREMENT"
         assert len(s.frames) == 15
     assert replay_episode_headless(path)["max_qpos_diff"] == 0.0
+    assert replay_episode_headless(inline_path)["max_qpos_diff"] == 0.0
     commands = path / "commands.jsonl"
     entry = json.loads(commands.read_text().splitlines()[0])
     entry["command"]["hands"]["right"]["waypoints"][0]["pos"][2] += 0.1

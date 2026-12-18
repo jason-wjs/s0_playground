@@ -593,7 +593,19 @@ class WebSimSession:
             return command, {}
         exposure = self._obs.get(observation_id)
         current = exposure and observation_id == self.latest_observation_id
-        return resolve_measured_waypoints(command, exposure.points if current else {})
+
+        def measure(xy):
+            from harness.env_adapter import perceive_points_in_O
+
+            point = perceive_points_in_O(exposure.depth, [xy], **exposure.camera)[0]
+            if not point["valid"]:
+                raise CommandRejectedError("INVALID_DEPTH", "No surface near this pixel. Choose another point.")
+            return point["pos_O"]
+
+        return resolve_measured_waypoints(
+            command, exposure.points if current else {}, observation_id=observation_id,
+            measure=measure if current else None,
+        )
 
     def _check_points(self, exposure, points):
         """Veto a vanished surface after a live wait using only the head depth camera.

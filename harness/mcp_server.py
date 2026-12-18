@@ -386,11 +386,16 @@ def tools_for_gaze(gaze_capability="locked", *, measurement_refs=False):
     if measurement_refs:
         reference = {
             "type": "object",
-            "description": "A valid robot_perceive point in this observation, plus an offset in O (metres).",
+            "description": "A measured point or a visible [x,y] pixel in the latest view, plus an O offset (metres).",
             "additionalProperties": False,
-            "required": ["measurement_id", "offset_O"],
+            "required": ["offset_O"],
+            "oneOf": [{"required": ["measurement_id"]}, {"required": ["norm_xy"]}],
             "properties": {
                 "measurement_id": {"type": "string"},
+                "norm_xy": {
+                    "type": "array", "minItems": 2, "maxItems": 2,
+                    "items": {"type": "number", "minimum": 0, "maximum": 1000},
+                },
                 "offset_O": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
             },
         }
