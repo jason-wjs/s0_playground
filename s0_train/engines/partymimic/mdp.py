@@ -97,6 +97,12 @@ class RewardCfg:
     stillness_floor: float = 0.20
     stillness_world_w: float = 0.5
     """Tracking-gated stillness damping: suppresses joint velocity & action jitter once keypoint targets are met."""
+    # Unanchored position targets use the command when present, otherwise the IK reference.
+    w_root_xy_fine: float = 0.0
+    root_xy_fine_std: float = 0.05
+    w_wrist_world: float = 0.0
+    wrist_world_std: float = 0.035
+    stillness_root_gate_m: float = 0.04
 
 
 def flatten_state(S) -> torch.Tensor:
@@ -142,8 +148,14 @@ class MDP:
         dev = default_q.device
         J = default_q.shape[0]
         self.num_j = J
-        if not math.isfinite(cfg.stillness_gate_m) or cfg.stillness_gate_m <= 0.0:
-            raise ValueError(f"stillness_gate_m must be finite and > 0, got {cfg.stillness_gate_m}")
+        for name in ("root_pos_std", "root_xy_fine_std", "wrist_world_std", "stillness_gate_m", "stillness_root_gate_m"):
+            value = getattr(cfg, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and > 0, got {value}")
+        for name in ("w_root_xy_fine", "w_wrist_world"):
+            value = getattr(cfg, name)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and >= 0, got {value}")
         if not math.isfinite(cfg.w_torso_ori) or cfg.w_torso_ori < 0.0:
             raise ValueError(f"w_torso_ori must be finite and >= 0, got {cfg.w_torso_ori}")
         if not math.isfinite(cfg.torso_ori_std) or cfg.torso_ori_std <= 0.0:
@@ -153,7 +165,7 @@ class MDP:
         self._torso_idx: int | None = int(motion.kp[1]) if (motion.kp is not None and len(motion.kp) >= 2) else None
         if cfg.w_torso_ori > 0.0 and self._torso_idx is None:
             raise ValueError("w_torso_ori > 0 requires keypoint indices with a torso entry (e.g. sparse5 or obs_err='kp')")
-        if cfg.stillness_mode == "v2" and cfg.w_stillness > 0:
+        if cfg.stillness_mode in ("v2", "v3") and cfg.w_stillness > 0:
             # Kinematics in older engines exposes joint order through the motion library.
             names = getattr(kin, "joint_names", None) or getattr(motion, "joint_names", None) or ()
             groups = (("hip", "knee", "ankle"), ("waist",), ("shoulder", "elbow", "wrist"))
@@ -176,7 +188,7 @@ class MDP:
         self.obs_scale = obs_scale(J, self.interface, self.obs_err).to(dev)
         self.wrists = [j for j, i in enumerate(kin.tracked_idx) if "_wrist_" in kin.body_names[i]]
         self._wrists_t = torch.tensor(self.wrists, dtype=torch.long, device=dev)
-        assert cfg.w_wrist == cfg.w_wrist_ori == 0 or len(self.wrists) == 2, self.wrists
+        assert cfg.w_wrist == cfg.w_wrist_ori == cfg.w_wrist_world == 0 or len(self.wrists) == 2, self.wrists
         assert cfg.wrist_frame in ("world", "pelvis"), cfg.wrist_frame
         # InstantTrack contact reward (training only): tracked-body indices of the feet, set by the trainer
         self._feet: list[int] = []
@@ -301,6 +313,20 @@ class MDP:
             aligned_R = mm3(task_dR, task_R)
         H_ref_yaw = yaw_mat(rR).unsqueeze(-3) if kp_dp is not None else None
         H_rob_yaw = yaw_mat(R).unsqueeze(-3) if kp_dp is not None else None
+        # task_root already falls back to the teacher for frames without a command.
+        if c.w_root_xy_fine > 0 or c.stillness_mode == "v3":
+            e_rp_xy_task = (rp[..., :2] - p[..., :2]).square().sum(-1) if m.dual_ref else e_rp_xy
+            if c.w_root_xy_fine > 0:
+                r_track = r_track + c.w_root_xy_fine * torch.exp(-e_rp_xy_task / c.root_xy_fine_std**2)
+        if c.w_wrist_world > 0:
+            W = self._wrists_t
+            w_ref_world = mbp.index_select(-2, W)
+            if m.dual_ref:
+                w_ref_world = torch.where(mask, task_p[..., :2, :], w_ref_world)
+            if kp_dp is not None:
+                w_ref_world = w_ref_world + mv3(H_ref_yaw, kp_dp[..., :2, :])
+            e_wr_world = (w_ref_world - bp.index_select(-2, W)).square().sum(-1).mean(-1)
+            r_track = r_track + c.w_wrist_world * torch.exp(-e_wr_world / c.wrist_world_std**2)
         if c.w_wrist > 0 or c.w_wrist_ori > 0:
             W = self._wrists_t
             if c.wrist_frame == "pelvis":
@@ -366,7 +392,7 @@ class MDP:
         if c.w_stillness > 0:
             # Tracking-gated stillness damping (SparseToBody Sec. III-A)
             ref_speed = (m.root_v[f] ** 2).sum(-1) + 0.05 * (m.qd[f] ** 2).mean(-1)
-            if c.stillness_mode == "v2":
+            if c.stillness_mode in ("v2", "v3"):
                 # Include end-effector reference speed so active standing-base arm reaches are NOT misclassified as quiet.
                 ref_ee_sq = (
                     mbv.index_select(-2, self._ee_t).square().sum(-1).max(-1).values
@@ -380,7 +406,11 @@ class MDP:
                 ee_err = ((ref_bp.index_select(-2, self._ee_t) - bp.index_select(-2, self._ee_t)) ** 2).sum(-1).mean(-1)
             else:
                 ee_err = e_pos
-            if c.stillness_mode == "v2":
+            if c.stillness_mode in ("v2", "v3"):
+                if c.stillness_mode == "v3":
+                    # Delay both world damping and joint jitter penalties until XY arrival.
+                    root_xy_gate = torch.exp(-e_rp_xy_task.detach() / c.stillness_root_gate_m**2)
+                    quiet_ref = quiet_ref * root_xy_gate
                 gate = quiet_ref * (c.stillness_floor + (1.0 - c.stillness_floor)
                                     * torch.exp(-ee_err.detach() / (c.stillness_gate_m**2)))
                 energy = qd.square() + (a - a_prev).square()
@@ -431,7 +461,7 @@ class MDP:
     def max_step_reward(self) -> float:
         """Maximum positive per-step tracking reward (w_contact=0) under the configured RewardCfg."""
         c = self.cfg
-        total = 4.0 * c.w_body_scale + c.w_root_pos + 0.5
+        total = 4.0 * c.w_body_scale + c.w_root_pos + 0.5 + c.w_root_xy_fine + c.w_wrist_world
         if c.w_wrist > 0:
             total += c.w_wrist
         if c.w_wrist_ori > 0:

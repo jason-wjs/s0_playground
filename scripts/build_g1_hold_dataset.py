@@ -12,6 +12,7 @@ import os
 import sys
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
+from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
 
@@ -37,16 +38,19 @@ ROBOT = "unitree_g1"
 FPS = 50
 FAMILIES = ("standing", "reach", "lean", "crouch", "pull", "walk_turn", "resume", "floor_crouch", "sidestep")
 TARGETED_FAMILIES = ("cross_midline", "floor_crouch_roll", "crouch_resume_fast", "long_sidestep")
+PRECISION_FAMILIES = ("walk_stop_precise", "articulated_pull_push", "high_reach_lean", "bimanual_carry_place")
 FAMILY_SETS = {
     "v5": FAMILIES,
     "v6_targeted": TARGETED_FAMILIES,
     # Cover all 13 families before repeating, with 8 targeted clips per 17.
     "v6_full": FAMILIES[:5] + TARGETED_FAMILIES + FAMILIES[5:] + TARGETED_FAMILIES,
+    "v7_g1plus_precision": PRECISION_FAMILIES + TARGETED_FAMILIES,
 }
 SEED_BASES = {
     "v5": 1 << 40,
     "v6_targeted": 1 << 41,
     "v6_full": 1 << 42,
+    "v7_g1plus_precision": 1 << 43,
 }
 
 
@@ -54,17 +58,23 @@ class Reject(ValueError):
     """Candidate failed a dataset filter."""
 
 
-@lru_cache(maxsize=1)
-def model():
-    spec = get_robot_spec(ROBOT)
-    m = mj.MjModel.from_xml_path(str(spec.mjcf_path))
-    assert tuple(m.joint(i).name for i in range(1, m.njnt)) == spec.joint_names
+@lru_cache(maxsize=2)
+def model(robot=ROBOT):
+    spec = get_robot_spec(robot)
+    scene = mj.MjSpec.from_file(str(spec.mjcf_path))
+    # The G1+ demo floor would count ground contacts as self collisions.
+    # Check penetration analytically against z=0 for both robots.
+    for geom in list(scene.worldbody.geoms):
+        if geom.type == mj.mjtGeom.mjGEOM_PLANE:
+            scene.delete(geom)
+    m = scene.compile()
+    assert tuple(m.joint(i).name for i in range(1, m.njnt)) == spec.all_joint_names
     return m, np.array([m.body(name).id for name in spec.sparse5_bodies]), spec
 
 
-def velocities(qpos, fps):
+def velocities(qpos, fps, robot=ROBOT):
     """MuJoCo free-joint angular velocities are in the root frame."""
-    m, _, _ = model()
+    m, _, _ = model(robot)
     v = np.zeros((len(qpos), m.nv))
     for i in range(len(qpos)):
         a, b = max(i - 1, 0), min(i + 1, len(qpos) - 1)
@@ -73,8 +83,8 @@ def velocities(qpos, fps):
     return v
 
 
-def body_arrays(qpos, qvel, body_ids):
-    m, _, _ = model()
+def body_arrays(qpos, qvel, body_ids, robot=ROBOT):
+    m, _, _ = model(robot)
     d = mj.MjData(m)
     p = np.empty((len(qpos), len(body_ids), 3))
     quat = np.empty((*p.shape[:2], 4))
@@ -90,13 +100,13 @@ def body_arrays(qpos, qvel, body_ids):
     return {"body_pos_w": p, "body_quat_w": quat, "body_lin_vel_w": vel[..., 3:], "body_ang_vel_w": vel[..., :3]}
 
 
-def pack(qpos, qvel, hold, body_names=None):
+def pack(qpos, qvel, hold, body_names=None, *, robot=ROBOT):
     """Compute FK once per moving frame and repeat the exact final rest state."""
-    m, kp, spec = model()
+    m, kp, spec = model(robot)
     if body_names is None:
         body_names = [m.body(i).name for i in range(1, m.nbody)]
     ids = [m.body(str(n)).id for n in body_names]
-    arrays = body_arrays(qpos, qvel, ids)
+    arrays = body_arrays(qpos, qvel, ids, robot)
     arrays.update(
         qpos=qpos,
         qvel=qvel,
@@ -112,12 +122,12 @@ def pack(qpos, qvel, hold, body_names=None):
         arrays.update(sparse5_pos_w=arrays["body_pos_w"][:, idx], sparse5_quat_w=arrays["body_quat_w"][:, idx])
     for key, arr in arrays.items():
         arrays[key] = np.concatenate((arr, np.repeat(arr[-1:], hold, axis=0))).astype(np.float32)
-    arrays.update(fps=np.array(FPS), joint_names=np.asarray(spec.joint_names), body_names=np.asarray(body_names))
+    arrays.update(fps=np.array(FPS), joint_names=np.asarray(spec.all_joint_names), body_names=np.asarray(body_names))
     return arrays
 
 
-def stable(q):
-    m, kp, _ = model()
+def stable(q, robot=ROBOT):
+    m, kp, _ = model(robot)
     d = mj.MjData(m)
     d.qpos[:] = q
     mj.mj_kinematics(m, d)
@@ -137,33 +147,38 @@ def append_tail(entry, rng, args):
         load_clip_arrays,
     )
 
-    m, _, spec = model()
+    robot = getattr(args, "robot", ROBOT)
+    m, _, spec = model(robot)
     path = entry["path"]
     with np.load(path) as data:
         src = dict(data)
+    # Existing clips can contain only the policy joints or the full native state.
+    native = spec.auxiliary_joint_names and set(spec.auxiliary_joint_names) <= set(src.get("joint_names", ()))
+    joints_order = spec.all_joint_names if native else spec.joint_names
     p, quat, joints, fps = load_clip_arrays(
-        path, robot_joint_names=spec.joint_names, robot_name=ROBOT, fmt=entry["format"]
+        path, robot_joint_names=joints_order, robot_name=robot, fmt=entry["format"]
     )
-    q = np.column_stack((p, quat, joints)).astype(float)
-    if not len(q) or not np.isfinite(q).all() or not stable(q[-1]):
+    q = np.zeros((len(p), m.nq))
+    q[:, :7 + len(joints_order)] = np.column_stack((p, quat, joints))
+    if not len(q) or not np.isfinite(q).all() or not stable(q[-1], robot):
         raise Reject("unstable endpoint")
     # Preserve source order, including IsaacLab's breadth-first arrays.
-    names = list(src.get("joint_names", spec.joint_names))[-len(spec.joint_names) :]
+    names = list(src.get("joint_names", joints_order))[-len(joints_order) :]
     if "joint_names" not in src and (
         entry["format"] == "echo_g1" or not np.array_equal(src.get("joint_pos", joints), joints)
     ):
         names = list(ECHO_G1_ISAACLAB_JOINTS)
-    order = [spec.joint_names.index(n) for n in names]
+    order = [joints_order.index(n) for n in names]
     bodies = src.get("body_names")
     if bodies is None and names == list(ECHO_G1_ISAACLAB_JOINTS):
         bodies = ["pelvis", *(n.replace("_joint", "_link") for n in names)]
     pelvis = list(bodies).index("pelvis") if bodies is not None else 0
-    v = velocities(q, fps)
+    v = velocities(q, fps, robot)
     if "qvel" in src:
-        v[:] = src["qvel"]
-        v[:, 6:] = src["qvel"][:, 6:][:, np.argsort(order)]
+        v[:, :6] = src["qvel"][:, :6]
+        v[:, 6:6 + len(order)] = src["qvel"][:, 6:][:, np.argsort(order)]
     if "joint_vel" in src:
-        v[:, 6:] = src["joint_vel"][:, np.argsort(order)]
+        v[:, 6:6 + len(order)] = src["joint_vel"][:, np.argsort(order)]
     for key in ("body_lin_vel_w", "root_lin_vel", "root_v"):
         if key in src:
             v[:, :3] = src[key][:, pelvis] if key.startswith("body") else src[key]
@@ -187,18 +202,19 @@ def append_tail(entry, rng, args):
         lo, hi = m.jnt_range[1:].T
         if (tail[:, 7:] < lo).any() or (tail[:, 7:] > hi).any():
             raise Reject("ramp joint limit")
-        if not stable(tail[-1]):
+        if not stable(tail[-1], robot):
             raise Reject("unstable ramp")
         q = np.concatenate((q, tail))
         v = np.concatenate((v, (1 - u[:, None]) ** 2 * v[-1]))
     else:
         v[-1] = 0
-    dst = pack(q, v, hold, bodies)
+    dst = pack(q, v, hold, bodies, robot=robot)
     dst["fps"] = np.array(fps)
     dst["joint_names"] = np.asarray(names)
     for key, idx in (("joint_pos", 7), ("joint_vel", 6)):
         dst[key] = dst[key][:, order]
-        dst["qpos" if idx == 7 else "qvel"][:, idx:] = dst[key]
+        state = "qpos" if idx == 7 else "qvel"
+        dst[state] = np.column_stack((dst[state][:, :idx], dst[key]))
     for alias, key in (("root_lin_vel", "root_v"), ("root_ang_vel", "root_w")):
         if alias in src:
             dst[alias] = dst[key]
@@ -213,7 +229,7 @@ def append_tail(entry, rng, args):
         meta = json.loads(str(src["s0_meta"].item()))
         meta.update(frames=len(dst["qpos"]), duration_s=(len(dst["qpos"]) - 1) / fps)
         dst["s0_meta"] = np.asarray(json.dumps(meta))
-    fmt = "roto_npz" if len(dst["joint_names"]) == m.njnt else "s0_npz"
+    fmt = "roto_npz" if len(dst["joint_names"]) == len(joints_order) + 1 else "s0_npz"
     meta_out = {
         "source_motion": entry.get("source_motion") or path,
         "tail_source_clip": path,
@@ -276,6 +292,68 @@ def _sample_targeted(family, rng, side, sign):
     def pitched(deg):
         angle = np.deg2rad(deg)
         return {"normal": [0, -sign, 0], "fingers": [np.cos(angle), 0, -np.sin(angle)]}
+
+    if family == "walk_stop_precise":
+        distance = u(0.25, 0.95)
+        commands = [{
+            "duration_s": max(1.4, distance / u(0.28, 0.42)),
+            "base_move": {"target_xy": [distance, 0.0], "turn_deg": u(-50, 50)},
+        }]
+        if rng.random() < 0.5:
+            commands.append({
+                "duration_s": u(0.9, 1.3),
+                "hands": single(u(0.33, 0.43), sign * u(0.16, 0.26), u(0.80, 1.02)),
+            })
+        return commands
+
+    if family == "articulated_pull_push":
+        z = u(0.62, 0.76)
+        y, height = sign * u(0.16, 0.26), z + u(0.02, 0.17)
+        far, stroke = u(0.40, 0.47), u(0.15, 0.30)
+        x0, x1 = far, far - stroke
+        pull = rng.random() < 0.6
+        if not pull:
+            x0, x1 = x1, x0
+        posture = {"pelvis_z": z, "torso_rpy_deg": [0, u(8, 16), 0]}
+        ori = pitched(u(10, 40))
+        grasp = single(x0, y, height, ori)
+        grasp[side]["grip"] = "power"
+        move = {**posture, "duration_s": u(0.75, 1.1), "hands": single(x1, y, height, ori)}
+        if pull and rng.random() < 0.5:
+            move["base_move"] = {"target_xy": [-u(0.08, 0.16), 0.0]}
+        return [{**posture, "duration_s": u(1.0, 1.5), "hands": grasp}, move]
+
+    if family == "high_reach_lean":
+        x, y, z = u(0.39, 0.49), u(0.15, 0.24), u(0.95, 1.15)
+        hands = single(x, sign * y, z)
+        if rng.random() < 0.5:
+            hands[other] = reach(x, -sign * y, z)
+        return [{
+            "duration_s": u(1.2, 1.7),
+            "pelvis_z": u(0.76, 0.79),
+            "torso_rpy_deg": [0, u(8, 22), 0],
+            "hands": hands,
+        }]
+
+    if family == "bimanual_carry_place":
+        x, y, dz = u(0.32, 0.40), u(0.13, 0.22), u(0.13, 0.22)
+        carry = {s: reach(x, k * y, dz, frame="pelvis") for s, k in (("left", 1), ("right", -1))}
+        place_x, place_z = x + u(0.02, 0.06), u(0.68, 0.81)
+        place = {s: reach(place_x, k * y, place_z) for s, k in (("left", 1), ("right", -1))}
+        return [
+            {"duration_s": u(1.0, 1.5), "hands": carry},
+            {
+                "duration_s": u(2.0, 3.0),
+                "base_move": {"target_xy": [u(0.12, 0.44), sign * u(0.10, 0.36)], "turn_deg": u(-35, 35)},
+                "hands": carry,
+            },
+            {
+                "duration_s": u(1.0, 1.5),
+                "pelvis_z": u(0.66, 0.73),
+                "torso_rpy_deg": [0, u(10, 18), 0],
+                "hands": place,
+            },
+        ]
 
     if family == "cross_midline":
         commands = []
@@ -377,7 +455,7 @@ def sample_commands(family, rng):
     side = rng.choice(["left", "right"]).item()
     sign = 1 if side == "left" else -1
 
-    if family in TARGETED_FAMILIES:
+    if family in TARGETED_FAMILIES or family in PRECISION_FAMILIES:
         return _sample_targeted(family, rng, side, sign)
 
     def hand(x, y, z, s=side, ori=None, frame="O"):
@@ -510,9 +588,9 @@ def sample_commands(family, rng):
     return commands
 
 
-def hand_spec(hand_profile):
+def hand_spec(hand_profile, robot=ROBOT):
     if hand_profile == "virtual_palm":
-        return get_hand_spec(ROBOT, "dex3_1")
+        return get_hand_spec(robot, "dex3_1")
     if hand_profile == "web_pocket":
         from harness.env_adapter import DEX3_GRASP_POCKET_IN_WRIST
 
@@ -521,10 +599,10 @@ def hand_spec(hand_profile):
     raise ValueError(f"Unknown hand profile {hand_profile!r}")
 
 
-def compile_task(family, commands, rng, hand_profile="virtual_palm"):
+def compile_task(family, commands, rng, hand_profile="virtual_palm", robot=ROBOT):
     compiler = OnlineSparse5Compiler()
-    hands = hand_spec(hand_profile)
-    start = OnlineStartState.from_nominal(ROBOT, hand_spec=hands, yaw_w=rng.uniform(-np.pi, np.pi))
+    hands = hand_spec(hand_profile, robot)
+    start = OnlineStartState.from_nominal(robot, hand_spec=hands, yaw_w=rng.uniform(-np.pi, np.pi))
     parts = []
     for i, cmd in enumerate(commands):
         traj = compiler.compile(start, cmd)
@@ -536,22 +614,76 @@ def compile_task(family, commands, rng, hand_profile="virtual_palm"):
             elif family == "crouch_resume_fast":
                 pause = int(rng.integers(4 * FPS, 6 * FPS + 1))
                 parts.append(np.repeat(raw[-1:], pause, axis=0))
-            start = OnlineStartState.from_world(ROBOT, raw[-1, :, :3], raw[-1, :, 3:], hand_spec=hands)
+            start = OnlineStartState.from_world(robot, raw[-1, :, :3], raw[-1, :, 3:], hand_spec=hands)
     if family == "resume":
         hold = 2 * FPS
     else:
-        lo, hi = {"crouch_resume_fast": (2, 3), "long_sidestep": (2, 4)}.get(family, (3, 6))
+        lo, hi = {"crouch_resume_fast": (2, 3), "long_sidestep": (2, 4), "walk_stop_precise": (2, 4)}.get(family, (3, 6))
         hold = int(rng.integers(lo * FPS, hi * FPS + 1))
     return np.concatenate(parts).astype(np.float32), hold
 
 
-def solve(task, *, crouch_blend=False):
-    """Warm-started soft-limit DLS. Each rotation residual and its Jacobian are in the world frame."""
-    m, kp, spec = model()
+def mirror_commands(commands):
+    """Reflect local targets and swap hands. Different commands may share hand dicts."""
+    mirrored = [deepcopy(cmd) for cmd in commands]
+    for cmd in mirrored:
+        if "torso_rpy_deg" in cmd:
+            roll, pitch, yaw = cmd["torso_rpy_deg"]
+            cmd["torso_rpy_deg"] = [-roll, pitch, -yaw]
+        if "base_move" in cmd:
+            move = cmd["base_move"]
+            move["target_xy"][1] *= -1
+            if "turn_deg" in move:
+                move["turn_deg"] *= -1
+        if "hands" in cmd:
+            cmd["hands"] = {"right" if side == "left" else "left": h for side, h in cmd["hands"].items()}
+            for hand in cmd["hands"].values():
+                for wp in hand.get("waypoints", ()):
+                    wp["pos"][1] *= -1
+                    ori = wp.get("orientation")
+                    if isinstance(ori, dict):
+                        ori["normal"][1] *= -1
+                        ori["fingers"][1] *= -1
+                    elif isinstance(ori, list):
+                        ori[1] *= -1
+                        ori[3] *= -1
+    return mirrored
+
+
+def mirror_task(task):
+    # Reflect the compiled path itself, including initial world yaw and lead-foot timing.
+    mirrored = task[:, [0, 1, 3, 2, 5, 4]].copy()
+    mirrored[..., [1, 4, 6]] *= -1  # y and quaternion x,z
+    return mirrored
+
+
+def _mirror_map(names, *, velocity):
+    """Signed involution on free-root and hinge coordinates, also used for Jacobian columns."""
+    signs = [1, -1, 1, -1, 1, -1] if velocity else [1, -1, 1, 1, -1, 1, -1]
+    offset = len(signs)
+    perm = list(range(offset))
+    for name in names:
+        partner = name.replace("left_", "@").replace("right_", "left_").replace("@", "right_")
+        perm.append(offset + names.index(partner))
+        signs.append(-1 if "_roll_" in name or "_yaw_" in name else 1)
+    return np.array(perm), np.array(signs)
+
+
+def solve(task, *, crouch_blend=False, robot=ROBOT):
+    return _solve_tasks(task, None, crouch_blend, robot)[0]
+
+
+def _solve_tasks(task, mirrored, crouch_blend, robot):
+    """Warm-started DLS, optionally solving both targets under an exact joint mirror constraint."""
+    m, kp, spec = model(robot)
     d = mj.MjData(m)
     q_def = np.asarray(spec.default_joint_pos_list(), dtype=float)
-    d.qpos[:] = np.r_[task[0, 0], q_def]
-    lo, hi = m.jnt_range[1:].T
+    # Only the free root and policy hinges participate in DLS (including the COM row).
+    nv = 6 + spec.num_joints
+    delta = np.zeros(m.nv)
+    d.qpos[:] = np.r_[task[0, 0], q_def, spec.default_auxiliary_joint_pos_list()]
+    joints = d.qpos[7:7 + spec.num_joints]
+    lo, hi = m.jnt_range[1:1 + spec.num_joints].T
     mid = 0.5 * (lo + hi)
     half_range = 0.5 * (hi - lo)
     # Keep waist & arm joints strictly inside 88% soft limits (avoiding w_joint_limit=-2.0 penalty);
@@ -589,15 +721,60 @@ def solve(task, *, crouch_blend=False):
     w_crouch[:12] = [0.08, 0.08, 4.0, 0.15, 0.15, 0.3, 0, 0, 0, 1.5, 1.5, 1.5]
     w_crouch[24:36] = [8, 8, 16, 6, 6, 4] * 2
     w_crouch[36:] = [2.2, 2.2, 0]
-    damping = np.eye(m.nv) * 0.03**2
+    damping = np.eye(nv) * 0.03**2
     wrist_j_idx = [i for i, n in enumerate(spec.joint_names) if "wrist" in n]
-    posture_w = np.zeros(m.nv)
+    posture_w = np.zeros(nv)
     for idx in wrist_j_idx:
         posture_w[6 + idx] = 0.06
     posture_diag = np.diag(posture_w)
     geoms = np.flatnonzero((m.geom_contype != 0) | (m.geom_conaffinity != 0))
     assert np.isin(m.geom_type[geoms], (mj.mjtGeom.mjGEOM_CAPSULE, mj.mjtGeom.mjGEOM_SPHERE)).all()
     radii, half = m.geom_size[geoms, :2].T
+    if mirrored is not None:
+        twin = mj.MjData(m)
+        twin_peak = np.zeros(2)
+        mirrored = mirrored.astype(float)
+        q_perm, q_sign = _mirror_map(spec.all_joint_names, velocity=False)
+        v_perm, v_sign = _mirror_map(spec.joint_names, velocity=True)
+
+    def linearize(d, target, weights):
+        mj.mj_kinematics(m, d)
+        mj.mj_comPos(m, d)
+        for j, body in enumerate(kp):
+            k = j * 6
+            mj.mj_jacBody(m, d, jac[k : k + 3], jac[k + 3 : k + 6], body)
+            error[k : k + 3] = target[j, :3] - d.xpos[body]
+            local = error[k + 3 : k + 6]
+            mj.mju_subQuat(local, target[j, 3:], d.xquat[body])
+            local[:] = d.xmat[body].reshape(3, 3) @ local
+        mj.mj_jacSubtreeCom(m, d, jac[-3:], 1)
+        error[-3:-1] = target[4:, :2].mean(0) - d.subtree_com[1, :2]
+        jac[-1] = 0
+        A = weights[:, None] * jac[:, :nv]
+        rhs = A.T @ (weights * error)
+        return A.T @ A, rhs
+
+    def validate(d, target):
+        joints = d.qpos[7:7 + spec.num_joints]
+        if not np.isfinite(d.qpos).all() or (joints < lo).any() or (joints > hi).any():
+            raise Reject("joint limit")
+        mj.mj_fwdPosition(m, d)
+        floor = d.geom_xpos[geoms, 2] - radii - half * np.abs(d.geom_xmat[geoms, 8])
+        if floor.min() < -0.008:
+            raise Reject("ground penetration")
+        if d.ncon and d.contact.dist.min() < -0.005:
+            raise Reject("self collision")
+        residual = np.linalg.norm(d.xpos[kp[2:]] - target[2:, :3], axis=-1)
+        peak = residual.reshape(2, 2).max(1)
+        if peak[0] > 0.045 or peak[1] > 0.025:
+            raise Reject("wrist residual" if peak[0] > 0.045 else "ankle residual")
+        wrist_ori_deg = float(np.degrees(quat_angle_rad(target[2:4, 3:], d.xquat[kp[2:4]])).max())
+        if wrist_ori_deg > 6.0:
+            raise Reject("wrist ori residual")
+        if abs(float(d.xpos[kp[0], 2] - target[0, 2])) > 0.025:
+            raise Reject("pelvis_z residual")
+        return peak
+
     peak = np.zeros(2)
     stationary = np.zeros(len(task), dtype=bool)
     max_iters = 12 if crouch_blend else 10
@@ -612,48 +789,40 @@ def solve(task, *, crouch_blend=False):
         else:
             weights = w_stand
         for _ in range(max_iters):
-            mj.mj_kinematics(m, d)
-            mj.mj_comPos(m, d)
-            for j, body in enumerate(kp):
-                k = j * 6
-                mj.mj_jacBody(m, d, jac[k : k + 3], jac[k + 3 : k + 6], body)
-                error[k : k + 3] = target[j, :3] - d.xpos[body]
-                local = error[k + 3 : k + 6]
-                mj.mju_subQuat(local, target[j, 3:], d.xquat[body])
-                local[:] = d.xmat[body].reshape(3, 3) @ local
-            mj.mj_jacSubtreeCom(m, d, jac[-3:], 1)
-            error[-3:-1] = target[4:, :2].mean(0) - d.subtree_com[1, :2]
-            jac[-1] = 0
-            A = weights[:, None] * jac
-            rhs = A.T @ (weights * error)
-            rhs[6:] += posture_w[6:] * (q_def - d.qpos[7:])
-            delta = np.linalg.solve(A.T @ A + damping + posture_diag, rhs)
+            normal, rhs = linearize(d, target, weights)
+            if mirrored is not None:
+                # A single delta drives both poses. Map the second system into the
+                # first pose's tangent space before averaging (native COM is asymmetric).
+                twin.qpos[:] = d.qpos[q_perm] * q_sign
+                other_normal, other_rhs = linearize(twin, mirrored[t], weights)
+                normal = 0.5 * (normal + other_normal[v_perm[:, None], v_perm] * v_sign[:, None] * v_sign)
+                rhs = 0.5 * (rhs + other_rhs[v_perm] * v_sign)
+            rhs[6:] += posture_w[6:] * (q_def - joints)
+            delta[:nv] = np.linalg.solve(normal + damping + posture_diag, rhs)
             mj.mj_integratePos(m, d.qpos, delta, min(1.0, 0.14 / max(1e-8, np.abs(delta).max())))
-            d.qpos[7:] = np.clip(d.qpos[7:], soft_lo, soft_hi)
+            joints[:] = np.clip(joints, soft_lo, soft_hi)
             if np.max(np.abs(delta)) < 1e-4:
                 break
-        if not np.isfinite(d.qpos).all() or (d.qpos[7:] < lo).any() or (d.qpos[7:] > hi).any():
-            raise Reject("joint limit")
-        mj.mj_fwdPosition(m, d)
-        floor = d.geom_xpos[geoms, 2] - radii - half * np.abs(d.geom_xmat[geoms, 8])
-        if floor.min() < -0.008:
-            raise Reject("ground penetration")
-        if d.ncon and d.contact.dist.min() < -0.005:
-            raise Reject("self collision")
-        residual = np.linalg.norm(d.xpos[kp[2:]] - target[2:, :3], axis=-1)
-        peak = np.maximum(peak, residual.reshape(2, 2).max(1))
-        if peak[0] > 0.045 or peak[1] > 0.025:
-            raise Reject("wrist residual" if peak[0] > 0.045 else "ankle residual")
-        wrist_ori_deg = float(np.degrees(quat_angle_rad(target[2:4, 3:], d.xquat[kp[2:4]])).max())
-        if wrist_ori_deg > 6.0:
-            raise Reject("wrist ori residual")
-        if abs(float(d.xpos[kp[0], 2] - target[0, 2])) > 0.025:
-            raise Reject("pelvis_z residual")
+        peak = np.maximum(peak, validate(d, target))
+        if mirrored is not None:
+            twin.qpos[:] = d.qpos[q_perm] * q_sign
+            twin_peak = np.maximum(twin_peak, validate(twin, mirrored[t]))
         qpos[t] = d.qpos
-    v = velocities(qpos, FPS)
+    v = velocities(qpos, FPS, robot)
     v[stationary] = 0
     v[-1] = 0
-    return qpos, v, peak
+    solutions = [(qpos, v, peak)]
+    if mirrored is not None:
+        perm, sign = _mirror_map(spec.all_joint_names, velocity=True)
+        solutions.append((qpos[:, q_perm] * q_sign, v[:, perm] * sign, twin_peak))
+    return solutions
+
+
+def _save_clip(out_dir, name, arrays, info):
+    out = out_dir / (name + ".npz")
+    with out.open("xb") as stream:
+        np.savez_compressed(stream, **arrays)
+    return dict(path=str(out), name=name, frames=len(arrays["qpos"]), **info)
 
 
 def build_one(job):
@@ -665,45 +834,49 @@ def build_one(job):
         except Reject as e:
             return None, Counter([str(e)])
         name = f"hold_{i:06}_{Path(entry['path']).stem}"
-    else:
-        family_set = getattr(args, "family_set", "v5")
-        cycle = FAMILY_SETS[family_set]
-        family = cycle[i % len(cycle)]
-        hand_profile = getattr(args, "hand_profile", "virtual_palm")
-        crouch_blend = family_set != "v5"
-        seed_base = SEED_BASES[family_set]
-        name = f"dual_{i:06}_{family}"
-        for attempt in range(24):
-            # v4 uses 31-bit seeds plus retry offsets (0, 10007, 20014); each family set gets its own namespace.
-            seed = seed_base + (args.seed + i) * 32 + attempt
-            rng = np.random.default_rng(seed)
-            commands = sample_commands(family, rng)
-            try:
-                task, hold = compile_task(family, commands, rng, hand_profile)
-                q, v, peak = solve(task, crouch_blend=crouch_blend)
-            except (CommandRejectedError, Reject) as e:
-                rejected[getattr(e, "reason", str(e))] += 1
-                continue
-            arrays = pack(q, v, hold)
-            arrays["r_task_sparse5"] = np.concatenate((task, np.repeat(task[-1:], hold, axis=0)))
+        return _save_clip(args.out_dir, name, arrays, info), rejected
+
+    robot = getattr(args, "robot", ROBOT)
+    paired = getattr(args, "mirror_pairs", False)
+    family_set = getattr(args, "family_set", "v5")
+    cycle = FAMILY_SETS[family_set]
+    family = cycle[i % len(cycle)]
+    hand_profile = getattr(args, "hand_profile", "virtual_palm")
+    name = f"dual_{i:06}_{family}"
+    for attempt in range(24):
+        seed = SEED_BASES[family_set] + (args.seed + i) * 32 + attempt
+        rng = np.random.default_rng(seed)
+        commands = sample_commands(family, rng)
+        try:
+            task, hold = compile_task(family, commands, rng, hand_profile, robot)
+            mirrored = mirror_task(task) if paired else None
+            solutions = _solve_tasks(task, mirrored, family_set != "v5", robot)
+        except (CommandRejectedError, Reject) as e:
+            rejected[getattr(e, "reason", str(e))] += 1
+            continue
+
+        # No file is written until both paths have passed every filter.
+        rows = []
+        for j, (q, v, peak) in enumerate(solutions):
+            target = mirrored if j else task
+            arrays = pack(q, v, hold, robot=robot)
+            arrays["r_task_sparse5"] = np.concatenate((target, np.repeat(target[-1:], hold, axis=0)))
             info = {
                 "family": family,
                 "hand_profile": hand_profile,
                 "format": "s0_npz",
                 "seed": seed,
-                "commands": commands,
+                "commands": mirror_commands(commands) if j else commands,
                 "subset": "agent_synth",
                 "hold_frames": hold,
                 "max_wrist_m": float(peak[0]),
                 "max_ankle_m": float(peak[1]),
             }
-            break
-        else:
-            return None, rejected
-    out = args.out_dir / (name + ".npz")
-    with out.open("xb") as stream:
-        np.savez_compressed(stream, **arrays)
-    return dict(path=str(out), name=name, frames=len(arrays["qpos"]), **info), rejected
+            if paired:
+                info.update(pair_id=name, mirrored=bool(j))
+            rows.append(_save_clip(args.out_dir, name + ("_mirror" if j else ""), arrays, info))
+        return (rows if paired else rows[0]), rejected
+    return None, rejected
 
 
 def coverage_stats(clips):
@@ -745,10 +918,12 @@ def main():
     tails.add_argument("--tail-min-s", type=float, default=3.0)
     tails.add_argument("--tail-max-s", type=float, default=8.0)
     dual = sub.add_parser("build-dual-ref")
-    dual.add_argument("--num-clips", type=int, default=1500)
+    dual.add_argument("--num-clips", type=int, default=1500, help="Total output clips, including mirrors")
+    dual.add_argument("--mirror-pairs", action="store_true", help="Require even clip count and solve in mirrored pairs")
     dual.add_argument("--hand-profile", choices=("virtual_palm", "web_pocket"), default="virtual_palm")
     dual.add_argument("--family-set", choices=tuple(FAMILY_SETS), default="v5")
     for cmd, seed in ((tails, 42), (dual, 10000)):
+        cmd.add_argument("--robot", choices=(ROBOT, "unitree_g1_plus"), default=ROBOT)
         cmd.add_argument("--out-dir", type=Path, required=True)
         cmd.add_argument("--out-manifest", type=Path, required=True)
         cmd.add_argument("--seed", type=int, default=seed)
@@ -765,7 +940,9 @@ def main():
     else:
         if args.num_clips < 1:
             parser.error("num-clips must be positive")
-        entries = [None] * args.num_clips
+        if args.mirror_pairs and args.num_clips % 2:
+            parser.error("--mirror-pairs requires an even --num-clips")
+        entries = [None] * (args.num_clips // 2 if args.mirror_pairs else args.num_clips)
     args.out_dir = args.out_dir.resolve()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     args.out_manifest.parent.mkdir(parents=True, exist_ok=True)
@@ -778,11 +955,11 @@ def main():
         for row, counts in pool.map(build_one, ((args, i, e) for i, e in enumerate(entries))):
             rejected.update(counts)
             if row:
-                clips.append(row)
+                clips.extend(row if isinstance(row, list) else [row])
     stats = {
         "mode": args.mode,
         "seed": args.seed,
-        "requested": len(entries),
+        "requested": args.num_clips if args.mode == "build-dual-ref" else len(entries),
         "accepted": len(clips),
         "rejected_attempts": rejected,
         "frames": sum(c["frames"] for c in clips),
@@ -790,13 +967,15 @@ def main():
     }
     if args.mode == "build-dual-ref":
         stats.update(hand_profile=args.hand_profile, family_set=args.family_set, **coverage_stats(clips))
+        if args.mirror_pairs:
+            stats.update(mirror_pairs=True, accepted_pairs=len(clips) // 2)
     summary.write_text(json.dumps(stats, indent=2) + "\n")
     print(json.dumps(stats))
     if not clips:
         raise SystemExit("No clips passed the filters")
-    manifest = {"version": 1, "robot": ROBOT, "split": "train", "clips": clips}
+    manifest = {"version": 1, "robot": args.robot, "split": "train", "clips": clips}
     args.out_manifest.write_text(json.dumps(manifest, indent=2) + "\n")
-    if args.mode == "build-dual-ref" and len(clips) < len(entries):
+    if args.mode == "build-dual-ref" and len(clips) < args.num_clips:
         raise SystemExit("Some families exhausted the retry budget. See summary.")
 
 

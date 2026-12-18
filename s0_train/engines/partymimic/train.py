@@ -257,6 +257,11 @@ parser.add_argument("--grip_est", type=float, default=1.0, help="--grip: weight 
 parser.add_argument("--w_body_scale", type=float, default=1.0, help="Stage-2 scale on full-body tracking kernels")
 parser.add_argument("--w_root_pos", type=float, default=0.5, help="Weight on root position tracking kernel")
 parser.add_argument("--w_root_xy_scale", type=float, default=1.0, help="Stage-2 scale on horizontal pelvis error")
+parser.add_argument("--root_pos_std", type=float, default=0.3, help="Root position kernel std (m) before --std_scale")
+parser.add_argument("--w_root_xy_fine", type=float, default=0.0, help="World-frame pelvis XY arrival weight")
+parser.add_argument("--root_xy_fine_std", type=float, default=0.05, help="Absolute pelvis XY arrival std (m)")
+parser.add_argument("--w_wrist_world", type=float, default=0.0, help="Unanchored world-frame wrist position weight")
+parser.add_argument("--wrist_world_std", type=float, default=0.035, help="Absolute world wrist position std (m)")
 parser.add_argument("--w_ankle", type=float, default=0.0, help="Stage-2 fine ankle position kernel weight")
 parser.add_argument("--ankle_std", type=float, default=0.04, help="Stage-2 ankle position kernel std (m)")
 parser.add_argument("--w_ankle_ori", type=float, default=0.0, help="Stage-2 fine ankle orientation kernel weight")
@@ -265,18 +270,25 @@ parser.add_argument("--w_torso_ori", type=float, default=0.0, help="Stage-2 fine
 parser.add_argument("--torso_ori_std", type=float, default=0.20, help="Stage-2 torso orientation kernel std (rad)")
 parser.add_argument("--w_foot_slip", type=float, default=0.0, help="Stage-2 stance-foot anti-slip penalty weight")
 parser.add_argument("--w_stillness", type=float, default=0.0, help="Stage-2 tracking-gated stillness damping weight")
-parser.add_argument("--stillness_mode", choices=("legacy", "v2"), default="legacy")
+parser.add_argument("--stillness_mode", choices=("legacy", "v2", "v3"), default="legacy")
 parser.add_argument("--stillness_floor", type=float, default=0.20)
 parser.add_argument("--stillness_world_w", type=float, default=0.5)
 parser.add_argument("--stillness_gate_m", type=float, default=0.04, help="Stage-2 stillness damping gate std (m)")
+parser.add_argument("--stillness_root_gate_m", type=float, default=0.04, help="v3 pelvis XY arrival gate std (m)")
 parser.add_argument("--future_pad_prob", type=float, default=0.0, help="Training-time future repeat-pad prob")
 parser.add_argument("--kp_perturb_pos", type=float, default=0.0, help="Stage-2 online keypoint pos perturb std (m)")
 parser.add_argument("--kp_perturb_ori", type=float, default=0.0, help="Stage-2 online keypoint ori perturb std (rad)")
 args = parser.parse_args()
 if args.max_episode_steps < 1:
     parser.error("--max_episode_steps must be positive")
-if not math.isfinite(args.stillness_gate_m) or args.stillness_gate_m <= 0.0:
-    parser.error("--stillness_gate_m must be finite and positive")
+for name in ("root_pos_std", "root_xy_fine_std", "wrist_world_std", "stillness_gate_m", "stillness_root_gate_m"):
+    value = getattr(args, name)
+    if not math.isfinite(value) or value <= 0:
+        parser.error(f"--{name} must be finite and positive")
+for name in ("w_root_xy_fine", "w_wrist_world"):
+    value = getattr(args, name)
+    if not math.isfinite(value) or value < 0:
+        parser.error(f"--{name} must be finite and nonnegative")
 if not math.isfinite(args.w_torso_ori) or args.w_torso_ori < 0.0:
     parser.error("--w_torso_ori must be finite and nonnegative")
 if args.w_torso_ori > 0.0 and args.interface != "sparse5" and args.obs_err != "kp":
@@ -285,7 +297,7 @@ if not math.isfinite(args.torso_ori_std) or args.torso_ori_std <= 0.0:
     parser.error("--torso_ori_std must be finite and positive")
 if not math.isfinite(args.w_root_pos) or args.w_root_pos < 0.0:
     parser.error("--w_root_pos must be finite and nonnegative")
-if args.stillness_mode == "v2":
+if args.stillness_mode in ("v2", "v3"):
     if not 0 <= args.stillness_floor <= 1:
         parser.error("--stillness_floor must be in [0, 1]")
     if not math.isfinite(args.stillness_world_w) or args.stillness_world_w < 0:
@@ -413,13 +425,16 @@ normalize_xi = layout.normalize
 _rc, _s = RewardCfg(), args.std_scale
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
           RewardCfg(body_pos_std=_rc.body_pos_std * _s, body_ori_std=_rc.body_ori_std * _s,
-                    root_pos_std=_rc.root_pos_std * _s, root_ori_std=_rc.root_ori_std * _s,
+                    root_pos_std=args.root_pos_std * _s, root_ori_std=_rc.root_ori_std * _s,
                     w_action_rate=args.w_action_rate,
                     w_wrist=args.wrist_kernel,
                     wrist_std=args.wrist_std or _rc.body_pos_std * _s * args.wrist_std_mult,
                     wrist_frame=args.wrist_frame, w_wrist_ori=args.wrist_ori_kernel, wrist_ori_std=args.wrist_ori_std,
                     w_rate_ref=-args.rate_ref, w_foot=args.foot_stance, contact_floor=args.contact_floor,
                     w_body_scale=args.w_body_scale, w_root_pos=args.w_root_pos, w_root_xy_scale=args.w_root_xy_scale,
+                    w_root_xy_fine=args.w_root_xy_fine, root_xy_fine_std=args.root_xy_fine_std,
+                    w_wrist_world=args.w_wrist_world, wrist_world_std=args.wrist_world_std,
+                    stillness_root_gate_m=args.stillness_root_gate_m,
                     w_ankle=args.w_ankle, ankle_std=args.ankle_std,
                     w_ankle_ori=args.w_ankle_ori, ankle_ori_std=args.ankle_ori_std,
                     w_torso_ori=args.w_torso_ori, torso_ori_std=args.torso_ori_std,
