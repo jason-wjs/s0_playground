@@ -627,3 +627,47 @@ def test_broker_and_audit_reject_nested_private_fields(tmp_path, private):
         log.write_text(json.dumps(turn))
         assert audit_turns_zero_leakage(log, tmp_path)
         del nested[private]
+
+
+def test_rejected_client_schema_typo_is_not_flagged_as_leak(tmp_path):
+    base_turn = {
+        "turn_index": 1,
+        "timestamp_s": 1.0,
+        "elapsed_ms": 1.2,
+        "op": "execute",
+        "calls_used": 1,
+        "request": {
+            "observation_id": "obs_000001",
+            "command": {"duration_s": 0.5, "grip_at": "end"},
+        },
+        "response": {
+            "status": "rejected",
+            "reason": "INVALID_SCHEMA",
+            "message": "Unknown command keys ['grip_at']",
+            "details": {},
+            "calls_remaining": 17,
+        },
+        "image_rel_path": None,
+        "interface": "mcp",
+        "tool_surface": "public_mcp",
+        "perception_mode": "visual_only",
+        "actor_type": "llm_mcp",
+    }
+    log = tmp_path / "agent_turns.jsonl"
+    log.write_text(json.dumps(base_turn) + "\n")
+    assert audit_turns_zero_leakage(log, tmp_path) == []
+
+    # Privileged keys in even a rejected request must still fail the audit.
+    for bad_req in (
+        {"observation_id": "obs_000001", "command": {"qpos": [0.0]}},
+        {"observation_id": "obs_000001", "command": {"cam_pos_w": [0.0, 0.0, 1.0]}},
+        {"observation_id": "obs_000001", "command": {"object_name": "can"}},
+    ):
+        bad = {**base_turn, "request": bad_req}
+        log.write_text(json.dumps(bad) + "\n")
+        assert audit_turns_zero_leakage(log, tmp_path)
+
+    # Undeclared response keys on a rejected turn must still fail the audit.
+    bad_resp = {**base_turn, "response": {**base_turn["response"], "debug_state": 1}}
+    log.write_text(json.dumps(bad_resp) + "\n")
+    assert audit_turns_zero_leakage(log, tmp_path)

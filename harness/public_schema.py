@@ -155,6 +155,36 @@ def _project(value, schema):
     return value if value is None or isinstance(value, (str, int, float)) else _DROP
 
 
+_PRIVILEGED_REQUEST_KEYS = frozenset({
+    "qpos",
+    "qvel",
+    "cam_pos_w",
+    "pos_W",
+    "item_xy",
+    "target_pose_W",
+    "gt_pose",
+    "object_pose_O",
+    "object_name",
+    "look_at_object",
+    "world_pose",
+    "sim_state",
+    "image_jpeg_b64",
+})
+
+
+def _has_privileged_key(value) -> bool:
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if not isinstance(k, str) or k in _PRIVILEGED_REQUEST_KEYS or k.endswith(("_W", "_w")):
+                return True
+            if _has_privileged_key(v):
+                return True
+        return False
+    if isinstance(value, list):
+        return any(_has_privileged_key(item) for item in value)
+    return False
+
+
 def public_response(response, op=None):
     fields = _RESPONSES[op] if op else {k: v for fields in _RESPONSES.values() for k, v in fields.items()}
     return _project(response, {**_COMMON, **fields}) if isinstance(response, dict) else {}
@@ -172,4 +202,21 @@ def public_turn(turn):
         "request": _REQUESTS[op],
         "response": {**_COMMON, **_RESPONSES[op]},
     }
-    return _project(turn, schema) == turn
+    if _project(turn, schema) == turn:
+        return True
+    # A broker-rejected client schema typo (e.g. misplaced argument key) is not a
+    # simulator leak as long as top-level metadata and the full response stay strictly
+    # within the public schema and the rejected request carries no privileged keys.
+    resp = turn.get("response")
+    req = turn.get("request")
+    if (
+        isinstance(resp, dict)
+        and resp.get("status") == "rejected"
+        and resp.get("reason") in ("INVALID_SCHEMA", "INVALID_COMMAND")
+        and isinstance(req, dict)
+        and not _has_privileged_key(req)
+    ):
+        non_req_schema = {k: v for k, v in schema.items() if k != "request"}
+        non_req_turn = {k: v for k, v in turn.items() if k != "request"}
+        return _project(non_req_turn, non_req_schema) == non_req_turn
+    return False
