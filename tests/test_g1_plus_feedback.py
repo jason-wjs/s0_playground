@@ -53,6 +53,10 @@ def test_public_feedback_is_proprioceptive(mode, tmp_path):
         broker = RobotBroker(session, tmp_path)
         obs = broker.handle_request("observe")
         assert obs["exposure_sim_step"] == round(obs["sim_time_s"] * 50) == 25
+        assert obs["obs_audit_mode"] == mode.upper()
+        assert set(obs["cam_pose_O"]) == {"pos", "forward"}
+        assert set(obs["camera"]) == {"width", "height", "fovy_deg", "coord_range"}
+        assert set(obs["neck_state"]) == {"mode", "pitch_deg", "yaw_deg", "pitch_vel_deg_s", "yaw_vel_deg_s"}
         assert len(obs["hands"]["right"]["finger_q_rad"]) == 7
         res = broker.handle_request("execute", {
             "observation_id": obs["observation_id"],
@@ -60,7 +64,7 @@ def test_public_feedback_is_proprioceptive(mode, tmp_path):
         })
         assert res["status"] == "ok"
         assert res["steps_executed"] == res["observation"]["exposure_sim_step"] - obs["exposure_sim_step"] == 30
-        assert res["proprio_receipt"]["neck_yaw_deg"] == res["observation"]["neck"]["yaw_deg"]
+        assert res["proprio_receipt"]["neck_yaw_deg"] == res["observation"]["neck_state"]["yaw_deg"]
         assert res["proprio_receipt"]["left_finger_closure"] == 0.0
         assert "cmd_vs_measured" in session.commands[0]
     log = tmp_path / "agent_turns.jsonl"
@@ -95,7 +99,7 @@ def test_b2_telemetry_cannot_move_the_robot(monkeypatch, tmp_path):
         changed, after = sample(s)
         assert s.snapshot["cmd_vs_measured"]["pelvis_pos_err_m"] > 0.5
         np.testing.assert_array_equal(changed, baseline)
-        for key in ("hands", "neck", "pelvis_z_m", "upright"):
+        for key in ("hands", "neck_state", "cam_pose_O", "pelvis_z_m", "upright"):
             assert after[key] == before[key]
     assert json.loads((path / "manifest.json").read_text())["feedback_mode"] == "b2"
     assert replay_episode_headless(path)["max_qpos_diff"] == 0.0

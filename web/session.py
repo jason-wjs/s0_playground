@@ -406,6 +406,7 @@ class WebSimSession:
         self.body.reset(self.data, seed)
         self._encoder_rng = np.random.default_rng(seed)
         self._gaze = GazeController()
+        self._gaze_mode = "locked" if self.gaze_capability == "locked" else "angles"
         self.history = []
         self.commands = []
         self.frames = []
@@ -724,8 +725,8 @@ class WebSimSession:
             if obs is not None:
                 public["proprio_receipt"] = {
                     "grip": {side: obs["hands"][side]["grip"] for side in SIDES},
-                    "neck_pitch_deg": obs["neck"]["pitch_deg"],
-                    "neck_yaw_deg": obs["neck"]["yaw_deg"],
+                    "neck_pitch_deg": obs["neck_state"]["pitch_deg"],
+                    "neck_yaw_deg": obs["neck_state"]["yaw_deg"],
                     "pelvis_z_m": obs["pelvis_z_m"],
                     "upright": obs["upright"],
                     **{f"{side}_{key}": obs["hands"][side][key]
@@ -794,7 +795,9 @@ class WebSimSession:
                 pos, rot = self._torso()
                 aim = look_at(rot.T @ (target_w - pos))
                 self._gaze.goal[:] = aim["pitch_rad"], aim["yaw_rad"]
-            elif t == 0:
+                self._gaze_mode = "target_O"
+            elif t == 0 and gaze:
+                self._gaze_mode = "angles"
                 for i, key in enumerate(("pitch_deg", "yaw_deg")):
                     if key in gaze:
                         self._gaze.goal[i] = math.radians(gaze[key])
@@ -810,6 +813,7 @@ class WebSimSession:
                 if command.get("pause_after_observe"):
                     if self.gaze_capability != "locked":
                         self._gaze.hold(self.data.qpos[self.body.aux_q])
+                        self._gaze_mode = "angles"
                     paused_for_replan = True
                     if self.feedback_mode != "b2":
                         break
@@ -944,17 +948,25 @@ class WebSimSession:
             # Use the same encoder estimate for public pose and RGB-D unprojection.
             params["cam_pos_w"] = torso_pos + torso_w @ pos
             params["cam_rot_w"] = torso_w @ rot
-            proprioception["neck"] = {
-                "pitch_deg": math.degrees(angles[0]),
-                "yaw_deg": math.degrees(angles[1]),
-                "pitch_limits_deg": list(PITCH_LIMITS_DEG),
-                "yaw_limits_deg": list(YAW_LIMITS_DEG),
-                "cam_pose_O": {
-                    "pos": start.obs_frame.world_to_O_point(params["cam_pos_w"]).tolist(),
-                    "forward": start.obs_frame.world_to_O_vec(-params["cam_rot_w"][:, 2]).tolist(),
-                },
-                "locked": self.body.neck_locked,
+            neck = {"pitch_deg": math.degrees(angles[0]), "yaw_deg": math.degrees(angles[1])}
+            camera_pose_O = {
+                "pos": start.obs_frame.world_to_O_point(params["cam_pos_w"]).tolist(),
+                "forward": start.obs_frame.world_to_O_vec(-params["cam_rot_w"][:, 2]).tolist(),
             }
+            if self.odometry is None:
+                proprioception["neck"] = dict(
+                    neck, pitch_limits_deg=list(PITCH_LIMITS_DEG), yaw_limits_deg=list(YAW_LIMITS_DEG),
+                    cam_pose_O=camera_pose_O, locked=self.body.neck_locked,
+                )
+            else:
+                # Sample all H3 fields at exposure, including encoder velocities.
+                vp, vy = self.data.qvel[self.body.aux_v]
+                proprioception.update(
+                    obs_audit_mode=self.feedback_mode.upper(), cam_pose_O=camera_pose_O,
+                    exposure_sim_step=self._seq,
+                    neck_state=dict(neck, mode=self._gaze_mode,
+                                    pitch_vel_deg_s=math.degrees(vp), yaw_vel_deg_s=math.degrees(vy)),
+                )
         else:
             params["cam_pos_w"] = cam.xpos.copy()
             params["cam_rot_w"] = cam.xmat.reshape(3, 3).copy()
@@ -987,8 +999,9 @@ class WebSimSession:
             if self.odometry is not None and self.dex3_pocket:
                 hands[side].update(self.world.hand_controller.proprioception(self.data, side, self.grip[side]))
         torso = Rotation.from_quat(np.roll(start.sparse5_quat_O[1], -1))
-        if self.odometry is not None:
-            proprioception["exposure_sim_step"] = self._seq
+        camera = {"width": 480, "height": 360, "fovy_deg": fovy, "coord_range": [0, 1000]}
+        if self.odometry is None:
+            camera["intrinsics"] = camera_intrinsics(480, 360, fovy)
         return {
             **proprioception,
             "observation_id": oid,
@@ -1000,13 +1013,7 @@ class WebSimSession:
             "upright": bool(not self.fell and 1 - 2 * np.sum(start.sparse5_quat_O[0, 1:3] ** 2) >= 0.75),
             "pelvis_z_m": float(start.sparse5_pos_O[0, 2]),
             "torso_rpy_deg": torso.as_euler("xyz", degrees=True).tolist(),
-            "camera": {
-                "width": 480,
-                "height": 360,
-                "fovy_deg": fovy,
-                "coord_range": [0, 1000],
-                "intrinsics": camera_intrinsics(480, 360, fovy),
-            },
+            "camera": camera,
         }
 
     def observe(self):

@@ -1,0 +1,301 @@
+"""Replay one non-semantic G1+ sequence on Web, MCP or HRD EmptyEnv.
+
+Run each backend in its own environment. Run "compare" under HRD to validate
+all three traces with its public schema. Passing covers actions and clocks.
+Palm and gaze differences are reported separately because the plants differ.
+"""
+
+import argparse
+import hashlib
+import json
+import math
+import subprocess
+import sys
+from functools import partial
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+def requests():
+    target = [0.48, -0.16, 0.83]
+    return (
+        ("neck", {"duration_s": 0.6, "gaze": {"yaw_deg": -25, "pitch_deg": 12}}),
+        ("point", {"duration_s": 0.7, "gaze": {"target_O": target, "stabilize": False}}),
+        (
+            "walk",
+            {
+                "duration_s": 1.8,
+                "wait_s": 0.2,
+                "base_move": {"target_xy": [0.3, 0.0], "turn_deg": 0},
+                "gaze": {"target_O": [0.75, -0.16, 0.83], "stabilize": True},
+            },
+        ),
+        ("reobserve", {"duration_s": 0.8, "gaze": {"yaw_deg": 16, "pitch_deg": 5}, "observe_at": [0.5]}),
+        (
+            "reach",
+            {
+                "duration_s": 1.4,
+                "wait_s": 0.2,
+                "hands": {
+                    "right": {
+                        "frame": "O",
+                        "waypoints": [{"pos": [0.34, -0.19, 0.86], "orientation": "inward"}],
+                        "grip": "power",
+                        "grip_at": "end",
+                    }
+                },
+            },
+        ),
+        ("lower", {"duration_s": 1.5, "pelvis_z": 0.66, "torso_rpy_deg": [0, 18, 0]}),
+        (
+            "return",
+            {
+                "duration_s": 1.4,
+                "wait_s": 0.2,
+                "pelvis_z": 0.76,
+                "torso_rpy_deg": [0, 0, 0],
+                "hands": {"right": {"home": True, "grip": "open"}},
+            },
+        ),
+        (
+            "interrupt",
+            {"duration_s": 1.8, "base_move": {"target_xy": [0.48, 0], "turn_deg": 0}, "observe_at": [0.5]},
+        ),
+        ("resume", {"duration_s": 1.4, "wait_s": 0.2, "base_move": {"target_xy": [-0.16, 0], "turn_deg": 0}}),
+    )
+
+
+def _api(session, out):
+    """Exercise the MCP handler and broker including their JSON allowlists."""
+    from harness.broker import RobotBroker
+    from harness.mcp_server import MCPServerHandler
+
+    broker = RobotBroker(session, out / "broker")
+
+    class Client:
+        call = broker.handle_request
+
+    handler = MCPServerHandler(Client(), session.gaze_capability, measurement_refs=True)
+
+    def rpc(op, params):
+        msg = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "robot_" + op, "arguments": params},
+        }
+        return json.loads(handler.handle_message(msg)["result"]["content"][0]["text"])
+
+    return rpc
+
+
+def _state(obs):
+    return {k: v for k, v in obs.items() if k not in ("rgb", "image_mime", "image_jpeg_b64", "status")}
+
+
+def _gap(s, ticks):
+    before = s.idle_ticks
+    for _ in range(ticks):
+        if s.fell:
+            break
+        s._idle()
+    return s.idle_ticks - before
+
+
+def _sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def run(backend, out, policy):
+    out.mkdir(exist_ok=False, parents=True)
+    hrd = backend == "hrd"
+    bundle = yaml.safe_load(policy.read_text())
+    report = {
+        "backend": backend,
+        "git_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+        "policy_sha256": _sha(policy.parent / bundle["model_path"]),
+        "yaml_sha256": _sha(policy),
+        "clock": "paused with explicit idle ticks",
+        "trace": [],
+    }
+    if hrd:
+        from hrd.g1plus import session as native
+
+        report["native_sha256"] = _sha(native.__file__)
+        s = native.G1PlusHarnessSession(
+            "EmptyEnv",
+            out / "native",
+            policy_yaml=policy,
+            paused=True,
+            obs_audit_mode="B2",
+            ignore_step_budget=True,
+        )
+    else:
+        from web.session import WebSimSession
+
+        s = WebSimSession(
+            robot="unitree_g1_plus", policy_yaml=policy, hand_id="dex3_1", paused=True, feedback_mode="b2"
+        )
+    try:
+        rpc = _api(s, out) if backend == "mcp" else None
+        obs = rpc("observe", {}) if rpc else s.observe()
+        report["initial"] = _state(obs)
+        if hrd:
+            report["feedback"] = s.runtime_audit_meta()
+        for name, command in requests():
+            gap = 150 if name in ("resume", "return") else 0
+            if gap:
+                actual = s.step_idle_wait(gap / 50) if hrd else s._call(partial(_gap, s, gap))
+                if actual != gap:
+                    raise ValueError(f"Short idle in {name}: {actual}/{gap}")
+            # The first intermediate view ends HRD's action. Web supports sampling
+            # without stopping too, so request the same stop explicitly.
+            if "observe_at" in command and not hrd:
+                command = dict(command, pause_after_observe=True)
+            oid = obs["observation_id"]
+            result = (
+                rpc("execute", {"observation_id": oid, "command": command}) if rpc else s.execute(command, oid)
+            )
+            obs = result.get("observation")
+            row = {
+                "name": name,
+                "command": command,
+                "observation_id": oid,
+                "gap": gap,
+                "status": result["status"],
+                "reason": result.get("reason", result.get("stop_reason")),
+                "ticks": result.get("steps_executed", 0),
+                "planned": result.get("planned_steps"),
+                "feedback": result.get("proprio_receipt"),
+                "observation": _state(obs) if obs else None,
+                "receipt_keys": sorted(result),
+            }
+            report["trace"].append(row)
+            if not obs:
+                break
+        if not hrd:
+            s.save_episode(out / "episode")
+            report["qpos_sha256"] = hashlib.sha256(b"".join(f["qpos"].tobytes() for f in s.frames)).hexdigest()
+    finally:
+        s.close()
+    (out / "trace.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+
+
+def compare(out):
+    from hrd.verify.isolation import (
+        validate_proprio_receipt,
+        validate_public_command,
+        validate_public_observation,
+    )
+
+    traces = [json.loads((out / name / "trace.json").read_text()) for name in ("hrd", "web", "mcp")]
+    native, web, mcp = traces
+    if len({(r["policy_sha256"], r["yaml_sha256"], r["git_sha"]) for r in traces}) != 1:
+        raise ValueError("Different policy bundles or S0 revisions")
+    if web["qpos_sha256"] != mcp["qpos_sha256"]:
+        raise ValueError("Web and MCP physics differ")
+    budget_s = native["initial"]["sim_time_budget_s"]
+    summary = []
+
+    def check(run, obs, step):
+        if run is mcp and obs is run["initial"]:
+            # MCP wraps robot_observe in the broker's call budget.
+            obs = {k: v for k, v in obs.items() if k != "calls_remaining"}
+            if obs != web["initial"]:
+                raise ValueError("Different initial MCP and Web observations")
+        # Only HRD defines a task budget. Project its documented clock
+        # onto the two unbudgeted Web traces for schema validation.
+        if run is not native:
+            left = max(0, round(50 * budget_s) - step)
+            obs = dict(obs, sim_time_budget_s=budget_s, steps_remaining=left, sim_time_remaining_s=left / 50)
+        validate_public_observation(obs, step=step)
+        if obs["exposure_sim_step"] != step or obs["fell"] or obs["obs_audit_mode"] != "B2":
+            raise ValueError(f"Unexpected exposure or state in {run['backend']} at {step}")
+
+    for run in traces:
+        previous = run["initial"]
+        step = 25
+
+        check(run, previous, step)
+        for (name, cmd), row in zip(requests(), run["trace"], strict=True):
+            action = row["command"].copy()
+            stop = "observe_at" in cmd
+            if stop and run is not native and action.pop("pause_after_observe", None) is not True:
+                raise ValueError(f"Missing stop in {name}")
+            validate_public_command(action)
+            validate_proprio_receipt(row["feedback"])
+            nominal = round(50 * (cmd["duration_s"] + cmd.get("wait_s", 0)))
+            ticks = round(nominal * cmd["observe_at"][0]) if stop else nominal
+            if (
+                name != row["name"]
+                or cmd != action
+                or row["observation_id"] != previous["observation_id"]
+                or row["ticks"] != ticks
+                or row["gap"] != (150 if name in ("resume", "return") else 0)
+                or row["reason"] != ("observe_at" if stop else "completed")
+                or row["status"] != ("paused_for_replan" if stop and run is not native else "ok")
+                or stop
+                and row["planned"] != nominal
+                or set(row["receipt_keys"])
+                & {
+                    "cmd_vs_measured",
+                    "base_odom",
+                    "idle_pelvis_drift_m",
+                    "idle_palm_drift_m",
+                    "self_coll_pct",
+                    "torque_sat_pct",
+                }
+            ):
+                raise ValueError(f"Contract mismatch in {run['backend']} at {name}")
+            step += ticks + row["gap"]
+            previous = row["observation"]
+            check(run, previous, step)
+    for a, b, c in zip(*(r["trace"] for r in traces), strict=True):
+        x, y = a["observation"], b["observation"]
+        if (
+            y != c["observation"]
+            or b["feedback"] != c["feedback"]
+            or a["feedback"]["grip"] != b["feedback"]["grip"]
+        ):
+            raise ValueError(f"Observation or grip mismatch in {a['name']}")
+        summary.append(
+            dict(
+                name=a["name"],
+                ticks=a["ticks"],
+                exposure=y["exposure_sim_step"],
+                **{
+                    side + "_palm_mm": 1000
+                    * math.dist(x["hands"][side]["palm_pos_O"], y["hands"][side]["palm_pos_O"])
+                    for side in ("left", "right")
+                },
+                **{axis: y["neck_state"][axis] - x["neck_state"][axis] for axis in ("pitch_deg", "yaw_deg")},
+            )
+        )
+    result = {
+        "action_ticks": sum(r["ticks"] for r in summary),
+        "last_step": step,
+        "requests": summary,
+        "fovy_deg": {t["backend"]: t["initial"]["camera"]["fovy_deg"] for t in traces},
+    }
+    (out / "comparison.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+    print(
+        f"PASS {len(summary)} actions, {step} total ticks. See {out / 'comparison.json'} for pose differences."
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("backend", choices=["web", "mcp", "hrd", "compare"])
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--policy", type=Path)
+    args = parser.parse_args()
+    if args.backend == "compare":
+        compare(args.out)
+    elif args.policy:
+        run(args.backend, args.out / args.backend, args.policy.resolve())
+    else:
+        parser.error("--policy is required for a rollout")

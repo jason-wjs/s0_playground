@@ -27,6 +27,12 @@ _OBSERVATION = {
     **_BUDGET,
     "torso_rpy_deg": _VECTOR,
     "hands": {"left": _HAND, "right": _HAND},
+    "obs_audit_mode": str,
+    "cam_pose_O": {"pos": _VECTOR, "forward": _VECTOR},
+    "neck_state": {
+        "mode": str, "pitch_deg": float, "yaw_deg": float,
+        "pitch_vel_deg_s": float, "yaw_vel_deg_s": float,
+    },
     "camera": {
         **_fields("width height fovy_deg"),
         "coord_range": _VECTOR,

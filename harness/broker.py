@@ -602,7 +602,7 @@ def build_codex_system_prompt(
         camera_tip = (
             f"- Head camera {camera} is pitched {camera_tilt_deg:g} deg down at neutral. "
             "In command.gaze, set pitch_deg (positive down) and/or yaw_deg (positive left) "
-            "within observed neck limits. Gaze alone holds the body for duration_s (default 0.6)."
+            "within the tool limits. Gaze alone holds the body for duration_s (default 0.6)."
         )
         if gaze_capability in ("target", "stabilize", "full"):
             camera_tip += " Alternatively set gaze.target_O to a measured [x,y,z] in the current O."
