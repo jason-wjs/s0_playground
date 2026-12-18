@@ -148,6 +148,33 @@ def test_b2_pause_stops_at_exposure_and_revokes_the_previous_observation(tmp_pat
     assert replay_episode_headless(path)["max_qpos_diff"] == 0.0
 
 
+def test_live_terminal_exposure_uses_the_final_control_interval(monkeypatch):
+    from types import SimpleNamespace
+
+    with _session() as s:
+        def measure():
+            clock = [10.0]
+            def advance(seconds):
+                clock[0] += seconds
+
+            def expose():
+                advance(0.012)
+                return {"exposure_sim_step": s._seq}
+
+            with monkeypatch.context() as patch:
+                patch.setattr("web.session.time", SimpleNamespace(monotonic=lambda: clock[0]))
+                patch.setattr(s, "paused", False)
+                patch.setattr(s._cancel, "wait", advance)
+                patch.setattr(s, "_observe", expose)
+                receipt = s._execute({"gaze": {"pitch_deg": 2}}, None, "manual", True, False)
+                return receipt, clock[0], s._next_tick
+
+        result, end, next_tick = s._call(measure)
+        assert result["observation"]["exposure_sim_step"] == 25 + result["steps_executed"]
+        assert end == pytest.approx(10 + result["duration_s"])
+        assert next_tick == end
+
+
 def test_surprise_cancellation_lands_without_extra_steps_or_advancing_hand_targets(tmp_path):
     with _session() as s:
         command = {

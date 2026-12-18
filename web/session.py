@@ -310,8 +310,12 @@ class WebSimSession:
                 try:
                     before = len(self.history)
                     was_paused = self.paused
+                    self._next_tick = deadline
                     value = fn()
-                    if before != len(self.history) or (was_paused and not self.paused):
+                    if self._next_tick != deadline:
+                        # A paced B2 request already accounts for its last interval.
+                        deadline = self._next_tick
+                    elif before != len(self.history) or (was_paused and not self.paused):
                         deadline = time.monotonic() + DT
                     result.set_result(value)
                 except Exception as exc:  # noqa: BLE001 - propagate the original exception to the caller
@@ -824,7 +828,12 @@ class WebSimSession:
                 ticks = {len(poses)} if len(poses) < entry["planned_steps"] else set()
         intermediate = []
         paused_for_replan = False
+        live = self.feedback_mode == "b2" and not self.paused
         deadline = time.monotonic()
+        if live and self.frames and deadline < self._next_tick:
+            # A request can arrive partway through an idle control interval.
+            deadline = self._next_tick
+            self._cancel.wait(max(0, deadline - time.monotonic()))
         for t in range(limit):
             if self._cancel.is_set() or self._closed.is_set():
                 break
@@ -856,7 +865,8 @@ class WebSimSession:
                         break
             if not self.paused or realtime:
                 deadline += DT
-                self._cancel.wait(max(0, deadline - time.monotonic()))
+                if not live or t + 1 < limit:
+                    self._cancel.wait(max(0, deadline - time.monotonic()))
         count = len(self.frames) - start_tick
         errors = _errors(
             self._palms(self.judge_reference(self.sparse5_ref)),
@@ -896,6 +906,11 @@ class WebSimSession:
             result["observation"] = intermediate[0]
         elif observe and status != "cancelled" and not self._closed.is_set():
             result["observation"] = self._observe()
+        if live and count:
+            # Render the final exposure within the last interval. Never wait
+            # another DT after rendering or run a burst to repay a slow frame.
+            self._next_tick = max(deadline, time.monotonic())
+            self._cancel.wait(max(0, deadline - time.monotonic()))
         return result
 
     def _metrics(self, start=0):
