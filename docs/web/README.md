@@ -15,6 +15,7 @@ Expand **Session Setup**, select **Robot**, **Hand**, **Tracker**, **Scene**, **
 | Robot | Physical hands |
 | --- | --- |
 | `unitree_g1` | `dex3_1`, `brainco_revo2`, `inspire_rh56` |
+| `unitree_g1_plus` | `dex3_1` with independent neck PD |
 | `agibot_a3` | `omnihand_std` with closed-chain body |
 | `unitree_h2` | `inspire_rh56` |
 
@@ -30,6 +31,58 @@ MUJOCO_GL=egl uv run s0-web --robot unitree_g1 --hand dex3_1 --scene empty_sandb
 # tele3 with v3/v4 bundles
 S0_DEPLOY_ROOT=/data_sjy/sjy/s0_playground/runs/deploy MUJOCO_GL=egl uv run s0-web --port 8080
 ```
+
+## G1+ execution candidate
+
+Select the native G1+ policy explicitly. Place the YAML, its referenced ONNX model and any sidecars together. The example assumes the T9 bundle is already available locally. The public checkout does not supply the weights.
+
+```bash
+export POLICY="$PWD/outputs/deploy/unitree_g1_plus_s2_v1/policy_s2.yaml"
+export MUJOCO_GL=egl
+uv run s0-web --robot unitree_g1_plus --hand dex3_1 --feedback-mode b2 \
+  --policy-yaml "$POLICY" --scene g1p_bilateral_can_search --port 8080
+```
+
+| Mode | Agent feedback | Online control |
+| --- | --- | --- |
+| `b0` (default) | Historical tracking and simulation metrics | Simulator root pose |
+| `b1` | Encoders, gyro, kinematics and head RGB-D | Historical controller, including simulator root pose |
+| `b2` | Same public sensor interface | Estimated root pose and forward kinematics |
+
+The mode stays fixed when reloading a world. B1 and B2 require G1+ with a native tracker. B2 also changes the online gait, hand stabilization and timing, so a B1/B2 comparison includes more than a change in sensors. Use the same ONNX and declared PD sources for paired runs. The 29-joint tracker still consumes Sparse5. Gaze and finger commands drive separate controllers. In Web, locking the gaze holds the neck at zero by PD. It does not remove its mass or joints.
+
+**Coordinate frame.** Each observation defines a local frame O on the floor below the pelvis, with X forward, Y left and Z up. Every point in a command refers to that exposure. The estimator starts upright, integrates the pelvis gyro and infers translation from near-ground sole points. It assumes continuous support on a level surface. Common foot slip, slopes and gyro bias can move the estimate. Refresh the view after travel. The simulation judge separately fixes the physical goal at exposure and never recentres it at arrival.
+
+**Shorter reaches.** With B1 or B2, use a point from the latest `robot_perceive` result or supply the normalized pixel directly. For example, replace the position of a hand waypoint in frame O with one of the following objects.
+
+```json
+{"measurement_id": "ID_FROM_THE_LATEST_VIEW", "offset_O": [-0.09, 0, 0.06]}
+```
+```json
+{"norm_xy": [510, 620], "offset_O": [-0.09, 0, 0.06]}
+```
+
+Pixels use a 0–1000 scale. Offsets are in metres along O axes. A pixel measures a visible surface, which can differ from the object's centre. An updated depth check can reject a changed surface during a wait. It cannot distinguish objects at the same depth. Reobserve after a stale point. Use numerical waypoints when exchanging traces with a harness that has no point references.
+
+**Time and interrupts.** In B2, `duration_s` plus `wait_s` counts 20 ms intervals after the initial pose. Check `planned_steps` for stretching. `observe_at` samples intermediate views. Set `pause_after_observe: true` to end the command at the first requested view and plan again. In Unpaused mode the simulator keeps balancing between calls, even after a replan stop. Read `exposure_sim_step` on the returned image. Do not replay the rest of the interrupted command from the old O frame.
+
+### Verify the G1+ handoff
+
+The following smoke checks use the policy above and write outside the source tree. The four-way comparison requires a separately installed HRD Iter 8 environment with `hrd.g1plus`, `hrd.verify`, and LocoManiLab. Set `HRD_PYTHON` to its interpreter. Make the matching HRD source and LocoManiLab packages importable there. Run sequentially, using a fresh output directory and the same clean S0 revision for all arms.
+
+```bash
+OUT=$(mktemp -d)
+uv run s0-web --headless-parity --robot unitree_g1_plus --hand dex3_1 \
+  --policy-yaml "$POLICY" --feedback-mode b2 --output "$OUT/tracking.json"
+for arm in web mcp; do
+  uv run python scripts/check_g1_plus_interface.py "$arm" --out "$OUT" --policy "$POLICY"
+done
+for arm in hrd lab compare; do
+  "$HRD_PYTHON" scripts/check_g1_plus_interface.py "$arm" --out "$OUT" --policy "$POLICY"
+done
+```
+
+`web` runs direct S0 calls and `mcp` uses the tool broker. `hrd` runs HRD's own controller. `lab` mounts S0 on HRD's isolated EmptyEnv. The comparison maps the first intermediate view to HRD's stop convention, supplies HRD budget fields to its validator, and checks commands, step counts, public fields and Web/MCP physics. Inspect `comparison.json` for the pose and camera differences. This test uses explicit wait ticks with a paused clock. It establishes neither wall-clock performance nor downstream task success. Save complete episodes for cold replay. Keep trajectories, command diagnostics, verifier output and simulator measurements out of the model's conversation.
 
 ## Manual Sandbox
 
