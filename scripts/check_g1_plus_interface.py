@@ -14,7 +14,9 @@ import json
 import math
 import subprocess
 import sys
+from contextlib import ExitStack
 from functools import partial
+from itertools import count
 from pathlib import Path
 
 import yaml
@@ -72,28 +74,39 @@ def requests():
     )
 
 
-def _api(session, out):
-    """Exercise the MCP handler and broker including their JSON allowlists."""
+def _api(session, out, stack):
+    """Use the same stdio server and private broker socket as a CLI agent."""
     from harness.broker import RobotBroker
-    from harness.mcp_server import MCPServerHandler
+    from harness.mcp_server import MCP_PROTOCOL_VERSION
 
     broker = RobotBroker(session, out / "broker")
+    socket = broker.start()
+    stack.callback(broker.stop)
+    process = stack.enter_context(subprocess.Popen(
+        [sys.executable, "-m", "harness.mcp_server", "--socket", str(socket),
+         "--gaze-capability", session.gaze_capability, "--measurement-refs",
+         "--grip-modes", *session.grip_modes],
+        cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8",
+    ))
+    ids = count()
 
-    class Client:
-        call = broker.handle_request
+    def call(method, params):
+        request_id = next(ids)
+        message = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+        print(json.dumps(message), file=process.stdin, flush=True)
+        reply = json.loads(process.stdout.readline())
+        if reply.get("id") != request_id or "result" not in reply:
+            raise ValueError(f"MCP failed at {method}")
+        return reply["result"]
 
-    handler = MCPServerHandler(Client(), session.gaze_capability, measurement_refs=True, grip_modes=session.grip_modes)
-    tools = handler.handle_message({"jsonrpc": "2.0", "id": 0, "method": "tools/list"})["result"]["tools"]
+    call("initialize", {"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {},
+                        "clientInfo": {"name": "s0-interface-check", "version": "1"}})
+    print('{"jsonrpc":"2.0","method":"notifications/initialized"}', file=process.stdin, flush=True)
+    tools = call("tools/list", {})["tools"]
     (out / "tools.json").write_text(json.dumps(tools, sort_keys=True, indent=2) + "\n")
 
     def rpc(op, params):
-        msg = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": "robot_" + op, "arguments": params},
-        }
-        result = handler.handle_message(msg)["result"]
+        result = call("tools/call", {"name": "robot_" + op, "arguments": params})
         # Every stop in this trace returns one new view, even at observe_at.
         if result["isError"] or len(result["content"]) != 2:
             raise ValueError(f"Expected one public JPEG for {op}")
@@ -164,8 +177,9 @@ def run(backend, out, policy, *, dojo_scene=None):
 
         s = WebSimSession(robot="unitree_g1_plus", policy_yaml=policy, hand_id="dex3_1", paused=True,
                           feedback_mode="b2", pd_source="robot", effort_source="robot")
-    try:
-        rpc = _api(s, out) if backend == "mcp" else None
+    with ExitStack() as stack:
+        stack.callback(s.close)
+        rpc = _api(s, out, stack) if backend == "mcp" else None
         if rpc:
             report["tools_sha256"] = _sha(out / "tools.json")
 
@@ -224,8 +238,6 @@ def run(backend, out, policy, *, dojo_scene=None):
             if backend in ("web", "mcp"):
                 s.save_episode(out / "episode")
             report["qpos_sha256"] = hashlib.sha256(b"".join(f["qpos"].tobytes() for f in s.frames)).hexdigest()
-    finally:
-        s.close()
     (out / "trace.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
 
 
