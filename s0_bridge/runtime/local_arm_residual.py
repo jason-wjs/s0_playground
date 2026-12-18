@@ -49,12 +49,18 @@ class LocalArmResidualController:
         self._rise = -math.expm1(-dt / 0.15)
         self._fall = math.exp(-dt / 0.08)
         self._leak = math.exp(-dt / 25.0)
+        self._unwind = math.exp(-dt / 0.12)
+        self._leg_ema_alpha = -math.expm1(-dt / 0.08)
         spec = get_robot_spec(robot)
         m = self._model = mj.MjModel.from_xml_path(str(spec.mjcf_path))
         self._data = mj.MjData(m)
         self._data.qpos.fill(0)  # fixed origin, auxiliary neck neutral
         joints = np.array([m.joint(name).id for name in spec.joint_names])
         self._body_q = m.jnt_qposadr[joints]
+        self._legs = np.array([
+            i for i, name in enumerate(spec.joint_names)
+            if any(tok in name for tok in ("hip", "knee", "ankle"))
+        ])
         self._arms = np.array([
             spec.joint_names.index(f"{side}_{joint}_joint")
             for side in ("left", "right") for joint in _ARM_JOINTS
@@ -74,6 +80,8 @@ class LocalArmResidualController:
         self._alpha = 0.0
         self._integral.fill(0)
         self._delta.fill(0)
+        self._leg_qd_ema = None
+        self._legs_quiet = False
 
     def _solve(self, q, ref, ref_yaw):
         m, d = self._model, self._data
@@ -100,8 +108,11 @@ class LocalArmResidualController:
             _deadband(ori, math.radians(0.5))
 
             # Store the integral contribution in metres (Ki = 5/s).
+            # Component-wise anti-windup: unwind only axes where error opposes stored integral,
+            # preserving perpendicular gravity/payload hold and full steady-state DC gain.
             integral = self._integral[i]
-            integral *= self._leak
+            opposing = (pos * integral) < -1e-6
+            integral *= np.where(opposing, self._unwind, self._leak)
             integral += (5.0 * self.dt * self._alpha) * pos
             norm = math.sqrt(integral @ integral)
             if norm > 0.04:
@@ -118,12 +129,13 @@ class LocalArmResidualController:
     def step(self, q_meas, qd_meas, root_quat_wxyz, root_angvel_b, ref_kp, q_des_base):
         """Return the corrected target and diagnostics for one governed window."""
         q = np.asarray(q_meas, dtype=float).reshape(29)
+        qd = np.asarray(qd_meas, dtype=float).reshape(29)
         out = np.array(q_des_base, dtype=float, copy=True).reshape(29)
         imu = np.asarray(root_quat_wxyz, dtype=float).reshape(4)
         gyro = np.asarray(root_angvel_b, dtype=float).reshape(3)
         ref = np.asarray(ref_kp, dtype=float).reshape(-1, 6, 7)
         if len(ref) < 2 or not all(
-            np.isfinite(x).all() for x in (q, np.asarray(qd_meas).reshape(29), out, imu, gyro, ref)
+            np.isfinite(x).all() for x in (q, qd, out, imu, gyro, ref)
         ):
             raise ValueError("Expected finite body state, command and a nonempty lookahead")
 
@@ -145,13 +157,28 @@ class LocalArmResidualController:
         unwrapped_yaw = np.concatenate(([0.0], np.cumsum(yaw_steps)))
         max_yaw_excursion = float(np.max(np.abs(unwrapped_yaw)))
         total_yaw_path = float(np.sum(np.abs(yaw_steps)))
+        # Check reference foot vertical swing (world SE(2)+Z invariant up to float32 quantization
+        # margin eps_pos=1e-4 at world offsets <= 10 m) and hysteresis-filtered leg joint speeds so
+        # C1 stays off during stepping/mid-stride braking without dropping on brief wrench recoil.
+        feet_z = ref[:, 4:6, 2]
+        foot_z_excursion = float(np.max(np.abs(feet_z - feet_z[0:1])))
+        foot_z_path = float(np.sum(np.abs(np.diff(feet_z, axis=0)), axis=0).max())
+        max_leg_qd = float(np.max(np.abs(qd[self._legs]))) if len(self._legs) else 0.0
+        if self._leg_qd_ema is None:
+            self._leg_qd_ema = max_leg_qd
+        else:
+            self._leg_qd_ema += self._leg_ema_alpha * (max_leg_qd - self._leg_qd_ema)
         # Float32-aware tolerance: governor outputs float32 world coords (~1e-6 m at 10 m world offset).
         eps_pos = 1e-4
         eps_ang = 1e-4
+        leg_thresh = (0.90 if self._legs_quiet else 0.45) + eps_ang
+        self._legs_quiet = self._leg_qd_ema <= leg_thresh
         active = (
             upright >= 0.80 - eps_ang
             and float(gyro @ gyro) <= 1.2**2 + eps_ang
+            and self._legs_quiet
             and max(max_excursion, step_path) <= 0.05 * horizon + eps_pos
+            and max(foot_z_excursion, foot_z_path) <= 0.015 + eps_pos
             and max(max_yaw_excursion, total_yaw_path) <= 0.15 * horizon + eps_ang
         )
         if active:

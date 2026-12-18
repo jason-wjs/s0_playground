@@ -134,40 +134,55 @@ def test_reversal_motion_and_out_of_range_base(robot, controller):
     assert d_bad["max_delta_rad"] == 0.0
 
 
-@pytest.mark.parametrize("reason", ["walk", "turn", "tilt", "gyro"])
+@pytest.mark.parametrize("reason", ["walk", "turn", "tilt", "gyro", "leg_qd", "foot_swing"])
 def test_stance_gate_and_smooth_exit(robot, controller, reason):
     q = robot.q
     hold = _window(robot.fk(q))
     hold[:, 2, 0] += 0.1
     ref = hold.copy()
-    attitude, gyro = IDENTITY, ZERO
+    attitude, gyro, qd = IDENTITY, ZERO, q * 0
     if reason == "walk":
         ref[:, 0, 1] += np.linspace(0, 0.05, len(ref))  # 0.25 m/s
     elif reason == "turn":
         ref[-1, 0, 3:] = Rotation.from_euler("z", -0.04).as_quat(scalar_first=True)
     elif reason == "tilt":
         attitude = Rotation.from_euler("x", 0.7).as_quat(scalar_first=True)
-    else:
+    elif reason == "gyro":
         gyro = [0.9, -0.9, 0]
-    unsafe = q, q * 0, attitude, gyro, ref, q
+    elif reason == "leg_qd":
+        qd = np.zeros_like(q)
+        qd[controller._legs[0]] = 1.5
+    else:
+        ref[:, 4, 2] += np.linspace(0, 0.05, len(ref))
+    unsafe = q, qd, attitude, gyro, ref, q
     np.testing.assert_array_equal(controller.step(*unsafe)[0], q)
+    controller.reset()
     alpha = 0.0
     for _ in range(20):
         previous, diag = controller.step(q, q * 0, IDENTITY, ZERO, hold, q)
         assert alpha < diag["alpha"] < 1
         alpha = diag["alpha"]
     assert diag["max_delta_rad"] > 0.05
-    for tick in range(50):
+    # Hysteresis on leg_qd takes a few ticks of sustained high velocity before decaying.
+    exiting = False
+    for tick in range(70):
         corrected, diag = controller.step(*unsafe)
-        assert 0 <= diag["alpha"] <= alpha
-        if tick == 0:
-            assert 0 < diag["alpha"] < alpha
-            assert diag["max_delta_rad"] > 0
-        assert np.all(np.abs(corrected - q) <= np.abs(previous - q) + 1e-12)
+        if reason != "leg_qd":
+            assert 0 <= diag["alpha"] <= alpha
+            if tick == 0:
+                assert 0 < diag["alpha"] < alpha
+                assert diag["max_delta_rad"] > 0
+            assert np.all(np.abs(corrected - q) <= np.abs(previous - q) + 1e-12)
+        else:
+            if diag["alpha"] < alpha:
+                exiting = True
+            if exiting:
+                assert 0 <= diag["alpha"] <= alpha
         assert np.max(np.abs(corrected - previous)) <= 0.03 + 1e-12
         previous, alpha = corrected, diag["alpha"]
     assert alpha == diag["max_delta_rad"] == 0
     np.testing.assert_array_equal(corrected, q)
+    controller.reset()
     np.testing.assert_array_equal(controller.step(q, q * 0, IDENTITY, ZERO, _window(robot.fk(q)), q)[0], q)
 
 
@@ -243,6 +258,70 @@ def test_kinematic_convergence_and_latency(robot, controller):
     mean_ms = elapsed / ticks / 1e6
     print(f"C1 mean {mean_ms:.4f} ms/step, final wrist errors {current * 1000} mm")
     assert mean_ms < 1.0
+
+
+def test_sign_aware_anti_windup_and_gates(robot, controller):
+    # Independent leg-index check for Unitree G1+ (12 leg DoFs: 6 per side).
+    spec = get_robot_spec("unitree_g1_plus")
+    expected_legs = [
+        i for i, n in enumerate(spec.joint_names)
+        if n.startswith(("left_hip", "right_hip", "left_knee", "right_knee", "left_ankle", "right_ankle"))
+    ]
+    assert len(expected_legs) == 12
+    assert list(controller._legs) == expected_legs
+
+    q = robot.q
+    base_state = robot.fk(q)
+    # Foot vertical reversal (up +10 mm then back to 0 -> path 20 mm > 15 mm) must gate OFF.
+    foot_rev = _window(base_state)
+    foot_rev[:, 2, 0] += 0.05
+    foot_rev[5, 4, 2] += 0.010
+    _, d_frev = controller.step(q, q * 0, IDENTITY, ZERO, foot_rev, q)
+    assert d_frev["alpha"] == 0.0 and d_frev["max_delta_rad"] == 0.0
+
+    # Exact float32 world-Z translation at 15 mm foot threshold must stay active.
+    foot_ok = _window(base_state)
+    foot_ok[:, 2, 0] += 0.05
+    foot_ok[:, 4, 2] += np.linspace(0.0, 0.015, len(foot_ok))
+    for shift in ([0.0, 0.0, 0.0], [10.0, -5.0, 10.0]):
+        controller.reset()
+        moved = _transform(base_state, 0.5, shift).astype(np.float32)
+        changed = _transform(foot_ok, 0.5, shift).astype(np.float32)
+        _, d_ok = controller.step(q, q * 0, moved[0, 3:], ZERO, changed, q)
+        assert d_ok["alpha"] > 0.0 and d_ok["max_delta_rad"] > 0.0
+
+    # Component-wise anti-windup: preload integral on X & Z, reverse X only -> X unwinds, Z persists.
+    controller.reset()
+    diag_ref = _window(base_state)
+    diag_ref[:, 2, 0] += 0.06
+    diag_ref[:, 2, 2] += 0.06
+    for _ in range(30):
+        controller.step(q, q * 0, IDENTITY, ZERO, diag_ref, q)
+    ix0, iz0 = float(controller._integral[0, 0]), float(controller._integral[0, 2])
+    assert ix0 > 0.02 and iz0 > 0.02
+
+    # Preloaded integral inside deadband decays only slowly (tau=25s).
+    deadband_ref = _window(base_state)
+    deadband_ref[:, 2, 0] += 0.0005
+    for _ in range(10):
+        controller.step(q, q * 0, IDENTITY, ZERO, deadband_ref, q)
+    assert float(controller._integral[0, 0]) > ix0 * 0.98
+    assert float(controller._integral[0, 2]) > iz0 * 0.98
+
+    # Brief 3-tick leg recoil (0.7 rad/s) during settled stance does NOT drop C1 (hysteresis).
+    recoil_qd = np.zeros_like(q)
+    recoil_qd[controller._legs[3]] = 0.7
+    for _ in range(3):
+        _, d_rec = controller.step(q, recoil_qd, IDENTITY, ZERO, deadband_ref, q)
+        assert d_rec["alpha"] > 0.95
+
+    # Opposing X error unwinds X quickly while preserving orthogonal Z hold.
+    opp_ref = _window(base_state)
+    opp_ref[:, 2, 0] -= 0.01
+    for _ in range(15):
+        controller.step(q, q * 0, IDENTITY, ZERO, opp_ref, q)
+    assert abs(float(controller._integral[0, 0])) < 0.005
+    assert float(controller._integral[0, 2]) > iz0 * 0.95
 
 
 @pytest.mark.parametrize("enabled", [False, True])
