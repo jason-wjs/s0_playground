@@ -33,7 +33,8 @@ class _LabControl(JointControl):
         if not np.array_equal(self.aux_direct, env.neck.act_ids):
             raise ValueError("Native neck motor order differs from G1+")
         self._gyro = env._data.sensor(prefix + "imu-pelvis-angular-velocity").data
-        self._rates = []
+        self._accel = env._data.sensor(prefix + "imu-pelvis-linear-acceleration").data
+        self._samples = []
         if not np.isclose(self.model.opt.timestep, DT / 10):
             raise ValueError("Expected ten native substeps per control tick")
         # The native PD wrapper calls neck.substep just before integration.
@@ -58,11 +59,11 @@ class _LabControl(JointControl):
 
     def _sample(self, integrate, *args, **kwargs):
         result = integrate(*args, **kwargs)
-        self._rates.append(self._gyro.copy())
+        self._samples.append((self._gyro.copy(), self._accel.copy()))
         return result
 
     def step(self, data, target, grip, *, odometry):
-        self._rates.clear()
+        self._samples.clear()
         self._grip, self._target = grip, target
         # The host needs a full action. Its coarse hand commands are replaced
         # by the S0 ramps at each physics substep before applying torque.
@@ -70,10 +71,11 @@ class _LabControl(JointControl):
             target[self.order], self.kp[self.order], self.kd[self.order],
             *(self.hands._target[self._hand_order[side]] for side in SIDES),
         )
-        if not info["stepped"] or len(self._rates) != 10:
+        if not info["stepped"] or len(self._samples) != 10:
             raise RuntimeError("Incomplete native control interval")
-        for rate in self._rates[1:] + [self._gyro]:
-            odometry.integrate(rate, self.model.opt.timestep)
+        for i, (_, accel) in enumerate(self._samples):
+            rate = self._samples[i + 1][0] if i + 1 < len(self._samples) else self._gyro
+            odometry.integrate(rate, accel, self.model.opt.timestep)
         return info["torque_sat_frac"]
 
 

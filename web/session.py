@@ -263,7 +263,7 @@ class WebSimSession:
         ):
             raise ValueError("B1/B2 require a native G1+ tracker and neck encoders")
         self.feedback_mode = feedback_mode
-        self.odometry = G1Odometry(self.model, self.bids) if feedback_mode != "b0" else None
+        self.odometry = G1Odometry(self.model, self.bids, prefix=self._prefix) if feedback_mode != "b0" else None
         low, high = np.degrees(self.model.joint(self._prefix + "waist_pitch_joint").range)
         self.compiler = OnlineSparse5Compiler(
             waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high))),
@@ -609,11 +609,15 @@ class WebSimSession:
         )
         governed = self.governor.step(pose[0, :2], now_s=d.time)
         if self.policy:
+            if self.feedback_mode == "b2":
+                gyro = self.odometry.angular_velocity(d.sensor(self._prefix + "imu-pelvis-angular-velocity").data)
+            else:
+                gyro = d.qvel[3:6]
             target, _ = self.policy.step(
                 d.qpos[b.q],
                 d.qvel[b.v],
                 pose[0, 3:],
-                d.sensor(self._prefix + "imu-pelvis-angular-velocity").data if self.feedback_mode == "b2" else d.qvel[3:6],
+                gyro,
                 governed,
                 input_in_target_order=True,
             )

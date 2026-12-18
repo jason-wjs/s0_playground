@@ -42,9 +42,38 @@ def test_encoder_fk_has_no_free_root_or_scene_inputs():
     data.qpos[3:7] = [0.0, 0.0, 0.0, 1.0]
     mj.mj_forward(model, data)
     np.testing.assert_allclose(odo.update(data.qpos[odo.encoders]), a, atol=1e-12)
-    odo.integrate(np.array([0., 0., 1.]), 0.2)
+    odo.integrate(np.array([0., 0., 1.]), np.array([0., 0., 9.81]), 0.2)
     b = odo.update(data.qpos[odo.encoders])
     np.testing.assert_allclose(b[0, 3:], [np.cos(0.1), 0, 0, np.sin(0.1)], atol=1e-12)
+
+
+def test_pelvis_imu_corrects_sustained_bias_but_keeps_real_turns():
+    world = compose_world(ROBOT, "dex3_1", "empty_sandbox")
+    model = world.model
+    data = mj.MjData(model)
+    BodyControl(world).reset(data, 0)
+    odo = G1Odometry(model, [model.body(n).id for n in world.robot_spec.sparse5_bodies])
+    q = data.qpos[odo.encoders]
+    gravity = np.array([0., 0., 9.81])
+
+    def integrate(rate, seconds):
+        odo.reset()
+        odo.update(q)
+        for _ in range(seconds * 50):
+            for _ in range(10):
+                odo.integrate(rate, gravity, .002)
+            odo.update(q)
+
+    bias = np.array([.0025, -.002, .002])
+    integrate(bias, 20)
+    np.testing.assert_allclose(odo.angular_velocity(bias), 0., atol=1e-4)
+    assert 2 * np.linalg.norm(odo.attitude[1:3]) < .002
+    assert abs(odo.attitude[3]) * 2 < .012
+
+    turn = np.array([0., 0., .2])
+    integrate(turn, 5)
+    np.testing.assert_array_equal(odo.angular_velocity(turn), turn)
+    np.testing.assert_allclose(odo.attitude, [np.cos(.5), 0, 0, np.sin(.5)], atol=1e-12)
 
 
 def test_only_explicit_O_wrist_uses_bounded_horizontal_correction():
@@ -73,6 +102,7 @@ def test_fk_uses_floating_base_above_mount_and_excludes_scene_hinges():
       <body><joint/><geom type="sphere" size=".02"/></body>
       <body><freejoint/><geom type="sphere" size=".02"/>
         <body name="mount" pos="0 0 .793">
+          <site name="imu"/>
           <body name="left" pos="0 .1 -.75">
             <joint/><geom type="capsule" size=".02 .01"/>
           </body>
@@ -81,7 +111,9 @@ def test_fk_uses_floating_base_above_mount_and_excludes_scene_hinges():
           </body>
         </body>
       </body>
-    </worldbody></mujoco>""")
+    </worldbody>
+    <sensor><accelerometer name="imu-pelvis-linear-acceleration" site="imu"/></sensor>
+    </mujoco>""")
     mount = model.body("mount").id
     odo = G1Odometry(model, [mount] * 4 + [model.body(name).id for name in ("left", "right")])
     np.testing.assert_array_equal(odo.encoders, [8, 9])

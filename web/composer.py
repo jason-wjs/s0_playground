@@ -266,11 +266,13 @@ class BodyControl(JointControl):
             self.world.hand_controller.apply(data, grip)
             np.clip(data.ctrl, lo, hi, out=data.ctrl)
             mj.mj_step(model, data)
-            # Euler mj_step returns pre-integration sensor samples. The first
-            # one was already consumed at the previous control boundary.
-            if odometry is not None and i:
-                odometry.integrate(data.sensor("imu-pelvis-angular-velocity").data, model.opt.timestep)
+            # Euler samples acceleration before integration. Pair it with
+            # the angular velocity at the end of the same physical interval.
+            if odometry is not None:
+                if i:
+                    odometry.integrate(data.sensor("imu-pelvis-angular-velocity").data, accel, model.opt.timestep)
+                accel = data.sensor("imu-pelvis-linear-acceleration").data.copy()
         mj.mj_forward(model, data)
         if odometry is not None:
-            odometry.integrate(data.sensor("imu-pelvis-angular-velocity").data, model.opt.timestep)
+            odometry.integrate(data.sensor("imu-pelvis-angular-velocity").data, accel, model.opt.timestep)
         return saturation / (substeps * len(self.q))
