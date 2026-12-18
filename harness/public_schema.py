@@ -22,7 +22,7 @@ _HAND = {
     "finger_tracking_err_rad": float,
     **dict.fromkeys(("palm_pos_O", "palm_normal_O", "fingers_dir_O", "thumb_dir_O"), _VECTOR),
 }
-_OBSERVATION = {
+_SENSOR_OBSERVATION = {
     **_fields("observation_id task_prompt sim_time_s pelvis_z_m upright fell exposure_sim_step"),
     **_BUDGET,
     "torso_rpy_deg": _VECTOR,
@@ -36,8 +36,11 @@ _OBSERVATION = {
     "camera": {
         **_fields("width height fovy_deg"),
         "coord_range": _VECTOR,
-        "intrinsics": _VECTOR,
     },
+}
+_OBSERVATION = {
+    **_SENSOR_OBSERVATION,
+    "camera": {**_SENSOR_OBSERVATION["camera"], "intrinsics": _VECTOR},
     "neck": {
         "pitch_deg": float,
         "yaw_deg": float,
@@ -71,11 +74,13 @@ _SENSOR_RECEIPT = {
             "left_finger_tracking_err_rad", "right_finger_tracking_err_rad",
         ), float),
     },
-    "observation": _OBSERVATION,
-    "intermediate_observations": [{**_OBSERVATION, **_IMAGE}],
+    "observation": _SENSOR_OBSERVATION,
+    "intermediate_observations": [{**_SENSOR_OBSERVATION, **_IMAGE}],
 }
 _RECEIPT = {
     **_SENSOR_RECEIPT,
+    "observation": _OBSERVATION,
+    "intermediate_observations": [{**_OBSERVATION, **_IMAGE}],
     **_fields(
         "stretched stretched_duration_s episode_budget_exhausted idle_grip_drop idle_pelvis_drift_m "
         "idle_palm_drift_m torque_sat_pct self_coll_pct total_ticks min_pelvis_z_m"
@@ -91,13 +96,14 @@ _COMMON = {
         **_fields(
             "field value min max side t_s dist_m max_reach_m excess_m waypoint_index "
             "frame_index duration_s wait_s total_duration_s max_duration_s needed_duration_s "
-            "min_gait_duration_s xy_drift_m yaw_drift_deg max_xy_drift_m max_yaw_drift_deg"
+            "min_gait_duration_s max_xy_drift_m max_yaw_drift_deg"
         ),
         "bounds": _VECTOR,
         "wrist_pos_O": _VECTOR,
         "shoulder_pos_O": _VECTOR,
     },
 }
+_LEGACY_DETAILS = {**_COMMON["details"], **_fields("xy_drift_m yaw_drift_deg")}
 _RESPONSES = {
     "observe": _OBSERVATION,
     "execute": _RECEIPT,
@@ -211,9 +217,13 @@ _REJECTED_REQUESTS = {op: _rejected_request_schema(op) for op in _REQUESTS}
 
 def _response_fields(op, feedback_mode):
     # Select by the trusted session, never by a tool argument or response label.
-    if feedback_mode in ("b1", "b2") and op == "execute":
-        return _SENSOR_RECEIPT
-    return _RESPONSES[op]
+    if feedback_mode in ("b1", "b2"):
+        if op == "execute":
+            return _SENSOR_RECEIPT
+        if op == "observe":
+            return _SENSOR_OBSERVATION
+        return _RESPONSES[op]
+    return {**_RESPONSES[op], "details": _LEGACY_DETAILS}
 
 
 def public_response(response, op=None, *, feedback_mode="b0"):

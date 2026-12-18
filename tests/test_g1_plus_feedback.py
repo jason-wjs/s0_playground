@@ -8,6 +8,7 @@ import pytest
 
 from harness.broker import RobotBroker, build_codex_system_prompt
 from harness.mcp_server import tools_for_gaze
+from harness.public_schema import public_response, public_turn
 from s0_bridge.agent_api.odometry import G1Odometry
 from s0_data.agent_synth.online import CommandRejectedError, resolve_measured_waypoints
 from web.composer import BodyControl, compose_world
@@ -118,6 +119,26 @@ def test_fk_uses_floating_base_above_mount_and_excludes_scene_hinges():
     odo = G1Odometry(model, [mount] * 4 + [model.body(name).id for name in ("left", "right")])
     np.testing.assert_array_equal(odo.encoders, [8, 9])
     assert odo.update(np.zeros(2))[0, 2] == pytest.approx(.78)
+
+
+@pytest.mark.parametrize("mode", ["b1", "b2"])
+def test_sensor_schema_excludes_legacy_fields_even_in_nested_views_and_rejections(mode):
+    view = {"neck": {"yaw_deg": 2.0}, "camera": {"intrinsics": [200.0], "width": 480}}
+    sensor_view = {"camera": {"width": 480}}
+    receipt = {
+        "observation": view,
+        "intermediate_observations": [view],
+        "details": {"xy_drift_m": .013, "yaw_drift_deg": 1.2, "max_xy_drift_m": .10},
+    }
+    assert public_response(view, "observe", feedback_mode=mode) == sensor_view
+    assert public_response(receipt, "execute", feedback_mode=mode) == {
+        "observation": sensor_view,
+        "intermediate_observations": [sensor_view],
+        "details": {"max_xy_drift_m": .10},
+    }
+    turn = {"op": "execute", "request": {}, "response": receipt}
+    assert not public_turn(turn, feedback_mode=mode)
+    assert public_turn(turn, feedback_mode="b0")
 
 
 @pytest.mark.parametrize("mode", ["b1", "b2"])
