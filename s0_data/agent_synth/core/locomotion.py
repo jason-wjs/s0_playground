@@ -59,7 +59,8 @@ def _support_guard(xy, feet, stance):
 
 
 def synthesize_locomotion(
-    state, prof, nom, fps, steps, *, hold_after_s=0.0, duration_s=None, step_period_s=None, swing_scale=1.0
+    state, prof, nom, fps, steps, *, hold_after_s=0.0, duration_s=None, step_period_s=None,
+    swing_scale=1.0, retreat_transfer=False,
 ):
     """Sample a continuous center path through double-support foot midpoints.
 
@@ -166,6 +167,11 @@ def synthesize_locomotion(
         sway *= max(1.0, 0.68 / amplitude)
     elif turning_heavy:
         sway *= max(1.0, 0.55 / amplitude)
+    elif retreat_transfer and mode == "shuffle" and dx < -abs(dy):
+        # A backing foot can stay loaded and drag. Increase weight transfer
+        # progressively on short retreats, keeping shuffle timing and lift.
+        backing = min_jerk((-dx - abs(dy)) / (0.5 * nom.half_stance_y))
+        sway *= 1.0 + backing * max(0.0, 0.68 / amplitude - 1.0)
     elif mode == "walk":
         sway *= 1.0 + (0.72 / amplitude - 1.0) * support
     if mode in ("turn", "shuffle"):

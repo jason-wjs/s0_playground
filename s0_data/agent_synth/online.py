@@ -2518,7 +2518,10 @@ def compile_command(
                 rfoot_xy=start.sparse5_pos_O[5, :2].copy(),
                 rfoot_yaw=yaw_from_quat_wxyz(start.sparse5_quat_O[5]),
             )
-            base_chunk_nat = synthesize_locomotion(r_state, prof, nom, fps, steps, duration_s=cmd.duration_s)
+            base_chunk_nat = synthesize_locomotion(
+                r_state, prof, nom, fps, steps, duration_s=cmd.duration_s,
+                retreat_transfer=g1_plus_motion and cmd.base_move.footsteps is None and len(steps) == 2,
+            )
             base_nat_dur_s = (len(base_chunk_nat.sparse5_pos) - 1) / fps
 
     max_motion_dur = max_duration_s - cmd.wait_s

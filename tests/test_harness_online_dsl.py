@@ -697,6 +697,20 @@ def test_g1_plus_equal_feet_have_a_repeatable_swing_but_clear_stagger_wins():
     assert lead(-0.025) != lead(0.025)
 
 
+def test_g1_plus_short_retreat_unloads_each_swing_without_moving_the_footprints():
+    start = OnlineStartState.from_nominal("unitree_g1_plus")
+    cmd = {"duration_s": 1.9, "base_move": {"target_xy": [-.105, 0.0]}}
+    base = compile_command(start, cmd)
+    motion = compile_command(start, cmd, g1_plus_motion=True)
+    _assert_trajectory_invariants(motion, start)
+    poses = motion.sparse5_pos_O
+    np.testing.assert_array_equal(poses[:, 4:], base.sparse5_pos_O[:, 4:])
+    np.testing.assert_allclose(poses[-1], base.sparse5_pos_O[-1], atol=1e-6)
+    for foot, support in ((4, 5), (5, 4)):
+        peak = np.argmax(poses[:, foot, 2])
+        assert abs(poses[peak, 0, 1] - poses[peak, support, 1]) < 0.5 * abs(poses[peak, support, 1])
+
+
 @pytest.mark.parametrize("direction", [1, -1])
 def test_g1_plus_restart_uses_the_unloaded_foot(direction):
     start = OnlineStartState.from_nominal("unitree_g1_plus")
