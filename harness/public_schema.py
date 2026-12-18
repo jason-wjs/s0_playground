@@ -59,14 +59,9 @@ _TRACKING = {
     },
     "grip": _fields("left right"),
 }
-_RECEIPT = {
-    **_fields(
-        "stop_reason steps_executed planned_steps duration_s stretched stretched_duration_s fell "
-        "episode_budget_exhausted idle_ticks idle_grip_drop sim_time_s idle_pelvis_drift_m "
-        "idle_palm_drift_m torque_sat_pct self_coll_pct total_ticks min_pelvis_z_m"
-    ),
+_SENSOR_RECEIPT = {
+    **_fields("stop_reason steps_executed planned_steps duration_s fell idle_ticks sim_time_s"),
     **_BUDGET,
-    "cmd_vs_measured": _TRACKING,
     "proprio_receipt": {
         "grip": _fields("left right"),
         "upright": bool,
@@ -78,6 +73,14 @@ _RECEIPT = {
     },
     "observation": _OBSERVATION,
     "intermediate_observations": [{**_OBSERVATION, **_IMAGE}],
+}
+_RECEIPT = {
+    **_SENSOR_RECEIPT,
+    **_fields(
+        "stretched stretched_duration_s episode_budget_exhausted idle_grip_drop idle_pelvis_drift_m "
+        "idle_palm_drift_m torque_sat_pct self_coll_pct total_ticks min_pelvis_z_m"
+    ),
+    "cmd_vs_measured": _TRACKING,
 }
 _COMMON = {
     **_fields(
@@ -206,12 +209,21 @@ def _rejected_request_schema(op):
 _REJECTED_REQUESTS = {op: _rejected_request_schema(op) for op in _REQUESTS}
 
 
-def public_response(response, op=None):
-    fields = _RESPONSES[op] if op else {k: v for fields in _RESPONSES.values() for k, v in fields.items()}
+def _response_fields(op, feedback_mode):
+    # Select by the trusted session, never by a tool argument or response label.
+    if feedback_mode in ("b1", "b2") and op == "execute":
+        return _SENSOR_RECEIPT
+    return _RESPONSES[op]
+
+
+def public_response(response, op=None, *, feedback_mode="b0"):
+    fields = _response_fields(op, feedback_mode) if op else {
+        k: v for name in _RESPONSES for k, v in _response_fields(name, feedback_mode).items()
+    }
     return _project(response, {**_COMMON, **fields}) if isinstance(response, dict) else {}
 
 
-def public_turn(turn):
+def public_turn(turn, *, feedback_mode="b0"):
     if not isinstance(turn, dict) or not isinstance(turn.get("op"), str) or turn["op"] not in _REQUESTS:
         return False
     op = turn["op"]
@@ -221,7 +233,7 @@ def public_turn(turn):
             "tool_surface perception_mode actor_type"
         ),
         "request": _REQUESTS[op],
-        "response": {**_COMMON, **_RESPONSES[op]},
+        "response": {**_COMMON, **_response_fields(op, feedback_mode)},
     }
     if _project(turn, schema) == turn:
         return True

@@ -89,8 +89,15 @@ def test_fk_uses_floating_base_above_mount_and_excludes_scene_hinges():
 
 
 @pytest.mark.parametrize("mode", ["b1", "b2"])
-def test_public_feedback_is_proprioceptive(mode, tmp_path):
+def test_public_feedback_is_proprioceptive(mode, tmp_path, monkeypatch):
     with _session(mode) as session:
+        execute = session.execute
+
+        def with_legacy_metrics(*args):
+            # Simulate an adapter accidentally returning the historical B0 receipts.
+            return dict(execute(*args), idle_pelvis_drift_m=0.017, cmd_vs_measured={"pelvis_yaw_meas_deg": 22.0})
+
+        monkeypatch.setattr(session, "execute", with_legacy_metrics)
         broker = RobotBroker(session, tmp_path)
         obs = broker.handle_request("observe")
         assert obs["exposure_sim_step"] == round(obs["sim_time_s"] * 50) == 25
@@ -104,6 +111,7 @@ def test_public_feedback_is_proprioceptive(mode, tmp_path):
             "command": {"duration_s": 0.6, "gaze": {"yaw_deg": 12}},
         })
         assert res["status"] == "ok"
+        assert {"idle_pelvis_drift_m", "cmd_vs_measured"}.isdisjoint(res)
         assert res["steps_executed"] == res["observation"]["exposure_sim_step"] - obs["exposure_sim_step"] == 30
         assert res["proprio_receipt"]["neck_yaw_deg"] == res["observation"]["neck_state"]["yaw_deg"]
         assert res["proprio_receipt"]["left_finger_closure"] == 0.0
@@ -111,7 +119,11 @@ def test_public_feedback_is_proprioceptive(mode, tmp_path):
     log = tmp_path / "agent_turns.jsonl"
     for hidden in ("cmd_vs_measured", "drift_m", "torque_sat", "self_coll", "judge_frame", "base_odom"):
         assert hidden not in log.read_text()
-    assert audit_turns_zero_leakage(log, tmp_path) == []
+    assert audit_turns_zero_leakage(log, tmp_path, feedback_mode=mode) == []
+    turns = [json.loads(line) for line in log.read_text().splitlines()]
+    turns[-1]["response"]["self_coll_pct"] = 0.5
+    log.write_text("".join(json.dumps(t) + "\n" for t in turns))
+    assert audit_turns_zero_leakage(log, tmp_path, feedback_mode=mode)
 
 
 def test_b2_telemetry_cannot_move_the_robot(monkeypatch, tmp_path):

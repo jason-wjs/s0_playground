@@ -120,6 +120,8 @@ def audit_turns_zero_leakage(
     turns_path: str | Path,
     record_dir: str | Path,
     extra_tokens: Sequence[str] = (),
+    *,
+    feedback_mode: str = "b0",
 ) -> list[str]:
     """Apply the verifier's V0 checks without echoing private values in diagnostics."""
     violations = []
@@ -144,7 +146,7 @@ def audit_turns_zero_leakage(
                     violations.append(f"Line {number}: private token")
                 elif FORBIDDEN_PATH_RE.search(text):
                     violations.append(f"Line {number}: absolute path")
-                elif not public_turn(turn) or _contains_image_field(turn):
+                elif not public_turn(turn, feedback_mode=feedback_mode) or _contains_image_field(turn):
                     violations.append(f"Line {number}: field outside the public tool schema")
     except (OSError, UnicodeError):
         violations.append("Unreadable turn log")
@@ -459,7 +461,9 @@ class AgentDriver(ABC):
                 watcher.join(timeout=1.0)
                 run.broker.stop()
             extra_audit = (run.key,) if run.key else ()
-            violations = audit_turns_zero_leakage(turns_path, directory, extra_tokens=extra_audit)
+            violations = audit_turns_zero_leakage(
+                turns_path, directory, extra_tokens=extra_audit, feedback_mode=getattr(session, "feedback_mode", "b0")
+            )
             if violations:
                 status, error = "error", f"Turn audit failed ({len(violations)} violations)"
             if error:
