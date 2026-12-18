@@ -181,4 +181,21 @@ class DojoProbe(WebSimSession):
     def _bind_robot(self, **options):
         control = _DojoControl(self.world, joint_prefix=self._prefix, **options)
         ids = [self.model.body(self._prefix + name).id for name in self.spec.sparse5_bodies]
+        # Full40 keeps G1 shoulders and wrists after adding the G1+ neck.
+        # Recover the two link translations embedded in the tracker's FK.
+        native = mj.MjSpec.from_file(str(self.spec.mjcf_path))
+        self._wrist_frames = []
+        for side in SIDES:
+            for link in ("shoulder_pitch_link", "wrist_yaw_link"):
+                name = f"{side}_{link}"
+                body = self.model.body(self._prefix + name)
+                self._wrist_frames.append((body.parentid[0], native.body(name).pos - body.pos))
         return mj.MjData(self.model), control, ids
+
+    def _policy_reference(self, window):
+        # Locally approximate the correction over the lookahead using the
+        # current encoder FK. Do not transform the physical goal or receipt.
+        out = window.copy()
+        for i, (parent, delta) in enumerate(self._wrist_frames):
+            out[:, 2 + i // 2, :3] += self.odometry.body_rotation(parent) @ delta
+        return out

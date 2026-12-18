@@ -193,6 +193,10 @@ class WebSimSession:
         body = BodyControl(self.world, **options)
         return mj.MjData(self.model), body, [self.model.body(b).id for b in self.spec.sparse5_bodies]
 
+    def _policy_reference(self, window):
+        """Express governed poses in the tracker skeleton. Web uses that skeleton directly."""
+        return window
+
     def __init__(
         self,
         world: ComposedWorld | None = None,
@@ -640,7 +644,7 @@ class WebSimSession:
                 d.qvel[b.v],
                 pose[0, 3:],
                 gyro,
-                governed,
+                self._policy_reference(governed),
                 input_in_target_order=True,
             )
         else:

@@ -118,6 +118,8 @@ done
 
 This probe uses the HRD G1+ conversion, the scene camera and the stricter of native and policy body effort limits. The fixed motion starts from the policy stance at the scene's default base placement and heading. It skips task randomization, teachers and task scoring. The comparison checks the model digest and adapter revision. Expect different fields of view and body motion across scenes. A passing interface check does not certify HRD's state estimator or physical tracking accuracy.
 
+The Full40 conversion retains the G1 shoulder and wrist dimensions. At each tick, the probe maps the governed wrist references into the G1+ tracker's skeleton using the two fixed link offsets and the current encoder rotations. It holds those rotations constant over the tracker's short lookahead. The native model, command targets and measurements stay in their original frames.
+
 ## Manual Sandbox
 
 1. Under **Quick primitives**, enter a walk offset or turn and click **Build walk / crouch**. For a reach, enable **Transform gizmos**, align them to the robot, drag the pelvis or palms in 3D, choose **Reach** and **Grip**, then click **Build from gizmos**.
