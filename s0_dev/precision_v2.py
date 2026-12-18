@@ -15,6 +15,7 @@ import multiprocessing
 import random
 import time
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from functools import partial
@@ -587,7 +588,38 @@ def _passed(row, mm, deg):
     )
 
 
-def _run_case(session, case, feedback="b0", record_traces=False, include_offline_ik=False):
+@contextmanager
+def _c1_refinement(session, row):
+    """Intercept exactly the target-order policy call made by WebSimSession._tick."""
+    from s0_bridge.runtime.local_arm_residual import LocalArmResidualController
+
+    controller = LocalArmResidualController(session.robot, dt=1 / HZ)
+    policy = session.policy
+    original = policy.step
+    had_override = "step" in vars(policy)
+    gates = []
+    row["c1_max_delta_rad"] = 0.0
+
+    def refined(q, qd, root_quat_wxyz, root_angvel_b, ref_kp, **kwargs):
+        inputs = q, qd, root_quat_wxyz, root_angvel_b, ref_kp
+        target, action = original(*inputs, **kwargs)
+        corrected, diagnostics = controller.step(*inputs, target)
+        gates.append(diagnostics["alpha"])
+        row["c1_max_delta_rad"] = max(row["c1_max_delta_rad"], diagnostics["max_delta_rad"])
+        return corrected, action
+
+    policy.step = refined
+    try:
+        yield
+    finally:
+        if had_override:
+            policy.step = original
+        else:
+            del policy.step
+        row["c1_mean_gate"] = float(np.mean(gates)) if gates else 0.0
+
+
+def _run_case(session, case, feedback="b0", record_traces=False, include_offline_ik=False, c1_residual=False):
     """Run on the paused session's owner thread and restore all instrumentation."""
     session._reset(case.seed)
     probe = _PrecisionGovernorWrapper(session.governor, feedback, record_traces)
@@ -598,7 +630,8 @@ def _run_case(session, case, feedback="b0", record_traces=False, include_offline
     )
     trial_ctx = None
     try:
-        trial_ctx = _trial(session, case, probe, row)
+        with _c1_refinement(session, row) if c1_residual else nullcontext():
+            trial_ctx = _trial(session, case, probe, row)
         row["status"] = "completed"
     except CommandRejectedError as exc:
         row.update(status="rejected", error=str(exc))
@@ -793,6 +826,7 @@ def run_precision(
     families=None,
     workers=1,
     diagnose_m1=False,
+    c1_residual=False,
     **control,
 ):
     start = time.monotonic()
@@ -804,7 +838,10 @@ def run_precision(
     if workers < 1 or not selected or not selected.issubset({c.family for c in cases}):
         raise ValueError("Expected positive workers and families in the selected suite")
     modes = ("b0", "b2") if diagnose_m1 else (feedback,)
-    jobs = [(c, mode, diagnose_m1, diagnose_m1) for c in cases if c.family in selected for mode in modes]
+    jobs = [
+        (c, mode, diagnose_m1, diagnose_m1, c1_residual)
+        for c in cases if c.family in selected for mode in modes
+    ]
     if workers == 1:
         with _session(options) as session:
             results = [_evaluate(job, session) for job in jobs]

@@ -24,6 +24,7 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--families", nargs="+", help="Subset of " + ", ".join(PRECISION_FAMILIES))
     parser.add_argument("--diagnose-m1", action="store_true", help="Run both feedback modes")
+    parser.add_argument("--c1-residual", action="store_true", help="Enable local arm FK/DLS refinement")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     families = [f.strip() for group in args.families for f in group.split(",")] if args.families else None
@@ -35,6 +36,7 @@ def main(argv=None):
         workers=args.workers,
         families=families,
         diagnose_m1=args.diagnose_m1,
+        c1_residual=args.c1_residual,
         **control_options(args),
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
