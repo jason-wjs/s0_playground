@@ -1793,6 +1793,39 @@ def _g1_hip_shift(pos: np.ndarray, quat: np.ndarray, ramp: np.ndarray, *, bilate
     return dx
 
 
+def _shape_open_approach(pos, times, knots, origin, pts, hand: HandCommand, side: Side):
+    """Keep extended fingers clear between knots without moving a waypoint.
+
+    The C² bump vanishes with its first two derivatives at both ends.
+    All subsequent reach and speed checks still apply to the shaped path.
+    """
+    if hand.grip_at == "end" and hand.grip not in (None, "open"):
+        # Lift the fingertips before reaching forward past an edge.
+        dx, _, dz = pts[0] - origin
+        back = min(0.30 * dx, 0.25 * dz, 0.04)
+        if back > 0.0:
+            phase = np.minimum(times / knots[1], 1.0)
+            arc = (4.0 * phase * (1.0 - phase)) ** 3
+            pos[:, 0] -= back * arc
+            pos[:, 2] += min(0.15 * dz, 0.75 * back) * arc
+    elif hand.grip == "open" and len(pts) > 1:
+        # A forward tangent can carry the thumb past the target while
+        # descending inward. Ease back only on an overshooting final segment.
+        dx, dy, dz = pts[-1] - pts[-2]
+        inward = dy if side == "right" else -dy
+        back = min(dx, 0.25 * inward, -0.10 * dz, 0.020)
+        if back > 0.0:
+            phase = np.clip((times - knots[-2]) / (knots[-1] - knots[-2]), 0., 1.)
+            inside = (phase > 0.) & (phase < 1.)
+            x = pos[:, 0]
+            if np.any(inside & (x > pts[-1][0] + 1e-6)):
+                arc = (4.0 * phase * (1.0 - phase)) ** 3
+                # A single scale keeps the curve smooth and the hand no
+                # farther back than the preceding waypoint.
+                room = np.min((x[inside] - pts[-2][0]) / arc[inside])
+                x -= max(0., min(back, room)) * arc
+
+
 def _synthesize_motion_pass(
     start: OnlineStartState,
     cmd: Sparse5Command,
@@ -2079,18 +2112,9 @@ def _synthesize_motion_pass(
             pp_frame, pq_frame = _interpolate_pose_waypoints(times, p0_frame, q0_frame, pts, quats, knots)
             if (
                 g1_plus_motion and not base_active and cmd.ankles is None and side in start.open_hands
-                and hcmd.frame == "O" and hcmd.grip_at == "end" and hcmd.grip not in (None, "open")
+                and hcmd.frame == "O"
             ):
-                # Lift extended fingertips before reaching forward past an edge.
-                # A C2 bump ends at the first knot with zero velocity and
-                # acceleration. All waypoints and downstream limits stay intact.
-                dx, _, dz = pts[0] - p0_frame
-                back = min(0.30 * dx, 0.25 * dz, 0.04)
-                if back > 0.0:
-                    phase = np.minimum(times / knots[1], 1.0)
-                    arc = (4.0 * phase * (1.0 - phase)) ** 3
-                    pp_frame[:, 0] -= back * arc
-                    pp_frame[:, 2] += min(0.15 * dz, 0.75 * back) * arc
+                _shape_open_approach(pp_frame, times, knots, p0_frame, pts, hcmd, side)
             if hcmd.frame == "O":
                 pp_arr = pp_frame
                 pq_arr = pq_frame

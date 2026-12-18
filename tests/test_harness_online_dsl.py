@@ -626,6 +626,30 @@ def test_g1_plus_grasp_approach_only_shapes_the_first_open_hand_segment():
         np.testing.assert_array_equal(unchanged.sparse5_pos_W, plain.sparse5_pos_W)
 
 
+@pytest.mark.parametrize(("side", "sign"), [("right", 1), ("left", -1)])
+def test_open_inward_descent_preserves_knots_and_only_eases_overshoot(side, sign):
+    start = OnlineStartState.from_nominal("unitree_g1_plus")
+    p = start.palm_pose_O(side)[0]
+
+    def path(first_x, open_hand):
+        start.open_hands = (side,) if open_hand else ()
+        hand = {"grip": "open", "waypoints": [
+            {"pos": (p + [first_x, sign * .035, .02]).tolist(), "t_frac": .5},
+            {"pos": (p + [.16, sign * .095, -.05]).tolist(), "t_frac": .85},
+        ]}
+        cmd = {"duration_s": 2., "hands": {side: hand}}
+        return compile_command(start, cmd, g1_plus_motion=True).palm_target_pos_W[side]
+
+    plain, shaped = path(.15, False), path(.15, True)
+    assert plain[50:85, 0].max() > plain[85, 0] + .001
+    assert shaped[68, 0] < plain[68, 0] - .005
+    assert shaped[50:85, 0].min() >= shaped[50, 0] - 1e-12
+    np.testing.assert_array_equal(shaped[:51], plain[:51])
+    np.testing.assert_array_equal(shaped[85:], plain[85:])
+    np.testing.assert_array_equal(shaped[:, 1:], plain[:, 1:])
+    np.testing.assert_array_equal(path(.06, False), path(.06, True))
+
+
 def test_explicit_pelvis_grip_moves_with_rise_using_the_measured_offset():
     nominal = OnlineStartState.from_nominal("unitree_g1_plus")
     crouch = compile_command(nominal, {
