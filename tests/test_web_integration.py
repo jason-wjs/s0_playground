@@ -303,7 +303,7 @@ def test_cancelled_episode_replays_deterministically(tracker, tmp_path):
     assert replay["max_qpos_diff"] < 1e-4
 
 
-def test_unpaused_clock_wakes_and_never_starves():
+def test_unpaused_clock_wakes_and_never_starves(tmp_path):
     with WebSimSession(robot="unitree_g1", paused=True) as s:
         s.set_paused(False)
         t_end = time.monotonic() + 0.35
@@ -312,6 +312,18 @@ def test_unpaused_clock_wakes_and_never_starves():
             s._call(s._metrics)
             time.sleep(0.005)
         assert s.idle_ticks >= 10
+        s.set_paused(True)
+        live_ticks = s.idle_ticks
+        assert s.execute({"duration_s": 0.4}, observe=False)["status"] == "ok"
+        ep = s.save_episode(tmp_path / "mixed")
+    assert json.loads((ep / "manifest.json").read_text())["paused"]
+    metrics = json.loads((ep / "metrics.json").read_text())
+    assert metrics["unpaused_ticks"] == metrics["unpaused_idle_ticks"] == live_ticks
+    with np.load(ep / "trajectory.npz") as z:
+        assert not z["clock_paused"][:live_ticks].any()
+        assert z["clock_paused"][live_ticks:].all()
+        assert len(z["clock_paused"]) > live_ticks
+    assert replay_episode_headless(ep)["max_qpos_diff"] == 0
 
 
 def test_concurrent_reset_does_not_revoke_cancellation(tracker):

@@ -15,6 +15,8 @@ from .registry import ROOT
 
 FIELDS = (
     "sim_time_s",
+    "clock_paused",
+    "wall_elapsed_s",
     "qpos",
     "qvel",
     "sparse5_ref_pos",
@@ -87,6 +89,11 @@ def save_episode(session, episode_dir=None):
     }
     for key in ERRORS:
         arrays[key] = np.array([f["cmd_vs_measured"][key] for f in frames])
+    # The operator may pause before saving a live run. Keep the manifest's
+    # final switch position separate from the actual clock at each tick.
+    live = ~arrays["clock_paused"].astype(bool)
+    metrics["unpaused_ticks"] = int(live.sum())
+    metrics["unpaused_idle_ticks"] = int(np.diff(arrays["idle_ticks"], prepend=0)[live].sum())
     np.savez_compressed(folder / "trajectory.npz", **arrays)
     (folder / "commands.jsonl").write_text("".join(json.dumps(cmd) + "\n" for cmd in commands))
     (folder / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")

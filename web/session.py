@@ -506,6 +506,7 @@ class WebSimSession:
         if self.feedback_mode == "b2":
             self._anchor_judge(start.obs_frame, self._judge_frame())
         self._offsets = [start.palm_offset_for_side(s) for s in SIDES]
+        self._clock_origin = time.monotonic()
         self._publish(0.0, False)
 
     def _start(self, frame=None, *, observation=False):
@@ -664,6 +665,8 @@ class WebSimSession:
         target = self.judge_reference(self.sparse5_ref)
         self.snapshot = {
             "sim_time_s": float(d.time),
+            "clock_paused": self.paused,
+            "wall_elapsed_s": time.monotonic() - self._clock_origin,
             "qpos": d.qpos.copy(),
             "qvel": d.qvel.copy(),
             "sparse5_ref_pos": self.sparse5_ref[:, :3],

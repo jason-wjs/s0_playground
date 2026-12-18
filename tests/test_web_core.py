@@ -161,6 +161,8 @@ def test_record_replay(tracker, tmp_path, paused):
         with np.load(path / "trajectory.npz") as z:
             assert set(FIELDS) <= set(z.files)
             assert z["sparse5_meas_pos"].shape[1:] == (6, 3)
+            assert np.all(z["clock_paused"] == paused)
+            assert np.all(np.diff(z["wall_elapsed_s"]) >= 0)
         metrics = json.loads((path / "metrics.json").read_text())
     report = replay_episode_headless(path)
     assert report["frames"] == metrics["total_ticks"]

@@ -74,6 +74,8 @@ Pixels use a 0–1000 scale. Offsets are in metres along O axes. A pixel measure
 
 **Time and interrupts.** In B2, `duration_s` plus `wait_s` counts 20 ms intervals after the initial pose. Check `planned_steps` for stretching. `observe_at` samples intermediate views. Set `pause_after_observe: true` to end the command at the first requested view and plan again. In Unpaused mode the simulator keeps balancing between calls, even after a replan stop. Read `exposure_sim_step` on the returned image. Do not replay the rest of the interrupted command from the old O frame.
 
+When auditing a saved run, `manifest.json` records the pause switch at save time. Use `metrics.json` for `unpaused_ticks` and `unpaused_idle_ticks`. The per-frame `clock_paused` and `wall_elapsed_s` arrays in `trajectory.npz` show the simulation mode and elapsed wall time after initial settling. A paused command can still advance the robot. Cold replay uses recorded tick counts independently of wall time.
+
 ### Verify the G1+ handoff
 
 The following smoke checks use the policy above and write outside the source tree. The four-way comparison requires a separately installed HRD Iter 8 environment with `hrd.g1plus`, `hrd.verify`, and LocoManiLab. Set `HRD_PYTHON` to its interpreter. Make the matching HRD source and LocoManiLab packages importable there. Run sequentially, using a fresh output directory and the same clean S0 revision for all arms.
