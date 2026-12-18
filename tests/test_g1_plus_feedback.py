@@ -47,6 +47,27 @@ def test_encoder_fk_has_no_free_root_or_scene_inputs():
     np.testing.assert_allclose(b[0, 3:], [np.cos(0.1), 0, 0, np.sin(0.1)], atol=1e-12)
 
 
+def test_fk_uses_floating_base_above_mount_and_excludes_scene_hinges():
+    model = mj.MjModel.from_xml_string("""
+    <mujoco><worldbody>
+      <body><joint/><geom type="sphere" size=".02"/></body>
+      <body><freejoint/><geom type="sphere" size=".02"/>
+        <body name="mount" pos="0 0 .793">
+          <body name="left" pos="0 .1 -.75">
+            <joint/><geom type="capsule" size=".02 .01"/>
+          </body>
+          <body name="right" pos="0 -.1 -.75">
+            <joint/><geom type="capsule" size=".02 .01"/>
+          </body>
+        </body>
+      </body>
+    </worldbody></mujoco>""")
+    mount = model.body("mount").id
+    odo = G1Odometry(model, [mount] * 4 + [model.body(name).id for name in ("left", "right")])
+    np.testing.assert_array_equal(odo.encoders, [8, 9])
+    assert odo.update(np.zeros(2))[0, 2] == pytest.approx(.78)
+
+
 @pytest.mark.parametrize("mode", ["b1", "b2"])
 def test_public_feedback_is_proprioceptive(mode, tmp_path):
     with _session(mode) as session:

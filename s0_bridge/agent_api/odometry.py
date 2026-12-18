@@ -37,11 +37,17 @@ class G1Odometry:
         self._model = model
         self._fk = mj.MjData(model)
         self._bodies = np.asarray(bodies)
-        root, *_, left, right = bodies
+        pelvis, *_, left, right = bodies
+        # In RoboSuite the physical pelvis is welded to a raised support.
+        # Locate the free joint on the root of *that* tree, not on the mount.
+        root = model.body_rootid[pelvis]
+        joint = model.body_jntadr[root]
+        if joint < 0 or model.jnt_type[joint] != mj.mjtJoint.mjJNT_FREE:
+            raise ValueError("G1+ odometry requires a floating base")
         robot = model.body_rootid[model.jnt_bodyid] == root
         hinges = model.jnt_type == mj.mjtJoint.mjJNT_HINGE
         self.encoders = model.jnt_qposadr[robot & hinges]
-        self._root = model.jnt_qposadr[model.body_jntadr[root]]
+        self._root = model.jnt_qposadr[joint]
         self._feet = np.array([left, right])
         soles, radii = zip(*(_sole_points(model, foot) for foot in self._feet))
         self._soles = np.stack(soles)
