@@ -105,7 +105,7 @@ class JointControl:
     """Resolve the body controller independently of neck control and policy action scaling."""
 
     def __init__(self, model, spec, *, neck_mode="neutral_pd", pd_source="policy",
-                 effort_source="policy", allow_cross_robot=False):
+                 effort_source="policy", allow_cross_robot=False, joint_prefix=""):
         if pd_source not in SOURCES or effort_source not in SOURCES or neck_mode not in NECK_MODES:
             raise ValueError("Invalid PD source, effort source or neck mode")
         if neck_mode in ("step", "sweep") and not spec.auxiliary_joint_names:
@@ -118,9 +118,9 @@ class JointControl:
         self.names = spec.joint_names + self.aux_names
         self.velocity_limits = np.array([spec.actuator_for_joint(j).velocity_limit for j in self.names])
         motors = {j: i for i, j in enumerate(model.actuator_trnid[:, 0])}
-        self.body_ids = np.array([model.joint(n).id for n in spec.joint_names])
+        self.body_ids = np.array([model.joint(joint_prefix + n).id for n in spec.joint_names])
         self.body_act = np.array([motors.get(j, -1) for j in self.body_ids])
-        aux = np.array([model.joint(n).id for n in self.aux_names], dtype=int)
+        aux = np.array([model.joint(joint_prefix + n).id for n in self.aux_names], dtype=int)
         self.aux_q = model.jnt_qposadr[aux]
         self.aux_v = model.jnt_dofadr[aux]
         self.aux_direct = np.array([motors[j] for j in aux], dtype=int)

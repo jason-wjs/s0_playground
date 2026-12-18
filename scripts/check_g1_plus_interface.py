@@ -1,7 +1,8 @@
-"""Replay one non-semantic G1+ sequence on Web, MCP or HRD EmptyEnv.
+"""Replay one G1+ sequence on Web, MCP and the LocoManiLab EmptyEnv.
 
-Run each backend in its own environment. Run "compare" under HRD to validate
-all three traces with its public schema. Passing covers actions and clocks.
+Run web and mcp in S0, hrd and lab in HRD, then compare in HRD. The lab
+arm puts S0 on the same physical plant as the independently maintained HRD
+stack. Passing covers actions, exposure clocks and the shared public schema.
 Palm and gaze differences are reported separately because the plants differ.
 """
 
@@ -122,10 +123,15 @@ def run(backend, out, policy):
         "clock": "paused with explicit idle ticks",
         "trace": [],
     }
-    if hrd:
+    if backend in ("lab", "hrd"):
         from hrd.g1plus import session as native
 
         report["native_sha256"] = _sha(native.__file__)
+    if backend == "lab":
+        from scripts.g1_plus_lab import LabProbe
+
+        s = LabProbe(policy, out / "native")
+    elif hrd:
         s = native.G1PlusHarnessSession(
             "EmptyEnv",
             out / "native",
@@ -137,9 +143,8 @@ def run(backend, out, policy):
     else:
         from web.session import WebSimSession
 
-        s = WebSimSession(
-            robot="unitree_g1_plus", policy_yaml=policy, hand_id="dex3_1", paused=True, feedback_mode="b2"
-        )
+        s = WebSimSession(robot="unitree_g1_plus", policy_yaml=policy, hand_id="dex3_1", paused=True,
+                          feedback_mode="b2", pd_source="robot", effort_source="robot")
     try:
         rpc = _api(s, out) if backend == "mcp" else None
         obs = rpc("observe", {}) if rpc else s.observe()
@@ -161,6 +166,8 @@ def run(backend, out, policy):
                 rpc("execute", {"observation_id": oid, "command": command}) if rpc else s.execute(command, oid)
             )
             obs = result.get("observation")
+            if backend == "lab" and obs and obs["exposure_sim_step"] != s.lab.step_count:
+                raise ValueError("Control and native physics clocks differ")
             row = {
                 "name": name,
                 "command": command,
@@ -178,11 +185,24 @@ def run(backend, out, policy):
             if not obs:
                 break
         if not hrd:
-            s.save_episode(out / "episode")
+            if backend != "lab":
+                s.save_episode(out / "episode")
             report["qpos_sha256"] = hashlib.sha256(b"".join(f["qpos"].tobytes() for f in s.frames)).hexdigest()
     finally:
         s.close()
     (out / "trace.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+
+
+def _pose_diff(x, y):
+    if x["hands"].keys() != y["hands"].keys() or any(
+        x["hands"][side]["grip"] != y["hands"][side]["grip"] for side in ("left", "right")
+    ):
+        raise ValueError("Grip mismatch")
+    return {
+        **{side + "_palm_mm": 1000 * math.dist(x["hands"][side]["palm_pos_O"], y["hands"][side]["palm_pos_O"])
+           for side in ("left", "right")},
+        **{axis: y["neck_state"][axis] - x["neck_state"][axis] for axis in ("pitch_deg", "yaw_deg")},
+    }
 
 
 def compare(out):
@@ -192,8 +212,11 @@ def compare(out):
         validate_public_observation,
     )
 
-    traces = [json.loads((out / name / "trace.json").read_text()) for name in ("hrd", "web", "mcp")]
-    native, web, mcp = traces
+    names = ("hrd", "web", "mcp", "lab")
+    traces = [json.loads((out / name / "trace.json").read_text()) for name in names]
+    native, web, mcp, lab = traces
+    if tuple(t["backend"] for t in traces) != names or native["native_sha256"] != lab["native_sha256"]:
+        raise ValueError("Mismatched native environment or backend")
     if len({(r["policy_sha256"], r["yaml_sha256"], r["git_sha"]) for r in traces}) != 1:
         raise ValueError("Different policy bundles or S0 revisions")
     if web["qpos_sha256"] != mcp["qpos_sha256"]:
@@ -254,7 +277,7 @@ def compare(out):
             step += ticks + row["gap"]
             previous = row["observation"]
             check(run, previous, step)
-    for a, b, c in zip(*(r["trace"] for r in traces), strict=True):
+    for a, b, c, d in zip(*(r["trace"] for r in traces), strict=True):
         x, y = a["observation"], b["observation"]
         if (
             y != c["observation"]
@@ -267,12 +290,8 @@ def compare(out):
                 name=a["name"],
                 ticks=a["ticks"],
                 exposure=y["exposure_sim_step"],
-                **{
-                    side + "_palm_mm": 1000
-                    * math.dist(x["hands"][side]["palm_pos_O"], y["hands"][side]["palm_pos_O"])
-                    for side in ("left", "right")
-                },
-                **{axis: y["neck_state"][axis] - x["neck_state"][axis] for axis in ("pitch_deg", "yaw_deg")},
+                **_pose_diff(x, y),
+                s0_on_lab_vs_web=_pose_diff(d["observation"], y),
             )
         )
     result = {
@@ -289,7 +308,7 @@ def compare(out):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=["web", "mcp", "hrd", "compare"])
+    parser.add_argument("backend", choices=["web", "mcp", "hrd", "lab", "compare"])
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--policy", type=Path)
     args = parser.parse_args()

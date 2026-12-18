@@ -220,7 +220,7 @@ class _GripRamp:
 class HandController:
     """Independent left and right joint-space PD, with torque limits in N m."""
 
-    def __init__(self, model: mj.MjModel, hand_id: str, attach_meta: dict, *, legacy_dex3=False):
+    def __init__(self, model: mj.MjModel, hand_id: str, attach_meta: dict, *, legacy_dex3=False, joint_prefix=""):
         if attach_meta["hand_id"] != hand_id:
             raise ValueError("Attachment metadata does not match the requested hand")
         self.model = model
@@ -240,7 +240,7 @@ class HandController:
         for side in _SIDES:
             names = attach_meta[f"{side}_joint_names"]
             start = len(joints)
-            joints.extend(model.joint(n).id for n in names)
+            joints.extend(model.joint(joint_prefix + n).id for n in names)
             actuators.extend(model.actuator(n).id for n in attach_meta[f"{side}_actuator_names"])
             self._slices[side] = slice(start, len(joints))
             self._targets[side] = {

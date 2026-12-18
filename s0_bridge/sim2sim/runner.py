@@ -30,7 +30,6 @@ from s0_assets.hands import HandSpec, apply_hand_inertia, compute_virtual_palm_p
 from s0_assets.registry import S0RobotSpec, get_robot_spec
 from s0_bridge.agent_api.governor import AgentCommandGovernor
 from s0_bridge.agent_api.schema import AgentFeedback
-from s0_bridge.agent_api.transport import Sparse5AgentServer
 from s0_bridge.runtime.math_utils import quat_normalize, quat_slerp, tilt_angle_rad
 from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig, Sparse5RuntimePolicy
 from s0_bridge.sim2sim.control import JointControl, add_control_args, control_options, install_motors
@@ -716,6 +715,8 @@ class Sim2SimEvaluator(JointControl):
         realtime: bool = False,
     ) -> dict[str, Any]:
         """Run closed-loop sim2sim driven by live Agent ZMQ commands via ``AgentCommandGovernor``."""
+        from s0_bridge.agent_api.transport import Sparse5AgentServer
+
         W = policy.W if policy is not None else 10
         kp, kd, eff = self.control_gains(policy)
 

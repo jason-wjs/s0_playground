@@ -140,6 +140,13 @@ def _errors(ref, meas, grip, frame=None):
 
 
 class WebSimSession:
+    _prefix = ""
+
+    def _bind_robot(self, **options):
+        """Bind the plant once. Mounted robots can supply an existing simulator and PD step."""
+        body = BodyControl(self.world, **options)
+        return mj.MjData(self.model), body, [self.model.body(b).id for b in self.spec.sparse5_bodies]
+
     def __init__(
         self,
         world: ComposedWorld | None = None,
@@ -166,14 +173,13 @@ class WebSimSession:
             robot, hand_id, scene, seed or 0, closed_chain, legacy_dex3=legacy_dex3, neck_mode=neck_mode or "neutral_pd"
         )
         self.model = self.world.model
-        self.data = mj.MjData(self.model)
         self.spec = self.world.robot_spec
         self.robot = self.spec.name
         self.task_prompt = self.world.scene.default_prompt
         self.seed = self.world.seed if seed is None else seed
         self.paused = paused
-        self.body = BodyControl(
-            self.world, pd_source=pd_source, effort_source=effort_source,
+        self.data, self.body, self.bids = self._bind_robot(
+            pd_source=pd_source, effort_source=effort_source,
             allow_cross_robot=allow_cross_robot, neck_locked=gaze_capability == "locked",
         )
         if gaze_capability not in GAZE_CAPABILITIES:
@@ -185,9 +191,9 @@ class WebSimSession:
         self.gaze_capability = (
             gaze_capability if self.has_neck and self.world.neck_mode == "neutral_pd" else "locked"
         )
-        self.bids = [self.model.body(b).id for b in self.spec.sparse5_bodies]
-        self._robot_bodies = set(np.flatnonzero(self.model.body_rootid == self.bids[0]))
-        self.robot_geoms = self.model.body_rootid[self.model.geom_bodyid] == self.bids[0]
+        root = self.model.body_rootid[self.bids[0]]
+        self._robot_bodies = set(np.flatnonzero(self.model.body_rootid == root))
+        self.robot_geoms = self.model.body_rootid[self.model.geom_bodyid] == root
         self._same_hand_sets = tuple(getattr(self.world.hand_controller, "_fingers", {}).values())
         self.policy_yaml = Path(policy_yaml).expanduser().resolve() if policy_yaml else None
         self.policy = None
@@ -215,7 +221,7 @@ class WebSimSession:
             raise ValueError("B1/B2 require a native G1+ tracker and neck encoders")
         self.feedback_mode = feedback_mode
         self.odometry = G1Odometry(self.model, self.bids) if feedback_mode != "b0" else None
-        low, high = np.degrees(self.model.joint("waist_pitch_joint").range)
+        low, high = np.degrees(self.model.joint(self._prefix + "waist_pitch_joint").range)
         self.compiler = OnlineSparse5Compiler(
             waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high))),
             center_steps=feedback_mode == "b2",
@@ -512,7 +518,7 @@ class WebSimSession:
                 continue
             preset = {"closed": "close", "power": "power_grasp", "pinch": "pinch"}[mode]
             target = self.world.hand_controller.hand.presets[preset][side]
-            angles = np.array([self.data.joint(name).qpos[0] for name in target])
+            angles = np.array([self.data.joint(self._prefix + name).qpos[0] for name in target])
             desired = np.array(list(target.values()))
             if angles @ desired < 0.35 * (desired @ desired):
                 self.idle_grip_drop = True
@@ -552,7 +558,7 @@ class WebSimSession:
                 d.qpos[b.q],
                 d.qvel[b.v],
                 pose[0, 3:],
-                d.sensor("imu-pelvis-angular-velocity").data if self.feedback_mode == "b2" else d.qvel[3:6],
+                d.sensor(self._prefix + "imu-pelvis-angular-velocity").data if self.feedback_mode == "b2" else d.qvel[3:6],
                 governed,
                 input_in_target_order=True,
             )
@@ -1043,7 +1049,7 @@ class WebSimSession:
             normal, fingers, thumb = palm_axes_from_quat(quat, side)
             if self.dex3_pocket:
                 # Distal thumb links point along local -Y (left) and +Y (right).
-                thumb_id = self.model.body(f"{side}_hand_thumb_2_link").id
+                thumb_id = self.model.body(f"{self._prefix}{side}_hand_thumb_2_link").id
                 axis = (self.odometry.body_rotation(thumb_id) if self.odometry is not None
                         else self.data.xmat[thumb_id].reshape(3, 3))[:, 1]
                 thumb = start.obs_frame.world_to_O_vec(-axis if side == "left" else axis)
