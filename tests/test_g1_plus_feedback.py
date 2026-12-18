@@ -98,17 +98,15 @@ def test_only_explicit_O_wrist_uses_bounded_horizontal_correction():
     assert _WristAnchor({"left": {"grip": "open"}}).apply(plan, root) is plan
 
     hands["right"]["frame"] = "O"
-    plan[:, :2, 2] = .76
-    neutral = SimpleNamespace(sparse5_pos_O=plan[..., :3], sparse5_quat_O=plan[..., 3:])
-    forward = SimpleNamespace(sparse5_pos_O=plan[..., :3].copy(), sparse5_quat_O=plan[..., 3:])
-    forward.sparse5_pos_O[:, 4:, 0] = -.09
-    centered = _WristAnchor(hands, stationary_plan=neutral)
-    pair = _WristAnchor(hands, stationary_plan=forward)
-    walking = _WristAnchor(hands)
-    full = walking.apply(plan, root)
-    np.testing.assert_array_equal(centered.apply(plan, root), full)
-    shared = pair.apply(plan, root)
-    np.testing.assert_allclose(shared[:, 2:4, :3], (plan[:, 2:4, :3] + full[:, 2:4, :3]) / 2)
+    plan[:, 3, :3] = [.2, -.18, .9]
+    pair = _WristAnchor(hands)
+    root[3:] = [.995004165, 0, 0, .099833417]
+    for _ in range(10):
+        corrected = pair.apply(plan, root)
+    # A rigidly held object requires one transform for both hands.
+    span = np.linalg.norm(corrected[:, 2, :3] - corrected[:, 3, :3], axis=1)
+    np.testing.assert_allclose(span, .36, atol=1e-7)
+    assert np.all(corrected[:, 2:4, 0] > .2)
 
 
 @pytest.mark.parametrize("sole", ['type="capsule" size=".02 .01"', 'type="sphere" size=".03"'])

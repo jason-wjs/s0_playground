@@ -1753,27 +1753,19 @@ def _g1_com_x(pos: np.ndarray, torso_quat: np.ndarray) -> np.ndarray:
     )
 
 
-def g1_forward_margin(pos: np.ndarray, quat: np.ndarray) -> float:
-    """Smallest sagittal COM margin during a planted reach, in metres in O."""
-    yaw = _yaw_from_quat_batch(quat[0, 4:6])
-    # Leave 32 mm between the line connecting the toe tips and the
-    # full-width section of the feet for balance and payload changes.
-    support = pos[0, 4:6, 0].mean() + 0.132 * np.cos(yaw).mean() - 0.032
-    return float(support - _g1_com_x(pos, quat[:, 1]).max())
-
-
 def _g1_hip_shift(pos: np.ndarray, quat: np.ndarray, ramp: np.ndarray, *, bilateral_profile=None) -> np.ndarray:
     # Distal capsule centre lines at sole contact (ankle frame). The central
     # capsule ends at x=.039+.093, z=-.025. Its .010 radius extends downward
     # to the floor, not another .010 forward at the contact plane.
+    yaw = _yaw_from_quat_batch(quat[0, 4:6])
     if bilateral_profile is not None:
-        excess = -g1_forward_margin(pos, quat)
+        # Leave the narrow 32 mm toe section clear for load changes.
+        support = pos[0, 4:6, 0].mean() + 0.132 * np.cos(yaw).mean() - 0.032
     else:
-        yaw = _yaw_from_quat_batch(quat[0, 4:6])
         tips = np.array([[0.132, 0], [0.130, 0.010], [0.123, 0.018], [0.100, 0.027]])
         toe_x = np.cos(yaw)[:, None] * tips[:, 0] + np.abs(np.sin(yaw))[:, None] * tips[:, 1]
         support = np.max(pos[0, 4:6, 0] + toe_x.max(axis=1)) - 0.020
-        excess = _g1_com_x(pos, quat[:, 1]).max() - support
+    excess = _g1_com_x(pos, quat[:, 1]).max() - support
     # Only the pelvis and torso translate. The ankle and wrist terms in
     # the fitted estimator reduce COM translation per metre of hip travel.
     dx = ramp * np.clip(-excess / (1.0 - 0.188 - 2 * 0.060), -0.06, 0.0)
