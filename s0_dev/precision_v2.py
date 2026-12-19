@@ -188,10 +188,15 @@ class _PrecisionGovernorWrapper(_GovernorProbe):
         self._future_xy = None
 
     def reset(self, initial_keypoints, *, now_s=None):
+        # WebSimSession resets the governor again after the 25 settling ticks.
+        # Keep the selected feedback during those ticks, but exclude their telemetry.
         self.raw_ref_W.clear()
         self.governed_ref_W.clear()
         self.lookahead_xy_mm.clear()
         self._future_xy = None
+        self.clip_mm = self.reach_clip_mm = self.slew_mm = self.hw_peak_clip_mm = 0.0
+        for by_phase in (self.reach_clip_by_phase, self.slew_by_phase):
+            by_phase.update(dict.fromkeys(by_phase, 0.0))
         self.ticks = 0
         self.timeout_tick = None
         return self.governor.reset(initial_keypoints, now_s=now_s)
@@ -434,12 +439,12 @@ def _run_offline_ik_comparison(session, case, raw_ref_W, target, feedback, segme
         return None
     ik_ref, ik_wrist_res_mm = _offline_ik_ref(session, np.asarray(raw_ref_W, dtype=np.float32))
     seg_bounds = list(segments) if segments else [(0, len(ik_ref))]
-    session._reset(case.seed)
     probe = _PrecisionGovernorWrapper(session.governor, feedback, False)
     session.governor = probe
     active = case.active
     wrists = [session.bids[i] for i in active]
     try:
+        session._reset(case.seed)
         if case.condition == LOADED:
             session.data.xfrc_applied[wrists, 2] = -0.5 * 9.81 / len(wrists)
         if case.setup:
@@ -640,7 +645,6 @@ def _c1_refinement(session, row):
 
 def _run_case(session, case, feedback="b0", record_traces=False, include_offline_ik=False, c1_residual=False):
     """Run on the paused session's owner thread and restore all instrumentation."""
-    session._reset(case.seed)
     probe = _PrecisionGovernorWrapper(session.governor, feedback, record_traces)
     session.governor = probe
     nominal = _nominal(case.command) * (2 if case.variant == "seq_rise_then_back" else 1)
@@ -649,6 +653,7 @@ def _run_case(session, case, feedback="b0", record_traces=False, include_offline
     )
     trial_ctx = None
     try:
+        session._reset(case.seed)
         with _c1_refinement(session, row) if c1_residual else nullcontext():
             trial_ctx = _trial(session, case, probe, row)
         row["status"] = "completed"

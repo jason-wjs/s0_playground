@@ -176,6 +176,12 @@ def test_policy_smoke(monkeypatch):
     with WebSimSession(robot="unitree_g1_plus", hand_id="dex3_1", policy_yaml=POLICY, paused=True) as s:
         tick = s._tick
         forces = []
+        step = s.governor.step
+        received_xy = []
+
+        def observed_step(sim_pelvis_xy=None, *, now_s=None):
+            received_xy.append(sim_pelvis_xy is not None)
+            return step(sim_pelvis_xy, now_s=now_s)
 
         def observed_tick(window, settle=False):
             if not settle:
@@ -183,6 +189,7 @@ def test_policy_smoke(monkeypatch):
             tick(window, settle=settle)
 
         monkeypatch.setattr(s, "_tick", observed_tick)
+        monkeypatch.setattr(s.governor, "step", observed_step)
         for mode in ("b0", "b2"):
             rows = []
             for family in p.PRECISION_FAMILIES:
@@ -198,8 +205,10 @@ def test_policy_smoke(monkeypatch):
                     selected.append(next(c for c in cases if c.family == p.WRENCH and len(c.active) == 2))
                 for case in selected:
                     forces.clear()
+                    received_xy.clear()
                     row = s._call(partial(p._run_case, s, case, mode, True))
                     assert row["status"] == "completed", row
+                    assert received_xy == [mode == "b0"] * (25 + row["total_ticks"])
                     assert {"requested", "compiled", "governed", "measured", "per_tick"} <= row["layers"].keys()
                     assert row["layers"]["per_tick"]["ticks"] == row["executed_ticks"]
                     assert row["executed_ticks"] / row["nominal_ticks"] == row["duration_stretch_ratio"]
@@ -254,7 +263,9 @@ def test_policy_smoke(monkeypatch):
             json.dumps([rows, p.summarize(rows)], allow_nan=False)
         # Verify M1 offline IK reference comparison end-to-end on a crouch-resume case.
         m1_resume = next(c for c in p.m1_cases(cases) if c.variant == "simul_load05kg")
+        received_xy.clear()
         m1_row = s._call(partial(p._run_case, s, m1_resume, "b2", True, True))
+        assert received_xy and not any(received_xy)
         assert m1_row["status"] == "completed"
         assert m1_row["duration_stretch_ratio"] == pytest.approx(1.0)
         assert m1_row["offline_ik_comparison"]["status"] == "completed"
