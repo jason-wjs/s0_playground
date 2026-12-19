@@ -39,6 +39,8 @@ For automatic side steps with a requested duration, both flow modes aim for one 
 
 The planner limits the centre increment to 35 cm and caps the pair count to avoid short shuffles. With three or more pairs, it redistributes up to 30% of the last stride across earlier pairs to brake before the stop. The earlier pairs have a mean translation speed cap of 0.42 m/s at the default limits. Tightening the base or ankle limit reduces both the cadence and this cap. A wrist speed constraint can lengthen the motion and trigger replanning. A gait speed constraint freezes the step count so each step gets more time. The wait interval does not buy extra movement time. The final target stays unchanged.
 
+For forward travel of at least three strides from a nearly square stance, both flow modes prefer initial right-leg support. The left foot can lead when the turn is under 26°, lateral travel is under 30% of forward travel and the lateral increment is at most 5 cm per stride. The feet must straddle the pelvis by more than 6 cm on each side and differ by at most 4 cm along the forward axis, with their midpoint within 4 cm of the pelvis along that axis. This applies only to timed automatic walks with auto-slow enabled and no world-frame hand path. The mean speed must be within 30% of the base limit and 15% of the ankle limit. Stride count, endpoint, travel budget and velocity checks are unchanged.
+
 Pass the same `--reference` to the historical regression suites. The B-Hold latency field measures the DSL compiler. Measure the 50 Hz control loop separately.
 
 ```bash

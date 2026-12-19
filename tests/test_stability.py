@@ -345,6 +345,31 @@ def test_flow_turn_eases_sway_in_heading_frame_and_preserves_endpoints(session):
     assert 0. < pitch(flow) < pitch(original)
 
 
+def test_forward_support_keeps_short_staggered_and_tightly_timed_steps(session):
+    from s0_data.agent_synth.online import compile_command
+
+    start = session._call(session._start)
+    cmd = {"base_move": {"target_xy": [.76, -.09], "turn_deg": -11}, "duration_s": 2.6}
+
+    def first_leg(motion):
+        z = motion.sparse5_pos_O[:, 4:6, 2]
+        return np.argmin((z - z[0] > .02).argmax(axis=0))
+
+    ref = compile_command(start, cmd)
+    flow = compile_command(start, cmd, g1_plus_flow=True)
+    assert first_leg(ref) == 1 and first_leg(flow) == 0
+    assert flow.notes["num_footsteps"] == ref.notes["num_footsteps"] and not flow.notes["stretched"]
+    np.testing.assert_allclose(flow.sparse5_pos_O[[0, -1]], ref.sparse5_pos_O[[0, -1]], atol=1.e-6)
+    feet = flow.sparse5_pos_O[:, 4:6, :2]
+    assert np.min(np.linalg.norm(feet[:, 0] - feet[:, 1], axis=1)) > .16
+    short = dict(cmd, base_move={"target_xy": [.48, -.08]})
+    assert first_leg(compile_command(start, short, g1_plus_flow=True)) == 1
+    assert first_leg(compile_command(start, cmd, g1_plus_flow=True, auto_slow=False)) == 1
+    assert first_leg(compile_command(start, cmd, g1_plus_flow=True, max_ankle_speed_mps=1.5)) == 1
+    start.sparse5_pos_O[4, 0] += .07
+    assert first_leg(compile_command(start, cmd, g1_plus_flow=True)) == 1
+
+
 def test_timed_sidesteps_close_on_the_original_goal(session):
     from s0_data.agent_synth.online import compile_command
 

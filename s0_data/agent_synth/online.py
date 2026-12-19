@@ -1217,6 +1217,7 @@ def _plan_footsteps_O(
     g1_plus_flow: bool = False,
     retreat_rise: float = 0.,
     side_time_s: float | None = None,
+    forward_flow: bool = False,
 ) -> tuple[list[tuple[Side, np.ndarray, float]], float, float]:
     """Plan alternating footsteps in ``O`` and return ``(steps, path_len_m, abs_turn_rad)``."""
     if base_move.footsteps is not None:
@@ -1289,6 +1290,15 @@ def _plan_footsteps_O(
         proj_l = float(np.dot(start.sparse5_pos_O[4, :2], motion_dir))
         proj_r = float(np.dot(start.sparse5_pos_O[5, :2], motion_dir))
         lead_side = "left" if proj_l <= proj_r else "right"
+    # G1+ tracks longer forward carries more consistently with initial right
+    # support. Keep the outer/trailing-foot rule for short or offset starts.
+    if forward_flow and n_strides >= 3 and abs(turn_rad) < max_step_yaw:
+        x, y = target_xy
+        feet = start.sparse5_pos_O[4:6, :2] - start.sparse5_pos_O[0, :2]
+        if (abs(y) <= .05 * n_strides and abs(y) < .30 * x
+                and abs(feet[0, 0] - feet[1, 0]) <= .04 and abs(feet[:, 0].mean()) < .04
+                and feet[0, 1] > .06 and feet[1, 1] < -.06):
+            lead_side = "left"
     trail_side: Side = "right" if lead_side == "left" else "left"
 
     start_xy = start.sparse5_pos_O[0, :2].copy()
@@ -2317,25 +2327,27 @@ def compile_command(
     g1_plus_flow = g1_plus_flow and prof.name == "unitree_g1_plus"
     retreat_rise = 0.
     side_rate = 0.
+    forward_flow = False
     if cmd.base_move is not None:
         if g1_plus_flow:
             retreat_rise = _retreat_rise(start, cmd)
             move = cmd.base_move
             # Preserve strict timing, explicit feet and world-frame hand paths.
             if (use_auto_slow and cmd.duration_s is not None and move.footsteps is None
-                    and move.target_xy is not None and abs(move.turn_deg) < 8.
+                    and move.target_xy is not None
                     and not any(h.frame == "O" and h.waypoints for h in cmd.hands.values())):
                 x, y = move.target_xy
                 # Side sway and single-foot transfers have higher peak speeds
                 # than the centre translation. Reserve headroom before retiming.
                 rate = math.hypot(x, y) / cmd.duration_s
-                if (abs(y) > max(.34, 4. * abs(x))
+                forward_flow = x > 0 and rate <= min(.30 * max_base_speed_mps, .15 * max_ankle_speed_mps)
+                if (abs(move.turn_deg) < 8. and abs(y) > max(.34, 4. * abs(x))
                         and rate <= min(.30 * max_base_speed_mps, .20 * max_ankle_speed_mps)):
                     # Tighter speed limits also need slower weight transfers.
                     side_rate = min(1., max_base_speed_mps / 1.4, max_ankle_speed_mps / 3.2)
         steps, base_path_len_m, base_turn_rad = _plan_footsteps_O(
             start, cmd.base_move, prof, nom, g1_plus_flow=g1_plus_flow, retreat_rise=retreat_rise,
-            side_time_s=cmd.duration_s * side_rate if side_rate else None,
+            side_time_s=cmd.duration_s * side_rate if side_rate else None, forward_flow=forward_flow,
         )
         if steps:
             r_state = RobotState(
