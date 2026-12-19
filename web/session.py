@@ -644,7 +644,8 @@ class WebSimSession:
         self._idle_start = None
         if self.preview is not None:
             self.preview.begin(command, retreat_rise=traj.notes.get("retreat_rise", 0.),
-                               carry_release=traj.notes.get("carry_release"), yaw=frame.yaw_w)
+                               carry_release=traj.notes.get("carry_release"),
+                               side_carry=traj.notes.get("side_carry", False), yaw=frame.yaw_w)
         poses = np.concatenate([traj.sparse5_pos_W, traj.sparse5_quat_W], axis=-1)
         limit = len(poses) if max_steps is None else min(len(poses), int(max_steps))
         gaze = command.get("gaze", {})

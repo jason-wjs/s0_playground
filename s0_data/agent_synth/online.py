@@ -2474,6 +2474,19 @@ def compile_command(
     # Slow shuffles need time for balance transfer even when both feet
     # travel too little to hit the linear velocity cap.
     minimum_s = base_chunk_nat.min_duration_s if base_chunk_nat is not None else 0.
+    # With both arms carrying, a fast lateral stop can leave the closing
+    # leg oscillating. Retime the planned steps through the normal gait
+    # guard. Do not add another step pair or consume the requested wait.
+    side_carry = (
+        side_rate > 0. and len(cmd.hands) == 2 and not cmd.recover and cmd.arm_mode in ("auto", "carry")
+        and all(h.frame == "pelvis" and len(h.waypoints) == 1
+                and h.waypoints[0].t_frac is None and h.waypoints[0].duration_s is None
+                for h in cmd.hands.values())
+    )
+    if side_carry:
+        transfer_s = base_path_len_m / .40
+        if transfer_s <= max_motion_dur:
+            minimum_s = max(minimum_s, transfer_s)
     # Synthesize & verify true sampled peak speeds (up to 3 auto_slow stretch iterations; NEVER accept unsafe)
     stretched = False
     stretched_duration_s: float | None = None
@@ -2680,6 +2693,8 @@ def compile_command(
         "t0_ori_err_deg": t0_ori_err_deg,
     }
 
+    if side_carry:
+        notes["side_carry"] = True
     if retreat_rise and base_chunk_nat.mode != "shuffle":
         notes["retreat_rise"] = retreat_rise
         if carry_release is not None:

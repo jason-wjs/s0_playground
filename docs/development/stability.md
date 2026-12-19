@@ -49,6 +49,10 @@ For automatic side steps with a requested duration, both flow modes aim for one 
 
 The planner limits the centre increment to 35 cm and caps the pair count to avoid short shuffles. With three or more pairs, it redistributes up to 30% of the last stride across earlier pairs to brake before the stop. The earlier pairs have a mean translation speed cap of 0.42 m/s at the default limits. Tightening the base or ankle limit reduces both the cadence and this cap. A wrist speed constraint can lengthen the motion and trigger replanning. A gait speed constraint freezes the step count so each step gets more time. The wait interval does not buy extra movement time. The final target stays unchanged.
 
+For a two-hand side carry, both hands must have one untimed waypoint in the pelvis frame, with automatic or carry arm mode. The automatic gait guard reserves enough transfer time for 0.40 m/s mean translation if the command budget allows it. This uses the normal speed margin and retains the planned footholds. Report the resulting duration separately and score arrival at the original deadline.
+
+In `flow_odom` the upper body and hands can sway beyond the final lateral goal while the closing foot lands. After 60% of the requested displacement, the preview eases only that excess toward a 25 mm bound. The effect fades as estimated lag along the issued heading increases from 20 to 45 mm. The two feet, absolute hand targets and final centre stay unchanged.
+
 Both flow modes condition timed automatic forward walks with auto-slow enabled and no world-frame hand path. Mean speed must be within 30% of the base limit and 15% of the ankle limit. The turn must be under 26° and lateral travel under 30% of forward travel.
 
 On a two-stride route, the trailing foot moves directly from its measured starting position to its final foothold. If this horizontal distance exceeds 70% of the standing pelvis-to-ankle height, use three strides and a closing step. Require at least two seconds of movement, excluding the wait. Lower base and ankle speed limits reduce the time available for this decision proportionally. Endpoints, deadlines and speed checks stay unchanged.

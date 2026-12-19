@@ -113,7 +113,7 @@ class G1PlusPreview:
         self.reach_pitch = 0.
         self.begin({})
 
-    def begin(self, command, *, retreat_rise=0., carry_release=None, yaw=0.):
+    def begin(self, command, *, retreat_rise=0., carry_release=None, side_carry=False, yaw=0.):
         self.landing = None
         self.start_xy = None
         self.move = command.get("base_move") or {}
@@ -148,12 +148,32 @@ class G1PlusPreview:
             )
         self.low = None if z is None else z < .70
         self.retreat_rise = retreat_rise
-        if retreat_rise:
+        self.side = None
+        if retreat_rise or side_carry:
             c, s = np.cos(yaw), np.sin(yaw)
-            self.forward = np.array([c, s])
-            self.retreat_xy = np.array([[c, -s], [s, c]]) @ self.move["target_xy"]
-            self.lead_limit = .07 / np.linalg.norm(self.retreat_xy)
-            self.retreat_tick = 0
+            delta = np.array([[c, -s], [s, c]]) @ self.move["target_xy"]
+            distance = np.linalg.norm(delta)
+            if side_carry:
+                self.side = delta / distance, distance
+            if retreat_rise:
+                self.forward = np.array([c, s])
+                self.retreat_xy = delta
+                self.lead_limit = .07 / distance
+                self.retreat_tick = 0
+
+    def _brake_side(self, window, result, error):
+        """Ease the last lateral weight transfer only when the body is on pace."""
+        direction, distance = self.side
+        travel = (window[:, 0, :2] - self.start_xy) @ direction
+        lag = error @ direction
+        if travel[0] <= .6 * distance or lag >= .045:
+            return
+        # Follow the original path up to the destination. Bound the remaining
+        # sway at 25 mm, fading out as the estimated lag grows from 20 to 45 mm.
+        excess = np.maximum(0., travel - distance)
+        u = min(1., (.045 - lag) / .025)
+        trim = (excess - .025 * np.tanh(excess / .025)) * u * u * (3. - 2.*u)
+        result[:, :4, :2] -= trim[:, None, None] * direction
 
     def _lead_retreat(self, window, result, idle):
         """Lead the closing foot and the pelvis through a rapid backward weight transfer."""
@@ -280,6 +300,9 @@ class G1PlusPreview:
         resuming = not idle and self.landing is not None and self.resume_step == 0
         window = self._splice(window, idle)
 
+        # Only condition the copy. The next splice must never feed back a
+        # correction from the previous preview.
+        result = window.copy()
         velocity = np.zeros(2)
         if self.move and not idle:
             xy = self.move.get("target_xy")
@@ -297,10 +320,10 @@ class G1PlusPreview:
                 gain += 3. * np.clip((progress - .55) / .40, 0., 1.)
             error = travel - (position[:2] - self.start_odometry)
             velocity = np.clip(gain * error, -.22, .22)
+            if self.side is not None:
+                self._brake_side(window, result, error)
         self.velocity += .14 * (velocity - self.velocity)
-        # Correct only the future horizontal samples. Keep the unadjusted
-        # preview for splicing so a closed-loop correction never feeds itself.
-        result = window.copy()
+        # Apply odometry feedback only to future horizontal samples.
         result[1:, :, :2] += self.future_s * self.velocity
         # Freeze the offset across a stream pause and its first resumed
         # sample. Never move the palms or ankles with the torso.

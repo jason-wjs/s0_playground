@@ -539,6 +539,50 @@ def test_timed_sidesteps_close_on_the_original_goal(session):
     assert compile_command(start, command).notes["num_footsteps"] == 4
 
 
+def test_timed_two_hand_side_carry_preserves_wait_and_respects_explicit_timing(session):
+    from s0_data.agent_synth.online import compile_command
+    from s0_dev.precision_v2 import _hand
+
+    start = session._call(session._start)
+    hands = {s: _hand([.32, y, .14], frame="pelvis") for s, y in (("left", .17), ("right", -.17))}
+    cmd = dict(base_move={"target_xy": [0., .98]}, hands=hands, duration_s=2.4, wait_s=.2)
+    out = compile_command(start, cmd, g1_plus_flow=True)
+    assert out.notes["side_carry"] and out.notes["stretched"]
+    assert out.notes["motion_duration_s"] >= .98 / .40
+    assert out.notes["requested_duration_s"] == 2.4 and out.notes["wait_s"] == .2
+    np.testing.assert_allclose(out.sparse5_pos_O[-1, 0, :2], [0., .98], atol=1.e-6)
+    assert "side_carry" not in compile_command(start, cmd).notes
+    assert "side_carry" not in compile_command(start, dict(cmd, hands={"left": hands["left"]}), g1_plus_flow=True).notes
+    slow = dict(cmd, duration_s=3.2)
+    assert "side_carry" not in compile_command(start, slow, g1_plus_flow=True, auto_slow=False).notes
+    hands["left"]["waypoints"][0]["t_frac"] = 1.
+    assert "side_carry" not in compile_command(start, cmd, g1_plus_flow=True).notes
+
+
+def test_side_carry_brakes_only_sway_past_the_goal_in_the_issued_heading():
+    from s0_bridge.agent_api.motion_preview import G1PlusPreview
+
+    p = G1PlusPreview(None, None, None, odometry=False)
+    for sign in (1, -1):
+        p.begin({"base_move": {"target_xy": [0., sign]}}, side_carry=True, yaw=np.pi / 2)
+        p.start_xy = np.array([.4, -.7])
+        window = np.zeros((11, 6, 7))
+        window[:, :, :2] = p.start_xy
+        travel = np.array([.9, .95, .99, 1., 1.03, 1.06, 1.04, 1.01, 1., 1., 1.])
+        window[:, :4, 0] -= sign * travel[:, None]
+        result = window.copy()
+        p._brake_side(window, result, np.zeros(2))
+        assert 1. < sign * (p.start_xy[0] - result[5, 0, 0]) <= 1.025
+        np.testing.assert_allclose(result[travel <= 1.], window[travel <= 1.])
+        np.testing.assert_allclose(result[:, 4:], window[:, 4:])
+        np.testing.assert_allclose(result[:, :4], np.repeat(result[:, :1], 4, axis=1))
+        late = window.copy()
+        p._brake_side(window, late, np.array([-.05 * sign, 0.]))
+        np.testing.assert_array_equal(late, window)
+        p.begin({"wait_s": .2})
+        assert p.side is None
+
+
 def test_timed_sidesteps_keep_speed_limits_and_fixed_hand_paths(session):
     from s0_data.agent_synth.online import CommandRejectedError, Sparse5Command, compile_command
     from s0_dev.precision_v2 import _hand
