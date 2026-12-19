@@ -139,13 +139,11 @@ def synthesize_locomotion(
         lim = np.minimum(np.abs(vp), np.abs(vn))
         tangents[k] = np.where(same, np.sign(avg) * np.minimum(np.abs(avg), lim), 0.0)
     grid_k = np.arange(n + 1, dtype=np.float64)
-    center = np.empty((len(u), 3), dtype=np.float64)
-    turn_rate = np.empty((len(u), 3), dtype=np.float64)
-    for d_ax in range(3):
-        yi = [[float(knots_p[k, d_ax]), float(tangents[k, d_ax]), 0.0] for k in range(n + 1)]
-        poly = BPoly.from_derivatives(grid_k, yi)
-        center[:, d_ax] = poly(u)
-        turn_rate[:, d_ax] = poly.derivative()(u)
+    # Position and heading share the same knots and derivative orders.
+    yi = np.stack((knots_p, tangents, np.zeros_like(knots_p)), axis=1)
+    poly = BPoly.from_derivatives(grid_k, yi)
+    center = poly(u)
+    turn_rate = poly.derivative()(u)
     xy, yaw = center[:, :2], center[:, 2]
     env = min_jerk(np.minimum(u, n - u) / min(0.8, n / 2))
     # Weight transfer must reach full amplitude by the first liftoff and persist
