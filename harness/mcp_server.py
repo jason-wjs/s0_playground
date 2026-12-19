@@ -200,8 +200,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "robot_perceive",
         "description": (
-            "Unproject one or more normalized [x, y] (0-1000) pixel coordinates from the current "
-            "observation image into exact 3D metric points [x, y, z] in frame O, and return a "
+            "Unproject one or more pixel objects with x and y in [0, 1000] from the current "
+            "observation image into 3D surface measurements [x, y, z] in frame O, and return a "
             "marked verification image."
         ),
         "inputSchema": {
@@ -231,7 +231,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "robot_perceive_region",
         "description": (
-            "Unproject one or more normalized [x1, y1, x2, y2] (0-1000) bounding boxes from the "
+            "Unproject box objects with x1, y1, x2 and y2 in [0, 1000] from the "
             "current observation image into robust 3D region bounds (median_O, center_O, "
             "bbox_min_O, bbox_max_O, size_m) in frame O, and return a marked verification image."
         ),

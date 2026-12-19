@@ -337,11 +337,12 @@ class RobotBroker:
                 if op == "observe":
                     self._calls_used += 1
                     raw = dict(self.session.observe())
-                    self._current_obs_id = str(raw["observation_id"])
-                    self._checkpoint_ids.clear()
-                    raw["status"] = "ok"
+                    if raw.get("status") not in ("rejected", "error"):
+                        self._current_obs_id = str(raw["observation_id"])
+                        self._checkpoint_ids.clear()
+                        raw["status"] = "ok"
+                        raw, image_rel_path = self._extract_and_encode_image(raw)
                     raw["calls_remaining"] = max(0, self.max_calls - self._calls_used)
-                    raw, image_rel_path = self._extract_and_encode_image(raw)
                     resp = self._sanitize_payload(raw, op)
 
                 elif op == "perceive":
@@ -666,8 +667,8 @@ TASK GOAL:
 
 AVAILABLE MCP TOOLS (budget: {max_calls} calls; robot_finish is always allowed):
 1. `robot_observe()`: Capture a fresh ego RGB image (with 0-1000 X/Y axis ticks) and current proprioception in robot-centric frame `O` (origin on ground under pelvis, +X forward, +Y left, +Z up).
-2. `robot_perceive(observation_id, points)`: Unproject normalized `[x, y]` (0-1000) pixel coordinates from the current image into 3D surface measurements `[x, y, z]` in frame `O`.
-3. `robot_perceive_region(observation_id, boxes)`: Unproject `[x1, y1, x2, y2]` (0-1000) boxes into robust 3D bounding boxes (`median_O`, `center_O`, `bbox_min_O`, `bbox_max_O`, `size_m`) in frame `O`.
+2. `robot_perceive(observation_id, points)`: Unproject `points=[{{"x":500,"y":500}}]` (0-1000) pixel coordinates from the current image into 3D surface measurements `[x, y, z]` in frame `O`.
+3. `robot_perceive_region(observation_id, boxes)`: Unproject `boxes=[{{"x1":400,"y1":400,"x2":600,"y2":600}}]` (0-1000) boxes into robust 3D bounding boxes (`median_O`, `center_O`, `bbox_min_O`, `bbox_max_O`, `size_m`) in frame `O`.
 4. `robot_execute(observation_id, command)`: Execute a whole-body parallel command and receive {receipt} + fresh observation.
 5. `robot_finish(status, summary)`: End the episode. Set `status="success"` ONLY if you have visually confirmed the task goal is genuinely completed; otherwise set `status="failed"`.
 

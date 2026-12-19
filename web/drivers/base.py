@@ -179,6 +179,7 @@ class _LiveBroker(RobotBroker):
         self.emit = emit
         self.cancel = cancel
         self._dispatch_lock = threading.Lock()
+        self.dispatch_drained = False
         self._closed = False
 
     def start(self) -> Path:
@@ -276,33 +277,31 @@ class _LiveBroker(RobotBroker):
                 "reason": "FORBIDDEN_IMAGE_ARGUMENT",
                 "message": "Unexpected image_jpeg_b64 field in tool arguments.",
             }
-        if self._closed:
-            return {"status": "rejected", "reason": "EPISODE_FINISHED"}
-        self.emit("tool_call", op, {"op": op, "request": params or {}})
-        if self.cancel.is_set():
-            return {"status": "rejected", "reason": "CANCELLED"}
         with self._dispatch_lock:
             if self._closed:
                 return {"status": "rejected", "reason": "EPISODE_FINISHED"}
+            self.emit("tool_call", op, {"op": op, "request": params or {}})
             if self.cancel.is_set():
                 return {"status": "rejected", "reason": "CANCELLED"}
             response = super().handle_request(op, params)
-        summary = {k: v for k, v in response.items() if k != "image_jpeg_b64"}
-        if "intermediate_observations" in summary:
-            summary["intermediate_observations"] = [
-                {k: v for k, v in obs.items() if k != "image_jpeg_b64"}
-                for obs in summary["intermediate_observations"]
-            ]
-        self.emit(
-            "tool_result",
-            op,
-            {
-                "op": op,
-                "response": summary,
-                "calls_used": self.calls_used,
-            },
-        )
-        return response
+            if self._closed:
+                return response  # The event sink may have closed while the tool was in flight.
+            summary = {k: v for k, v in response.items() if k != "image_jpeg_b64"}
+            if "intermediate_observations" in summary:
+                summary["intermediate_observations"] = [
+                    {k: v for k, v in obs.items() if k != "image_jpeg_b64"}
+                    for obs in summary["intermediate_observations"]
+                ]
+            self.emit(
+                "tool_result",
+                op,
+                {
+                    "op": op,
+                    "response": summary,
+                    "calls_used": self.calls_used,
+                },
+            )
+            return response
 
     def stop(self) -> None:
         self._closed = True
@@ -313,11 +312,11 @@ class _LiveBroker(RobotBroker):
             except Exception:  # noqa: BLE001 - best-effort cooperative cancel
                 pass
         # Bounded drain of any in-flight execute so Stop never hangs indefinitely.
-        acquired = self._dispatch_lock.acquire(timeout=2.0)
+        self.dispatch_drained = self._dispatch_lock.acquire(timeout=2.0)
         try:
             super().stop()
         finally:
-            if acquired:
+            if self.dispatch_drained:
                 self._dispatch_lock.release()
 
 
@@ -467,12 +466,17 @@ class AgentDriver(ABC):
                 done_watching.set()
                 watcher.join(timeout=1.0)
                 run.broker.stop()
-            extra_audit = (run.key,) if run.key else ()
-            violations = audit_turns_zero_leakage(
-                turns_path, directory, extra_tokens=extra_audit, feedback_mode=getattr(session, "feedback_mode", "b0")
-            )
-            if violations:
-                status, error = "error", f"Turn audit failed ({len(violations)} violations)"
+            if not run.broker.dispatch_drained:
+                # A late turn may still be written. Never certify a prefix as a complete trace.
+                violations = ["Incomplete turn audit"]
+                status, error = "error", "Turn audit incomplete. A robot tool was still running at shutdown."
+            else:
+                violations = audit_turns_zero_leakage(
+                    turns_path, directory, extra_tokens=(run.key,) if run.key else (),
+                    feedback_mode=getattr(session, "feedback_mode", "b0"),
+                )
+                if violations:
+                    status, error = "error", f"Turn audit failed ({len(violations)} violations)"
             if error:
                 run.emit("error", error)
             run.emit("done", status, {"status": status, "calls_used": run.broker.calls_used})
@@ -544,7 +548,9 @@ class _CliDriver(AgentDriver):
             workspace, home = Path(tmp) / "workspace", Path(tmp) / "home"
             workspace.mkdir(mode=0o700)
             home.mkdir(mode=0o700)
-            env = {**os.environ, **(run.config.extra_env or {}), **mcp["env"]}
+            env = {**os.environ, **(run.config.extra_env or {})}
+            # Only the MCP subprocess needs to import the simulation checkout.
+            env.pop("PYTHONPATH", None)
             env.pop("S0_LLM_KEY", None)
             env["HOME"] = str(home)
             command = self._command(probe.binary_path, run, workspace, home, env, mcp)

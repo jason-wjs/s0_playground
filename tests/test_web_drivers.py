@@ -126,6 +126,7 @@ cwd, home = Path.cwd(), Path.home()
 mode = lambda p: stat.S_IMODE(p.stat().st_mode)
 assert mode(cwd) == 0o700
 assert "S0_LLM_KEY" not in os.environ
+assert "PYTHONPATH" not in os.environ
 assert "custom-model" in args
 if args[0] == "exec":
     assert "--json" in args and "--ignore-user-config" in args
@@ -144,7 +145,8 @@ if args[0] == "exec":
     assert settings["model_reasoning_effort"] == '"high"'
     mcp = {k.removeprefix("mcp_servers.s0_robot."): json.loads(v)
            for k, v in settings.items() if k.startswith("mcp_servers.")}
-    assert mcp["required"] and mcp["env.PYTHONPATH"] == os.environ["PYTHONPATH"]
+    assert mcp["required"]
+    server_env = {"PYTHONPATH": mcp["env.PYTHONPATH"]}
     prompt = args[-1]
     event = {"type": "item.completed", "item": {"type": "agent_message", "text": "Hello"}}
 else:
@@ -160,10 +162,12 @@ else:
     servers = json.loads((cwd/rel).read_text())["mcpServers"]
     assert list(servers) == ["s0_robot"]
     mcp = servers["s0_robot"]
-    assert mcp["env"] == {"PYTHONPATH": os.environ["PYTHONPATH"]}
+    server_env = mcp["env"]
     event = {"type": "message", "role": "assistant", "content": "Hello"}
 assert "Look at the box." in prompt and "robot_perceive_region" in prompt
 assert mcp["command"] == sys.executable
+assert set(server_env) == {"PYTHONPATH"}
+assert (Path(server_env["PYTHONPATH"])/"harness"/"mcp_server.py").is_file()
 assert mcp["args"][:3] == ["-m", "harness.mcp_server", "--socket"]
 sock = Path(mcp["args"][-1])
 assert mode(sock) == 0o600
@@ -177,7 +181,7 @@ if os.environ.get("SPAWN_SURVIVOR"):
     Path(os.environ["SURVIVOR_PID"]).write_text(str(child.pid))
     sys.exit(0)
 if os.environ.get("SEND_IMAGE_ARG"):
-    with subprocess.Popen([mcp["command"], *mcp["args"]], stdin=subprocess.PIPE,
+    with subprocess.Popen([mcp["command"], *mcp["args"]], stdin=subprocess.PIPE, env={**os.environ, **server_env},
                           stdout=subprocess.PIPE, text=True) as server:
         msg = {"jsonrpc": "2.0", "id": 0, "method": "tools/call",
                "params": {"name": "robot_observe", "arguments": {"nested": {"image_jpeg_b64": "sk-cli-secret"}}}}
@@ -187,7 +191,7 @@ if os.environ.get("SEND_IMAGE_ARG"):
         server.stdin.close()
         server.wait(timeout=5)
     sys.exit(0)
-with subprocess.Popen([mcp["command"], *mcp["args"]], stdin=subprocess.PIPE,
+with subprocess.Popen([mcp["command"], *mcp["args"]], stdin=subprocess.PIPE, env={**os.environ, **server_env},
                       stdout=subprocess.PIPE, text=True) as server:
     for number, (name, params) in enumerate([
         ("robot_observe", {}),
@@ -567,6 +571,49 @@ def test_cancel_during_blocked_session_execute(api, tmp_path):
     assert entered.is_set() and released.is_set()
     assert time.monotonic() - start < 3.0
     assert result.status == "cancelled"
+
+
+def test_rejected_observation_keeps_stop_reason(tmp_path):
+    class EndedSession(Session):
+        def observe(self):
+            return {"status": "rejected", "reason": "EPISODE_FINISHED"}
+
+    class TimedDriver(CodexDriver):
+        def _run(self, run):
+            self.reply = run.broker.handle_request("observe")
+
+    driver = TimedDriver()
+    result = driver.run(EndedSession(), DriverRunConfig("", tmp_path, "test"))
+    assert driver.reply["status"] == "rejected" and driver.reply["reason"] == "EPISODE_FINISHED"
+    assert result.calls_used == 1 and not result.leakage_violations
+
+
+def test_incomplete_tool_log_cannot_pass_shutdown_audit(tmp_path):
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowSession(Session):
+        def execute(self, command, observation_id):
+            entered.set()
+            release.wait(timeout=8)
+            return super().execute(command, observation_id)
+
+    class InterruptedDriver(CodexDriver):
+        def _run(self, run):
+            run.broker.handle_request("observe")
+            args = {"observation_id": "frame1", "command": {"wait_s": 0.5}}
+            self.worker = threading.Thread(target=run.broker.handle_request, args=("execute", args))
+            self.worker.start()
+            assert entered.wait(timeout=2)
+
+    driver = InterruptedDriver()
+    try:
+        result = driver.run(SlowSession(), DriverRunConfig("", tmp_path, "test"))
+        assert result.status == "error" and "audit incomplete" in result.error
+        assert result.leakage_violations == 1
+    finally:
+        release.set()
+        driver.worker.join(timeout=2)
+    assert not driver.worker.is_alive() and len(_records(result.turns_path)) == 2
 
 
 def test_openai_rejects_unsafe_call_id(api, tmp_path):
