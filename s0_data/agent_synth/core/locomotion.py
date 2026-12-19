@@ -49,7 +49,7 @@ def _support_guard(xy, feet, stance):
 
 def synthesize_locomotion(
     state, prof, nom, fps, steps, *, hold_after_s=0.0, duration_s=None, step_period_s=None, swing_scale=1.0,
-    swing_pitch_scale=1.0, retreat_rise=0.0, carry_release=None,
+    swing_pitch_scale=1.0, retreat_rise=0.0, carry_release=None, side_step=False,
 ):
     """Sample a continuous center path through double-support foot midpoints.
 
@@ -134,6 +134,11 @@ def synthesize_locomotion(
             # The closing foot can scrape while the support knee extends.
             depth = min_jerk((nom.z0 - state.pelvis_z - .04) / .05)
             lift[-1] += .03 * min(1., 2. * retreat_rise) * depth
+    if side_step:
+        # The last foot can drag when braking shortens its lateral swing.
+        # At a fast cadence the extra lift can shake the waist.
+        pace = min_jerk((duration / n - .32) / .06)
+        lift[-1] += .038 * pace * min_jerk((.175 - lengths[-1]) / .065)
     height = lift[idx] * eval_swing_z_curve(prior, tau)
     pitch = swing_pitch_scale * eval_swing_pitch_curve(prior, tau) * np.minimum(0.55, lengths[idx] / leg)
     # Avoid pointing the toe through the support plane on low-clearance swings.

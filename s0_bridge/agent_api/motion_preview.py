@@ -167,7 +167,7 @@ class G1PlusPreview:
         direction, distance = self.side
         travel = (window[:, 0, :2] - self.start_xy) @ direction
         lag = error @ direction
-        if travel[0] <= .6 * distance or lag >= .045:
+        if distance <= .56 or travel[0] <= .6 * distance or lag >= .045:
             return
         # Follow the original path up to the destination. Bound the remaining
         # sway at 25 mm, fading out as the estimated lag grows from 20 to 45 mm.

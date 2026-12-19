@@ -1307,7 +1307,17 @@ def _plan_footsteps_O(
         foot = start.sparse5_pos_O[5 if trailing == "right" else 4, :2]
         goal = _nominal_foot_xy_from_pelvis(start_xy + target_xy, turn_rad, nom, trailing, widen=widen)
         leg = nom.z0 - np.mean(nom.pos[4:, 2])
-        if np.linalg.norm(goal - foot) > .70 * leg:
+        # While turning, the trailing foot has one swing to cover both
+        # translation and yaw. Reserve part of a long stride for the turn.
+        lead = start.sparse5_pos_O[4 if lead_side == "left" else 5, :2]
+        outside = turn_rad > 0. if trailing == "right" else turn_rad < 0.
+        limit = .70
+        # On an inside arc the swing is shorter. Avoid inserting a fast
+        # fourth step unless there is at least 0.6 s per footfall.
+        if ((outside or forward_time_s >= 2.4) and dist > .60 * leg
+                and foot[0] < lead[0] + .035):
+            limit = max(.63, limit - .22 * abs(turn_rad))
+        if np.linalg.norm(goal - foot) > limit * leg:
             n_strides = 3
     # G1+ tracks longer forward carries more consistently with initial right
     # support. Keep the outer/trailing-foot rule for short or offset starts.
@@ -1327,7 +1337,9 @@ def _plan_footsteps_O(
         if side_time_s is not None:
             # About 0.75 s per pair at full speed. Too few swings drag the trailing foot.
             # Too many short swings enter the slow shuffle regime (<= 14 cm).
-            pairs = math.floor(side_time_s / .75 + .5)
+            # With a short lateral shift there is room for two pairs
+            # of 28 cm or less. Use a third only with time for both transfers.
+            pairs = math.floor(side_time_s / .75 + (0. if dist <= .56 else .5))
             n_strides = max(2, math.ceil(dist / .35), min(pairs, math.floor(dist / .14 + .30)))
             if n_strides >= 3:
                 # Brake before the stop without asking earlier pairs for
@@ -2420,7 +2432,7 @@ def compile_command(
                 return synthesize_locomotion(
                     r_state, prof, nom, fps, steps, duration_s=duration,
                     swing_pitch_scale=.75 if g1_plus_flow and cmd.base_move.footsteps is None else 1.,
-                    retreat_rise=rise, carry_release=release,
+                    retreat_rise=rise, carry_release=release, side_step=bool(side_rate),
                 ), release
 
             base_chunk_nat, carry_release = gait(cmd.duration_s, retreat_rise)

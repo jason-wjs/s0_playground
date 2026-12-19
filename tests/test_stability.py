@@ -549,11 +549,19 @@ def test_forward_walk_shares_large_trailing_swing_only_with_time_to_stop():
     np.testing.assert_allclose(planned.sparse5_pos_O[[0, -1]], original.sparse5_pos_O[[0, -1]], atol=1.e-6)
     np.testing.assert_allclose(planned.sparse5_quat_O[-1], original.sparse5_quat_O[-1], atol=1.e-6)
     for turn, steps in ((0, 3), (-20, 4), (20, 4)):
-        arc = dict(cmd, base_move={"target_xy": [.48, 0.], "turn_deg": turn})
-        assert compile_command(start, arc, g1_plus_flow=True).notes["num_footsteps"] == steps
+        for x in (.44, .48):
+            arc = dict(cmd, base_move={"target_xy": [x, 0.], "turn_deg": turn})
+            out = compile_command(start, arc, g1_plus_flow=True)
+            assert out.notes["num_footsteps"] == steps and not out.notes["stretched"]
+            np.testing.assert_allclose(out.sparse5_pos_O[-1, 0, :2], [x, 0.], atol=1.e-6)
     # Leftward travel leads with the left foot, shortening the right swing on a right turn.
     arc = dict(cmd, base_move={"target_xy": [.48, .08], "turn_deg": -20})
     assert compile_command(start, arc, g1_plus_flow=True).notes["num_footsteps"] == 3
+    # The inside foot needs enough transfer time before adding a fourth step.
+    inside = dict(cmd, base_move={"target_xy": [.51, .05], "turn_deg": -13})
+    for duration, count in ((2.2, 3), (2.6, 4)):
+        plan = compile_command(start, dict(inside, duration_s=duration), g1_plus_flow=True)
+        assert plan.notes["num_footsteps"] == count and not plan.notes["stretched"]
     for command, options in ((dict(cmd, duration_s=1.9), {}), (cmd, {"auto_slow": False}),
                              (cmd, {"max_ankle_speed_mps": 2.5})):
         assert compile_command(start, command, g1_plus_flow=True, **options).notes["num_footsteps"] == 3
@@ -575,8 +583,31 @@ def test_timed_sidesteps_close_on_the_original_goal(session):
         assert np.all(feet[:, 0, 1] > feet[:, 1, 1])
         lift = (feet[:, :, 2] - feet[0, :, 2] > .02).argmax(axis=0)
         assert np.argmin(lift) == int(y < 0)
+        if abs(y) < .50:
+            # In the last pair only the closing foot gets the extra lift.
+            closing = int(y > 0)
+            heights = feet[-(len(feet) // 3):, :, 2].max(axis=0) - feet[-1, :, 2]
+            assert heights[closing] > .065 and heights[1 - closing] < .05
+            assert flow.notes["max_ankle_speed_mps"] <= 3.201
     # The original planner is independent of the requested duration.
     assert compile_command(start, command).notes["num_footsteps"] == 4
+    # Reserve 375 ms per swing before adding a third pair on short shifts.
+    for y in (-.42, .42):
+        quick = {"base_move": {"target_xy": [0., y]}, "duration_s": 1.9}
+        flow = compile_command(start, quick, g1_plus_flow=True)
+        assert flow.notes["num_footsteps"] == 4 and not flow.notes["stretched"]
+        np.testing.assert_allclose(flow.sparse5_pos_O[-1, 0, :2], [0., y], atol=1.e-6)
+    # Longer shifts still need the middle pair to avoid dragging the support foot.
+    for y, duration, count in ((.5, 2.2, 4), (.5, 2.3, 6), (.5, 2.4, 6), (.59, 2.2, 6)):
+        move = {"base_move": {"target_xy": [0., y]}, "duration_s": duration}
+        out = compile_command(start, move, g1_plus_flow=True)
+        assert out.notes["num_footsteps"] == count and not out.notes["stretched"]
+    # At less than 320 ms per step there is no time for a higher closing swing.
+    quick = {"base_move": {"target_xy": [0., .62]}, "duration_s": 1.9}
+    flow = compile_command(start, quick, g1_plus_flow=True)
+    assert flow.notes["num_footsteps"] == 6 and not flow.notes["stretched"]
+    last = flow.sparse5_pos_O[-30:, 4:, 2]
+    assert (last.max(axis=0) - last[-1]).max() < .05
 
 
 def test_timed_two_hand_side_carry_preserves_wait_and_respects_explicit_timing(session):
@@ -619,6 +650,14 @@ def test_side_carry_brakes_only_sway_past_the_goal_in_the_issued_heading():
         late = window.copy()
         p._brake_side(window, late, np.array([-.05 * sign, 0.]))
         np.testing.assert_array_equal(late, window)
+        # Leave enough weight transfer for the closing foot on short shifts.
+        p.begin({"base_move": {"target_xy": [0., .5 * sign]}}, side_carry=True, yaw=np.pi / 2)
+        p.start_xy = np.array([.4, -.7])
+        short = window.copy()
+        short[:, :4, 0] += .5 * sign
+        kept = short.copy()
+        p._brake_side(short, kept, np.zeros(2))
+        np.testing.assert_array_equal(kept, short)
         p.begin({"wait_s": .2})
         assert p.side is None
 
