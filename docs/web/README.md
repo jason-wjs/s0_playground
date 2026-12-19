@@ -123,6 +123,17 @@ done
 
 Inspect `comparison.json` for the pose and camera differences. This test uses explicit wait ticks with a paused clock. It establishes neither wall-clock performance nor downstream task success. Save complete episodes for cold replay. Keep trajectories, command diagnostics, verifier output and simulator measurements out of the model's conversation.
 
+**Native H3 logs.** Add the HRD Iter 8 checkout root to the import path alongside its `src` directory so that `experiments.frontier.play` is importable. Run from the S0 root with the same `OUT`, interpreter and bundle as the completed `lab` and `hrd` probes.
+
+```bash
+"$HRD_PYTHON" -m scripts.check_g1_plus_h3 --out "$OUT" --policy "$POLICY"
+"$HRD_PYTHON" -m scripts.check_g1_plus_h3 --out "$OUT" --policy "$POLICY" --live
+```
+
+These probes run HRD's FrontierBroker on the S0-controlled EmptyEnv. The adapter reads the native step budget, stops at the first requested exposure and leaves idle accounting to HRD. Its five common tools use numeric targets. Segmentation, Web measurement IDs and custom gaze rates are outside this check. HRD's B2 auditor reads the original turns. The check compares JPEGs and replies with what the caller received and accounts for every tick through finish. The paused run also compares S0 physics and sensors with `lab` and action timing and stop reasons with `hrd`. The live run uses two three-second wall-clock delays.
+
+Inspect `h3/verification.json` and `h3_live/verification.json`. Both traces identify the caller as `scripted_probe` and explicitly finish without claiming task success. Keep these separate from training trajectories. The S0 governor uses estimated translation, so the controller differs from HRD's native B2 runtime. Generic Web logs use a different wire format and cannot be submitted directly as H3 conversations.
+
 The MCP probe launches the stdio server on a private Unix socket and saves the advertised tool list in `mcp/tools.json`. The comparison checks the JPEG received over MCP against the Web image and the logged JPEG for each observation ID and exposure tick. It records the tool list digest in `comparison.json`. Use the same renderer and JPEG encoder for Web and MCP. If the GPU renderer varies by a pixel between runs, repeat both arms on a deterministic renderer such as single-threaded Mesa llvmpipe and report the original mismatch. The check requires identical bytes.
 
 To include HumanoidDojo, add the Full40 bundle's `python` directory to the HRD import path. Set `DOJO_SCENE` to a local scene directory containing `task.json` and the matching `model.mjb`, then run the following in the same output directory.

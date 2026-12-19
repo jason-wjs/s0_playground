@@ -101,8 +101,8 @@ class _LabControl(JointControl):
 class LabProbe(WebSimSession):
     """One 50 Hz rollout, with the native camera and mounted G1+ joint order."""
 
-    def __init__(self, policy, out):
-        self.lab = G1PlusEnvAdapter("EmptyEnv", out, policy_yaml=policy, ignore_step_budget=True)
+    def __init__(self, policy, out, *, ignore_step_budget=True):
+        self.lab = G1PlusEnvAdapter("EmptyEnv", out, policy_yaml=policy, ignore_step_budget=ignore_step_budget)
         try:
             self._prefix = self.lab.controller.robot_model.naming_prefix
             camera = self.lab._model.camera(self.lab.head_cam_id).name

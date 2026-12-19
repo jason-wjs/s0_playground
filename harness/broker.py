@@ -86,6 +86,9 @@ class RobotBroker:
         if self.public_image_dir is not None:
             self.public_image_dir.mkdir(parents=True, exist_ok=True)
         self.jpeg_quality = int(jpeg_quality)
+        # The caller owns this label. An isolated probe must not mark itself
+        # as a model or change provenance on a concurrent agent connection.
+        self.provenance = dict(PROVENANCE_PUBLIC_MCP)
 
         self._turn_images_dir = self.record_dir / "turn_images"
         self._turn_images_dir.mkdir(parents=True, exist_ok=True)
@@ -217,7 +220,7 @@ class RobotBroker:
             "request": self._redact_payload(params),
             "response": self._sanitize_payload(resp_summary, op),
             "image_rel_path": image_rel_path,
-            **PROVENANCE_PUBLIC_MCP,
+            **self.provenance,
         }
         with self._turns_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")

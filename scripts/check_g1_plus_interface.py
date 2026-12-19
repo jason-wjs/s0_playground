@@ -80,6 +80,7 @@ def _api(session, out, stack):
     from harness.mcp_server import MCP_PROTOCOL_VERSION
 
     broker = RobotBroker(session, out / "broker")
+    broker.provenance["actor_type"] = "scripted_probe"
     socket = broker.start()
     stack.callback(broker.stop)
     process = stack.enter_context(subprocess.Popen(
@@ -261,7 +262,7 @@ def _pose_diff(x, y):
 
 
 def _check_turns(broker, mcp):
-    """Check the actual training log against the stdio replies, including replan frames."""
+    """Check the original probe log against the stdio replies, including replan frames."""
     from harness.public_schema import public_turn
 
     turns = (broker / "agent_turns.jsonl").read_text().splitlines()
@@ -273,6 +274,7 @@ def _check_turns(broker, mcp):
         turn = json.loads(line)
         if (
             not public_turn(turn, feedback_mode="b2")
+            or turn.get("actor_type") != "scripted_probe"
             or turn["turn_index"] != index
             or turn["calls_used"] != index
             or turn["op"] != ("execute" if args else "observe")

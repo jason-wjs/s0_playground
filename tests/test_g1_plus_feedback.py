@@ -571,6 +571,8 @@ def test_measured_reach_executes_and_replays_but_cannot_follow_a_moved_object(tm
 
         s.reset()
         broker = RobotBroker(s, tmp_path / "inline-log")
+        broker.provenance["actor_type"] = "scripted_probe"
+        assert RobotBroker(s, tmp_path / "agent-log").provenance["actor_type"] == "llm_mcp"
         oid = broker.handle_request("observe")["observation_id"]
         inline = _reach({"norm_xy": list(map(float, xy)), "offset_O": [-0.09, 0.0, 0.06]})
         inline["gaze"] = {"target_O": {"norm_xy": list(map(float, xy)), "offset_O": [0, 0, 0]}, "stabilize": True}
@@ -580,7 +582,9 @@ def test_measured_reach_executes_and_replays_but_cannot_follow_a_moved_object(tm
         assert s.commands[0]["command"] == numeric
         np.testing.assert_array_equal([f["qpos"] for f in s.frames], positions)
         inline_path = s.save_episode(tmp_path / "inline")
-        assert "norm_xy" in (tmp_path / "inline-log/agent_turns.jsonl").read_text()
+        log = (tmp_path / "inline-log/agent_turns.jsonl").read_text()
+        assert "norm_xy" in log
+        assert {json.loads(line)["actor_type"] for line in log.splitlines()} == {"scripted_probe"}
 
         s.reset()
         oid, request, _ = public_point()
