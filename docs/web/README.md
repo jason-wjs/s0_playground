@@ -53,6 +53,14 @@ The mode stays fixed when reloading a world. B1 and B2 require G1+ with a native
 
 **Coordinate frame.** Each observation defines a local frame O on the floor below the pelvis, with X forward, Y left and Z up. Every point in a command refers to that exposure. Refresh the view after travel. The simulation judge separately fixes the physical goal at exposure and never recentres it at arrival.
 
+**Experimental B2 receipt.** Add `--motion-receipt` to the interactive B2 command above to request `motion_estimate` in `robot_execute` replies. This requires a valid input observation, at least one executed tick and a new exposure. The option defaults to off. Consumers with a fixed B2 response schema, including HRD Iter8, must explicitly support the extension before using it.
+
+- `delta_xy_m` and `delta_yaw_deg` estimate the change from the input view to the returned view, including any intervening idle motion.
+- `pelvis_error_m`, `yaw_error_deg` and each reported `{side}_palm_error_m` are the estimated pose minus the compiled reference at the last executed tick. Palm errors apply only to explicit O-frame waypoints. All vectors use the input O axes. After a turn, measure the target again in the new view before moving.
+- For a gaze target, `aim_clamped` reports whether aiming at the target at exposure would hit a neck limit. `gaze_offset_deg` gives the angle from the camera axis when the direction is defined. `neck_moving` indicates either joint is moving faster than 5°/s. `stretched` indicates that the compiler lengthened the motion.
+
+The estimate uses encoders, the IMU and the plan. Check the new image for contact and object motion. Odometry drift can make a small estimated error misleading.
+
 B1 reports a reason and a recovery suggestion for reach, speed and duration rejections. Only the private log retains the compiler's numeric diagnostics because they depend on simulator pose. B2 computes those diagnostics from the estimated pose and can return them to the agent.
 
 **State estimate.** B1 and B2 start upright and use the pelvis gyro and accelerometer at 500 Hz plus joint encoders at 50 Hz. The estimator infers translation from near-ground sole points. It compares integrated acceleration with changes in displacement to distinguish tilt from walking. It estimates yaw rate bias only during quiet double support. This assumes a level surface and continuous support. Common foot slip, a moving floor, sensor offsets or prolonged turning can still cause drift. These simulation checks do not establish hardware accuracy.

@@ -4,6 +4,8 @@ A dict describes named children, a one-element list describes repeated records,
 and a tuple denotes alternatives. Leaf fields never accept nested containers.
 """
 
+import math
+
 from .mcp_server import tools_for_gaze
 
 
@@ -161,7 +163,34 @@ _REQUESTS["perceive_region"]["boxes"] = [
 _DROP = object()
 
 
+def _valid_motion_estimate(value):
+    """Reject an invalid estimate as a whole, including extra channels in a vector."""
+    required = {"delta_xy_m", "delta_yaw_deg", "pelvis_error_m", "yaw_error_deg", "neck_moving", "stretched"}
+    optional = {"left_palm_error_m", "right_palm_error_m", "gaze_offset_deg", "aim_clamped"}
+    if not isinstance(value, dict) or not required <= value.keys() <= required | optional:
+        return False
+    if "gaze_offset_deg" in value and "aim_clamped" not in value:
+        return False
+
+    def finite(x):
+        return type(x) in (int, float) and -math.inf < x < math.inf
+
+    for key, item in value.items():
+        if key.endswith("_m"):
+            size = 2 if key == "delta_xy_m" else 3
+            if not isinstance(item, list) or len(item) != size or not all(map(finite, item)):
+                return False
+        elif key.endswith("_deg"):
+            if not finite(item) or not (0 if key == "gaze_offset_deg" else -180) <= item <= 180:
+                return False
+        elif type(item) is not bool:
+            return False
+    return True
+
+
 def _project(value, schema):
+    if schema is _valid_motion_estimate:
+        return value if _valid_motion_estimate(value) else _DROP
     if isinstance(schema, dict):
         if not isinstance(value, dict):
             return _DROP
@@ -227,11 +256,13 @@ _B1_ADVICE = {
 }
 
 
-def _response_fields(op, feedback_mode):
+def _response_fields(op, feedback_mode, motion_receipt):
     # Select by the trusted session, never by a tool argument or response label.
     if feedback_mode in ("b1", "b2"):
         if op == "execute":
             fields = _SENSOR_RECEIPT
+            if feedback_mode == "b2" and motion_receipt:
+                fields = {**fields, "motion_estimate": _valid_motion_estimate}
         elif op == "observe":
             fields = _SENSOR_OBSERVATION
         else:
@@ -242,13 +273,15 @@ def _response_fields(op, feedback_mode):
     raise ValueError(f"Unknown feedback mode: {feedback_mode!r}")
 
 
-def public_response(response, op=None, *, feedback_mode="b0"):
-    fields = _response_fields(op, feedback_mode) if op else {
-        k: v for name in _RESPONSES for k, v in _response_fields(name, feedback_mode).items()
+def public_response(response, op=None, *, feedback_mode="b0", motion_receipt=False):
+    fields = _response_fields(op, feedback_mode, motion_receipt) if op else {
+        k: v for name in _RESPONSES for k, v in _response_fields(name, feedback_mode, False).items()
     }
     if not isinstance(response, dict):
         return {}
     out = _project(response, {**_COMMON, **fields})
+    if "observation" not in out or out.get("status") not in ("ok", "paused_for_replan", "stopped"):
+        out.pop("motion_estimate", None)
     if feedback_mode == "b1" and out.get("reason") in _B1_ADVICE:
         out["message"] = _B1_ADVICE[out["reason"]]
         out.pop("details", None)
@@ -259,13 +292,13 @@ def public_response(response, op=None, *, feedback_mode="b0"):
     return out
 
 
-def public_turn(turn, *, feedback_mode="b0"):
+def public_turn(turn, *, feedback_mode="b0", motion_receipt=False):
     if not isinstance(turn, dict) or not isinstance(turn.get("op"), str) or turn["op"] not in _REQUESTS:
         return False
     op = turn["op"]
     resp = turn.get("response")
-    if isinstance(resp, dict) and resp.get("status") in ("error", "rejected"):
-        if public_response(resp, op, feedback_mode=feedback_mode) != resp:
+    if isinstance(resp, dict) and (resp.get("status") in ("error", "rejected") or "motion_estimate" in resp):
+        if public_response(resp, op, feedback_mode=feedback_mode, motion_receipt=motion_receipt) != resp:
             return False
     schema = {
         **_fields(
@@ -273,7 +306,7 @@ def public_turn(turn, *, feedback_mode="b0"):
             "tool_surface perception_mode actor_type"
         ),
         "request": _REQUESTS[op],
-        "response": {**_COMMON, **_response_fields(op, feedback_mode)},
+        "response": {**_COMMON, **_response_fields(op, feedback_mode, motion_receipt)},
     }
     if _project(turn, schema) == turn:
         return True

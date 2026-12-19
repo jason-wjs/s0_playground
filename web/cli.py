@@ -21,6 +21,8 @@ def main(argv=None):
     parser.add_argument("--feedback-mode", choices=("b0", "b1", "b2"), default="b0",
                         help="G1+ legacy (b0), public observations (b1), or encoder and IMU control (b2)")
     parser.add_argument("--allow-cross-robot", action="store_true")
+    parser.add_argument("--motion-receipt", action="store_true",
+                        help="Include B2 sensor estimates in interactive execute replies")
     parser.add_argument("--scene", choices=get_scenes(), default="empty_sandbox")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--headless-parity", action="store_true", help="B-Web-0 tracking parity")
@@ -37,6 +39,8 @@ def main(argv=None):
     parser.add_argument("--hold-s", type=float, default=5.0)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
+    if args.motion_receipt and (args.feedback_mode != "b2" or args.headless_parity):
+        parser.error("--motion-receipt requires an interactive B2 session")
     if args.feedback_mode != "b0" and (args.headless_hands or args.headless_scenes):
         parser.error("Historical hands/scene matrices only support b0")
     if args.legacy_dex3 and not args.headless_scenes:
@@ -124,6 +128,7 @@ def main(argv=None):
         policy_yaml=policy,
         gaze_capability=args.gaze_capability,
         feedback_mode=args.feedback_mode,
+        motion_receipt=args.motion_receipt,
         allow_cross_robot=args.allow_cross_robot,
     )
     try:

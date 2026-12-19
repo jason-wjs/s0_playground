@@ -161,7 +161,8 @@ class RobotBroker:
     def _sanitize_payload(self, obj: dict, op: str | None = None) -> dict:
         """Only public tool output may cross the session boundary."""
         return public_response(
-            self._redact_payload(obj), op, feedback_mode=getattr(self.session, "feedback_mode", "b0")
+            self._redact_payload(obj), op, feedback_mode=getattr(self.session, "feedback_mode", "b0"),
+            motion_receipt=getattr(self.session, "motion_receipt", False),
         )
 
     def _redact_payload(self, obj: Any) -> Any:

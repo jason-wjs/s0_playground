@@ -45,6 +45,7 @@ class ViserWebApp:
         gaze_capability="full",
         allow_cross_robot=False,
         feedback_mode="b0",
+        motion_receipt=False,
     ):
         # Fail synchronously if the host prohibits sockets. Viser binds on a worker.
         with socket.socket():
@@ -54,6 +55,7 @@ class ViserWebApp:
             robot=robot, hand_id=hand_id, scene=scene, policy_yaml=policy_yaml,
             gaze_capability=gaze_capability, allow_cross_robot=allow_cross_robot,
             feedback_mode=feedback_mode,
+            motion_receipt=motion_receipt,
         )
         self._stop = threading.Event()
         self._view_lock = threading.RLock()
@@ -604,6 +606,7 @@ class ViserWebApp:
             effort_source=self.session.body.effort_source,
             allow_cross_robot=self.session.body.allow_cross_robot,
             feedback_mode=self.session.feedback_mode,
+            motion_receipt=self.session.motion_receipt,
         )
         if live_camera:
             try:

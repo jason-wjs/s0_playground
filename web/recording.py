@@ -57,6 +57,7 @@ def _snapshot(session):
         "closed_chain": world.closed_chain,
         "neck_mode": world.neck_mode,
         "feedback_mode": session.feedback_mode,
+        "motion_receipt": session.motion_receipt,
         "gaze_capability": session.gaze_capability,
         "neck_locked": session.body.neck_locked,
         "encoder_noise_std_rad": session.encoder_noise_std_rad,

@@ -10,6 +10,7 @@ import pytest
 from harness.broker import RobotBroker, build_codex_system_prompt
 from harness.mcp_server import tools_for_gaze
 from harness.public_schema import public_response, public_turn
+from s0_bridge.agent_api.gaze import look_at
 from s0_bridge.agent_api.odometry import G1Odometry
 from s0_data.agent_synth.online import CommandRejectedError, resolve_measured_waypoints
 from web.composer import BodyControl, compose_world
@@ -288,6 +289,7 @@ def test_public_feedback_is_proprioceptive(mode, tmp_path, monkeypatch):
             "command": {"duration_s": 0.6, "gaze": {"yaw_deg": 12}},
         })
         assert res["status"] == "ok"
+        assert "motion_estimate" not in res
         assert {"idle_pelvis_drift_m", "cmd_vs_measured"}.isdisjoint(res)
         assert res["steps_executed"] == res["observation"]["exposure_sim_step"] - obs["exposure_sim_step"] == 30
         assert res["proprio_receipt"]["neck_yaw_deg"] == res["observation"]["neck_state"]["yaw_deg"]
@@ -303,6 +305,69 @@ def test_public_feedback_is_proprioceptive(mode, tmp_path, monkeypatch):
     assert audit_turns_zero_leakage(log, tmp_path, feedback_mode=mode)
 
 
+def test_b2_motion_estimate_follows_the_exposure_and_plan(tmp_path):
+    with _session(motion_receipt=True) as s:
+        broker = RobotBroker(s, tmp_path)
+        first = broker.handle_request("observe")["observation_id"]
+        result = broker.handle_request("execute", {
+            "observation_id": first,
+            "command": {"duration_s": 1.4, "base_move": {"target_xy": [0.21, 0.04], "turn_deg": 10}},
+        })
+        assert result["status"] == "ok"
+        estimate = result["motion_estimate"]
+        prior = s._obs[first].control
+        xy = prior.world_to_O_point(s._estimated[0, :3])[:2]
+        np.testing.assert_allclose(estimate["delta_xy_m"], xy, atol=5.1e-5)
+        assert estimate["delta_yaw_deg"] == pytest.approx(
+            np.degrees(s._obs[s.latest_observation_id].control.yaw_w - prior.yaw_w), abs=0.006
+        )
+        assert "left_palm_error_m" not in estimate
+        cmd = {"duration_s": 1.4, "hands": {"right": {"frame": "O", "waypoints": [
+            {"pos": [.32, -.22, .90], "orientation": "inward"},
+        ]}}, "gaze": {"target_O": [.42, -.18, .81]}, "observe_at": [.45], "pause_after_observe": True}
+        oid = s.latest_observation_id
+        before = s._obs[oid].control
+        result = broker.handle_request("execute", {"observation_id": oid, "command": cmd})
+        assert result["status"] == "paused_for_replan"
+        assert result["steps_executed"] < result["planned_steps"]
+        estimate = result["motion_estimate"]
+        actual = s._palms(s._estimated)[3, :3]
+        planned = s._palms(s.sparse5_ref)[3, :3]
+        np.testing.assert_allclose(estimate["right_palm_error_m"],
+                                   before.world_to_O_vec(actual - planned), atol=5.1e-5)
+        assert 0 <= estimate["gaze_offset_deg"] <= 180
+        assert "motion_estimate" not in broker.handle_request("execute", {"observation_id": oid, "command": cmd})
+        for other in ("b0", "b1", "b2"):
+            assert "motion_estimate" not in public_response(result, "execute", feedback_mode=other)
+        for patch in ({"delta_xy_m": [0, 0, 0]}, {"yaw_error_deg": float("inf")},
+                      {"right_palm_error_m": [0, False, 0]}, {"gaze_offset_deg": 181}, {"xpos": [0, 0, 0]}):
+            raw = dict(result, motion_estimate={**estimate, **patch})
+            assert "motion_estimate" not in public_response(raw, "execute", feedback_mode="b2", motion_receipt=True)
+        turns = tmp_path / "agent_turns.jsonl"
+        assert audit_turns_zero_leakage(turns, tmp_path, feedback_mode="b2")
+        assert not audit_turns_zero_leakage(turns, tmp_path, feedback_mode="b2", motion_receipt=True)
+        oid = s.latest_observation_id
+        assert s.execute({"duration_s": 1.0, "hands": None}, oid)["status"] == "rejected"
+
+
+def test_motion_estimate_aim_limit_uses_returned_view_after_turn():
+    with _session(motion_receipt=True) as s:
+        oid = s.observe()["observation_id"]
+        target = [.4, -.35, .8]
+        frame = s._obs[oid].control
+        goal = frame.O_to_world_point(target)
+        assert not look_at(s._gaze_target(goal, first=True))["clamped"]
+        result = s.execute({
+            "duration_s": 2.8, "base_move": {"target_xy": [.15, 0], "turn_deg": 90},
+            "gaze": {"target_O": target, "stabilize": False},
+        }, oid)
+        assert result["status"] == "ok"
+        assert result["motion_estimate"]["aim_clamped"]
+        assert look_at(s._gaze_target(goal, first=False))["clamped"]
+        residual = frame.world_to_O_vec(s._estimated[0, :3] - s.sparse5_ref[0, :3])
+        np.testing.assert_allclose(result["motion_estimate"]["pelvis_error_m"], residual, atol=5.1e-5)
+
+
 def test_b2_telemetry_cannot_move_the_robot(monkeypatch, tmp_path):
     def sample(s):
         obs = s.observe()
@@ -312,10 +377,10 @@ def test_b2_telemetry_cannot_move_the_robot(monkeypatch, tmp_path):
         }, obs["observation_id"])
         assert result["status"] == "ok"
         s._call(lambda: [s._idle() for _ in range(10)])
-        return np.stack([f["qpos"] for f in s.frames]), result["observation"]
+        return np.stack([f["qpos"] for f in s.frames]), result["observation"], result["motion_estimate"]
 
-    with _session() as s:
-        baseline, before = sample(s)
+    with _session(motion_receipt=True) as s:
+        baseline, before, estimate = sample(s)
         path = s.save_episode(tmp_path / "episode")
         measure = s._measure
 
@@ -326,7 +391,8 @@ def test_b2_telemetry_cannot_move_the_robot(monkeypatch, tmp_path):
 
         monkeypatch.setattr(s, "_measure", shifted)
         s.reset()
-        changed, after = sample(s)
+        changed, after, shifted_estimate = sample(s)
+        assert shifted_estimate == estimate
         assert s.snapshot["cmd_vs_measured"]["pelvis_pos_err_m"] > 0.5
         np.testing.assert_array_equal(changed, baseline)
         for key in ("hands", "neck_state", "cam_pose_O", "pelvis_z_m", "upright"):

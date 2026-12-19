@@ -154,6 +154,8 @@ def _body_command(command, capability):
     """Validate active perception before compiling or changing any setpoint."""
     if not isinstance(command, dict):
         raise TypeError("Expected a command object")
+    if "hands" in command and not isinstance(command["hands"], dict):
+        raise TypeError("Expected a hands object")
     body = command.copy()
     if "observe_at" in body or "pause_after_observe" in body:
         if capability != "full":
@@ -263,6 +265,7 @@ class WebSimSession:
         effort_source="policy",
         allow_cross_robot=False,
         feedback_mode="b0",
+        motion_receipt=False,
     ):
         if world is not None and neck_mode is not None and world.neck_mode != neck_mode:
             raise ValueError("Requested neck mode differs from the composed world")
@@ -317,6 +320,9 @@ class WebSimSession:
         ):
             raise ValueError("B1/B2 require a native G1+ tracker and neck encoders")
         self.feedback_mode = feedback_mode
+        if motion_receipt and feedback_mode != "b2":
+            raise ValueError("Motion estimates require B2 sensors")
+        self.motion_receipt = motion_receipt
         self.odometry = G1Odometry(self.model, self.bids, prefix=self._prefix) if feedback_mode != "b0" else None
         self._camera_mount = G1_PLUS_CAMERA
         if self.odometry is not None:
@@ -397,6 +403,16 @@ class WebSimSession:
                 'If a pull would end beside or behind the hip, check for clear ground behind you. '
                 'A small backward base_move during the pull can keep the target in front. '
                 'Keep the held target in frame="O" and follow its path.'
+            )
+        if self.motion_receipt:
+            timing += (
+                " motion_estimate uses encoders and IMU, may drift, and cannot confirm contact. "
+                "delta_xy_m and delta_yaw_deg locate the fresh view relative to the input view. "
+                "Errors are estimate minus planned pose at the executed tick, in input O axes. "
+                "Palm errors cover O waypoints only. After turning, remeasure in the new O before correcting. "
+                "At exposure, gaze_offset_deg is the off-axis angle and aim_clamped means the target "
+                "requires a neck limit. neck_moving means over 5 deg/s on either axis. "
+                "stretched means the compiler extended the motion duration."
             )
         return dict(
             robot=self.robot,
@@ -933,6 +949,42 @@ class WebSimSession:
 
         return self._call(preview)
 
+    def _motion_estimate(self, command, frame, reference, obs, target_w, stretched):
+        """Compare the sensor pose to the unmodified plan at the returned exposure."""
+        current = self._obs[obs["observation_id"]].control
+        palms = self._palms(self._estimated)
+        planned = self._palms(reference)
+        neck = obs["neck_state"]
+
+        def angle(rad):
+            return round(math.degrees(math.remainder(rad, math.tau)), 2)
+
+        def error(i):
+            return frame.world_to_O_vec(palms[i, :3] - planned[i, :3]).round(4).tolist()
+
+        estimate = {
+            "delta_xy_m": frame.world_to_O_point(current.origin_w)[:2].round(4).tolist(),
+            "delta_yaw_deg": angle(current.yaw_w - frame.yaw_w),
+            "pelvis_error_m": error(0),
+            "yaw_error_deg": angle(current.yaw_w - yaw_from_quat_wxyz(reference[0, 3:])),
+            "neck_moving": max(abs(neck["pitch_vel_deg_s"]), abs(neck["yaw_vel_deg_s"])) > 5,
+            "stretched": stretched,
+        }
+        for i, side in enumerate(SIDES, 2):
+            hand = command.get("hands", {}).get(side, {})
+            if hand.get("waypoints") and hand.get("frame", "O") == "O":
+                estimate[f"{side}_palm_error_m"] = error(i)
+        if target_w is not None:
+            camera = obs["cam_pose_O"]
+            ray = current.world_to_O_point(target_w) - camera["pos"]
+            distance = math.hypot(*ray)
+            if distance > 1e-9:
+                cosine = float(np.dot(ray / distance, camera["forward"]))
+                estimate["gaze_offset_deg"] = round(math.degrees(math.acos(max(-1., min(1., cosine)))), 2)
+            target = self._gaze_target(target_w, first=False)
+            estimate["aim_clamped"] = look_at(target, mount=self._camera_mount)["clamped"]
+        return estimate
+
     def execute(
         self,
         command_dict,
@@ -956,7 +1008,7 @@ class WebSimSession:
             # collision or drift measurements to the agent in the public arms.
             keys = (
                 "status", "stop_reason", "steps_executed", "planned_steps", "duration_s", "sim_time_s",
-                "fell", "idle_ticks", "observation", "intermediate_observations",
+                "fell", "idle_ticks", "observation", "intermediate_observations", "motion_estimate",
             )
             public = {k: result[k] for k in keys if k in result}
             obs = public.get("observation")
@@ -1153,6 +1205,10 @@ class WebSimSession:
             result["observation"] = intermediate[0]
         elif observe and status != "cancelled" and not self._closed.is_set():
             result["observation"] = self._observe()
+        if self.motion_receipt and exposure is not None and count and "observation" in result:
+            result["motion_estimate"] = self._motion_estimate(
+                command, frame, poses[count - 1], result["observation"], target_w, traj.notes["stretched"]
+            )
         if live and count:
             # Render the final exposure within the last interval. Never wait
             # another DT after rendering or run a burst to repay a slow frame.
