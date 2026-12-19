@@ -52,6 +52,18 @@ python scripts/eval_b_hold.py --policy-yaml "$policy" --robot unitree_g1_plus --
 
 Fixed playback consumes the recorded governor output verbatim. Omit `--reference` for both playback runs, even when recording from `flow_odom`. Check the paired reference hashes and the source run before attributing a difference to the tracker. The `governor_delta_mm` diagnostic includes any conditioning between compiler and governor output.
 
+## Stationary training references
+
+For a paired crouch with both hands reaching at table height, generate a separate training manifest on a compute host.
+
+```bash
+python scripts/build_g1_hold_dataset.py build-dual-ref --robot unitree_g1_plus --hand-profile web_pocket \
+  --family-set v10_g1plus_bimanual --mirror-pairs --num-clips 2400 --seed 605000 --workers 6 \
+  --out-dir "$out/v11_reach" --out-manifest "$out/v11_reach.json"
+```
+
+The task stream keeps the issued palms and pelvis. The IK fit weights horizontal pelvis error throughout the descent, including above 70 cm. Both mirrored poses must meet the existing joint, wrist, stance and depth filters. The clips contain no object. Check the resulting policy in closed loop before drawing conclusions about stability.
+
 ## Protocol
 
 - [Dojo motion mapping](dojo_motion.csv) covers the motion semantics and lists omitted interactions. S1–S8 denote reach, walk/stop, crouch, turn, bimanual, height change, interruption and chain. S7 adds an unannounced stream pause to a carry motion. Transfer uses six named LocoManiLab sequences in `s0_dev/stability_cases.py`. No task object or reward enters the simulator.

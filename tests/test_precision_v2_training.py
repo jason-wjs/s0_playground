@@ -179,17 +179,25 @@ def test_g1plus_flow_samples_are_mirrorable_and_disjoint():
         assert builder.mirror_commands(builder.mirror_commands(commands)) == commands
 
 
-def test_g1plus_mirrored_deep_reach_keeps_depth_and_joint_speed(tmp_path):
-    args = SimpleNamespace(robot=ROBOT, family_set="v9_g1plus_depth", seed=460000, mirror_pairs=True,
+@pytest.mark.parametrize("family_set,seed,hands", [
+    ("v9_g1plus_depth", 460000, 1),
+    ("v10_g1plus_bimanual", 604400, 2),
+])
+def test_g1plus_mirrored_deep_reach_keeps_depth_and_joint_speed(tmp_path, family_set, seed, hands):
+    args = SimpleNamespace(robot=ROBOT, family_set=family_set, seed=seed, mirror_pairs=True,
                            hand_profile="web_pocket", out_dir=tmp_path)
     clips, _ = builder.build_one((args, 0, None))
     assert len(clips) == 2
     assert clips[0]["commands"] == builder.mirror_commands(clips[1]["commands"])
     for row in clips:
+        assert len(row["commands"][0]["hands"]) == hands
         with np.load(row["path"]) as data:
             task = data["r_task_sparse5"][:, 0, :3]
             bottom = task[:, 2].argmin()
-            assert task[bottom, 2] < .56
+            if hands == 1:
+                assert task[bottom, 2] < .56
+            else:
+                assert .61 <= task[bottom, 2] <= .72
             actual = data["root_pos"]
             assert abs(actual[bottom, 2] - task[bottom, 2]) <= .016
             assert np.linalg.norm(actual[:, :2] - task[:, :2], axis=1).max() <= .05

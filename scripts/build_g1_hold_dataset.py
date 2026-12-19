@@ -40,6 +40,7 @@ FAMILIES = ("standing", "reach", "lean", "crouch", "pull", "walk_turn", "resume"
 TARGETED_FAMILIES = ("cross_midline", "floor_crouch_roll", "crouch_resume_fast", "long_sidestep")
 PRECISION_FAMILIES = ("walk_stop_precise", "articulated_pull_push", "high_reach_lean", "bimanual_carry_place")
 FLOW_FAMILIES = ("carry_lateral", "stop_restart", "rise_step_back", "turn_carry")
+PLANTED_FAMILIES = ("low_reach_hold", "bimanual_crouch_hold")
 FAMILY_SETS = {
     "v5": FAMILIES,
     "v6_targeted": TARGETED_FAMILIES,
@@ -48,6 +49,7 @@ FAMILY_SETS = {
     "v7_g1plus_precision": PRECISION_FAMILIES + TARGETED_FAMILIES,
     "v8_g1plus_flow": FLOW_FAMILIES,
     "v9_g1plus_depth": ("low_reach_hold",),
+    "v10_g1plus_bimanual": ("bimanual_crouch_hold",),
 }
 SEED_BASES = {
     "v5": 1 << 40,
@@ -56,6 +58,7 @@ SEED_BASES = {
     "v7_g1plus_precision": 1 << 43,
     "v8_g1plus_flow": 1 << 44,
     "v9_g1plus_depth": 1 << 46,
+    "v10_g1plus_bimanual": 1 << 47,
 }
 
 
@@ -298,6 +301,17 @@ def _sample_targeted(family, rng, side, sign):
         angle = np.deg2rad(deg)
         return {"normal": [0, -sign, 0], "fingers": [np.cos(angle), 0, -np.sin(angle)]}
 
+    if family == "bimanual_crouch_hold":
+        # Reach at table height while lowering the hips. Keep both palms in
+        # the command frame, with independent fore-aft and height offsets.
+        x, y, h = u(.31, .44), u(.15, .26), u(.76, .94)
+        hands = {s: reach(x + u(-.025, .025), k * y, h + u(-.025, .025))
+                 for s, k in (("left", 1), ("right", -1))}
+        return [{
+            "duration_s": u(1.2, 2.), "wait_s": u(.14, .6), "pelvis_z": u(.61, .72),
+            "torso_rpy_deg": [u(-3, 3), u(15, 29), u(-5, 5)], "hands": hands,
+        }]
+
     if family == "low_reach_hold":
         # Vary hand and hip height independently. The other wrist remains in
         # place, clear of the hip as the knees bend.
@@ -519,7 +533,7 @@ def sample_commands(family, rng):
     side = rng.choice(["left", "right"]).item()
     sign = 1 if side == "left" else -1
 
-    if family in TARGETED_FAMILIES + PRECISION_FAMILIES + FLOW_FAMILIES or family == "low_reach_hold":
+    if family in TARGETED_FAMILIES + PRECISION_FAMILIES + FLOW_FAMILIES + PLANTED_FAMILIES:
         return _sample_targeted(family, rng, side, sign)
 
     def hand(x, y, z, s=side, ori=None, frame="O"):
@@ -751,7 +765,7 @@ def _refit_at_limits(system, rhs, step, lower, upper):
         step[free] = np.linalg.solve(sub[:, free], rhs[free] - sub[:, ~free] @ step[~free])
 
 
-def _solve_tasks(task, mirrored, crouch_blend, robot, *, low_reach=False):
+def _solve_tasks(task, mirrored, crouch_blend, robot, *, family=None):
     """Warm-started DLS, optionally solving both targets under an exact joint mirror constraint."""
     m, kp, spec = model(robot)
     d = mj.MjData(m)
@@ -799,7 +813,15 @@ def _solve_tasks(task, mirrored, crouch_blend, robot, *, low_reach=False):
     w_crouch[:12] = [0.08, 0.08, 4.0, 0.15, 0.15, 0.3, 0, 0, 0, 1.5, 1.5, 1.5]
     w_crouch[24:36] = [8, 8, 16, 6, 6, 4] * 2
     w_crouch[36:] = [2.2, 2.2, 0]
-    if low_reach:
+    planted = family in PLANTED_FAMILIES
+    if family == "bimanual_crouch_hold":
+        # A height-only fit can put the pelvis well behind the requested
+        # position when both elbows fold. Constrain XY even above 70 cm.
+        for weights in (w_stand, w_crouch):
+            weights[:3] = [6., 6., 14.]
+            weights[12:24] = [8., 8., 8., 1.5, 1.5, 1.5] * 2
+            weights[36:] = [1.5, 1.5, 0.]
+    elif family == "low_reach_hold":
         # Limit hip drift during a stationary reach while preserving the
         # requested depth. Keep the original contact and residual filters.
         w_crouch[:3] = [2., 2., 7.]
@@ -855,7 +877,7 @@ def _solve_tasks(task, mirrored, crouch_blend, robot, *, low_reach=False):
             raise Reject("wrist ori residual")
         if abs(float(d.xpos[kp[0], 2] - target[0, 2])) > 0.025:
             raise Reject("pelvis_z residual")
-        if low_reach:
+        if planted:
             tilt = np.degrees(quat_angle_rad(target[1:, 3:], d.xquat[kp[1:]]))
             if tilt[0] > 8. or tilt[-2:].max() > 5.:
                 raise Reject("torso or foot orientation")
@@ -896,7 +918,7 @@ def _solve_tasks(task, mirrored, crouch_blend, robot, *, low_reach=False):
             rhs[6:] += posture_w[6:] * (q_def - joints)
             system = normal + damping + posture_diag
             delta[:nv] = np.linalg.solve(system, rhs)
-            if low_reach:
+            if planted:
                 _refit_at_limits(system, rhs, delta[:nv], soft_lo - joints, soft_hi - joints)
             mj.mj_integratePos(m, d.qpos, delta, min(1.0, 0.14 / max(1e-8, np.abs(delta).max())))
             joints[:] = np.clip(joints, soft_lo, soft_hi)
@@ -907,7 +929,7 @@ def _solve_tasks(task, mirrored, crouch_blend, robot, *, low_reach=False):
             twin.qpos[:] = d.qpos[q_perm] * q_sign
             twin_peak = np.maximum(twin_peak, validate(twin, mirrored[t]))
         qpos[t] = d.qpos
-    if low_reach:
+    if planted:
         if np.linalg.norm(qpos[:, :2] - task[:, 0, :2], axis=1).max() > .05:
             raise Reject("pelvis drift")
         bottom = task[:, 0, 2].argmin()
@@ -959,7 +981,7 @@ def build_one(job):
         try:
             task, hold = compile_task(family, commands, rng, hand_profile, robot)
             mirrored = mirror_task(task) if paired else None
-            solutions = _solve_tasks(task, mirrored, family_set != "v5", robot, low_reach=family == "low_reach_hold")
+            solutions = _solve_tasks(task, mirrored, family_set != "v5", robot, family=family)
         except (CommandRejectedError, Reject) as e:
             rejected[getattr(e, "reason", str(e))] += 1
             continue
