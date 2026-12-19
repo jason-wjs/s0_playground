@@ -298,7 +298,7 @@ def test_governor_repeated_targets_follow_the_full_slew_recurrence():
             np.testing.assert_array_equal(gov.step(None, now_s=0), expected)
 
 
-def test_walking_correction_shares_remaining_speed_across_future_keypoints():
+def test_walking_correction_preserves_lift_and_does_not_brake_other_targets():
     gov = AgentCommandGovernor(GovernorConfig(
         walking_forward_kp=3.0, max_lin_vel_mps=2.5, drift_vmax=0.25,
     ))
@@ -313,10 +313,12 @@ def test_walking_correction_shares_remaining_speed_across_future_keypoints():
     got = gov.step(np.array([-0.10, 0.]), now_s=0.)
     np.testing.assert_array_equal(got[0], kp)
     assert np.linalg.norm(np.diff(got[:, :, :3], axis=0), axis=-1).max() <= 0.050001
-    first = np.sqrt(.05 ** 2 - .012 ** 2) - .047
-    np.testing.assert_allclose(got[1:4, 0, 0], [first, first, first + .005], atol=1e-7)
-    # Keep each hand and foot fixed relative to the planned pelvis.
-    np.testing.assert_allclose(got[..., :3] - got[:, :1, :3], win[..., :3], atol=1e-7)
+    np.testing.assert_array_equal(got[:, :, 2:], win[:, :, 2:])
+    target = win.copy()
+    target[:, :, 0] += .005 * np.arange(len(win))[:, None]
+    target[1, 4, 0] = np.sqrt(.05 ** 2 - .012 ** 2)
+    target[2, 5, 0] = .005 + .05
+    np.testing.assert_allclose(got, target, atol=1e-7)
 
 
 def test_walking_correction_tracks_heading_and_decays_at_rest():

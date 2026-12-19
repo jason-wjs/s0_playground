@@ -170,25 +170,25 @@ class AgentCommandGovernor:
                 velocity += self._walk_weight * (gain * (error @ forward) * forward)
         corr_vel = np.clip(velocity, -self.cfg.drift_vmax, self.cfg.drift_vmax).astype(np.float32)
         k_steps = np.arange(1, self.W + 1, dtype=np.float32)
-        if self.cfg.walking_forward_kp is not None and self.cfg.enable_rate_limit:
-            # The raw window has already been slew limited. A fast swing can
-            # have too little speed left for the full horizontal correction.
-            # Solve |d + a*c| <= limit and share the smallest feasible upper
-            # bound per interval so all six keypoints keep their relative pose.
-            d = np.diff(win[:, :, :3], axis=0).astype(np.float64)
-            c = corr_vel.astype(np.float64) * self.cfg.control_dt
-            limit = self.cfg.max_lin_vel_mps * self.cfg.control_dt
-            room = np.maximum(0., limit ** 2 - np.einsum("ijk,ijk->ij", d, d))
-            dot = d[:, :, :2] @ c
-            c2 = c @ c
-            over = 2 * dot + c2 > room
-            if over.any():
-                scale = np.ones(self.W)
-                projected = dot[over]
-                bound = (np.sqrt(projected ** 2 + c2 * room[over]) - projected) / c2
-                np.minimum.at(scale, np.nonzero(over)[0], bound)
-                k_steps = np.cumsum(scale, dtype=np.float32)
         win[1:, :, :2] += corr_vel * (k_steps[:, None, None] * self.cfg.control_dt)
+        if self.cfg.walking_forward_kp is not None and self.cfg.enable_rate_limit:
+            # A swing foot can run out of speed before the other sites. Keep
+            # its lift and the other targets intact. Project XY onto the disc
+            # left by dz, always measuring from the last *corrected* point.
+            limit = self.cfg.max_lin_vel_mps * self.cfg.control_dt
+            delta = np.diff(win[:, :, :3], axis=0)
+            over = np.einsum("ijk,ijk->ij", delta, delta) > limit ** 2
+            for site in np.flatnonzero(over.any(axis=0)):
+                pos = win[:, site, :3]
+                for k in range(1 + int(over[:, site].argmax()), len(pos)):
+                    step = pos[k] - pos[k - 1]
+                    room = limit ** 2 - float(step[2]) ** 2
+                    xy2 = step[:2] @ step[:2]
+                    if room <= 0:
+                        pos[k, :2] = pos[k - 1, :2]
+                        pos[k, 2] = pos[k - 1, 2] + np.copysign(limit, step[2])
+                    elif xy2 > room:
+                        pos[k, :2] = pos[k - 1, :2] + step[:2] * np.sqrt(room / xy2)
         return win
 
     def step(
