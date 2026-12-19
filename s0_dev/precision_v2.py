@@ -252,7 +252,7 @@ def _target(session, command):
     pose[0, 3:] = pelvis.quat_wxyz
     for i, side in enumerate(SIDES, 2):
         hand = command.get("hands", {}).get(side)
-        if hand:
+        if hand and hand.get("waypoints"):
             wp = hand["waypoints"][-1]
             ref = frame if hand["frame"] == "O" else pelvis
             pose[i, :3] = ref.O_to_world_point(wp["pos"])

@@ -5,7 +5,7 @@ from __future__ import annotations
 import mujoco as mj
 import numpy as np
 
-from s0_bridge.runtime.math_utils import quat_to_mat
+from s0_bridge.runtime.math_utils import quat_to_mat, yaw_mat
 
 
 def _sole_points(model, foot):
@@ -97,6 +97,7 @@ class G1PlusPreview:
         self.previous = self.landing = None
         self.velocity = np.zeros(2)
         self.stance = np.zeros((2, 2))
+        self.balance = np.zeros(2)
         self.height = 0.
         self.begin({})
 
@@ -105,6 +106,18 @@ class G1PlusPreview:
         self.start_xy = None
         self.move = command.get("base_move") or {}
         z = command.get("pelvis_z")
+        step = command.get("base_move") is not None or command.get("ankles") is not None
+        self.stationary = not step and (
+            bool(command.get("hands")) or z is not None or command.get("torso_rpy_deg") is not None
+            or command.get("recover", False) or command.get("arm_mode") == "recover"
+        )
+        # Fresh trajectories already start at the measured pelvis. Splice from
+        # the corrected preview once. A pure wait or gaze reuses the old pose.
+        if step or self.stationary:
+            if self.previous is not None:
+                self.previous[:, :2, :2] += self.balance
+            self.balance.fill(0.)
+        self.balance_goal = self.balance.copy()
         self.low = None if z is None else z < .70
         self.retreat_rise = retreat_rise
         if retreat_rise:
@@ -205,12 +218,20 @@ class G1PlusPreview:
         if self.odom is None:
             return self._splice(window, idle)
         position = self.odom.update(joints, attitude)
-        if self.start_xy is None:
+        first = self.start_xy is None
+        if first:
             # The local origin belongs to the incoming command, before smoothing.
             self.start_xy = window[0, 0, :2].copy()
             self.start_odometry = position[:2].copy()
             if self.low is None:  # An omitted height keeps the current pose, including a crouch.
                 self.low = window[0, 0, 2] < .70
+            # Repeated reaches re-anchor the next command at the measured
+            # pelvis. Do not accumulate a backward lean behind planted feet.
+            feet = self.odom.fk.xpos[self.odom.feet]
+            if self.stationary and abs(feet[0, 2] - feet[1, 2]) <= .03:
+                forward = yaw_mat(quat_to_mat(attitude))[:2, 0]
+                behind = feet[:, :2].mean(axis=0) @ forward
+                self.balance_goal = forward * np.clip(behind - .035, 0., .015)
         # _splice may consume a one-frame suffix and clear landing immediately.
         resuming = not idle and self.landing is not None and self.resume_step == 0
         window = self._splice(window, idle)
@@ -237,6 +258,12 @@ class G1PlusPreview:
         # preview for splicing so a closed-loop correction never feeds itself.
         result = window.copy()
         result[1:, :, :2] += self.future_s * self.velocity
+        # Freeze the offset across a stream pause and its first resumed
+        # sample. Never move the palms or ankles with the torso.
+        if not (first or idle or resuming):
+            delta = self.balance_goal - self.balance
+            self.balance += min(.1, .00085 / max(1.e-6, np.linalg.norm(delta))) * delta
+        result[:, :2, :2] += self.balance
         if self.retreat_rise:
             self._lead_retreat(window, result, idle)
         # Once the preview is consumed, a persistent error in the separation of

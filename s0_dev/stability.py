@@ -183,12 +183,14 @@ def _score_stage(s, stage, meta):
     if idle:
         out["interrupt_tick"] = start + _prefix_ticks(stage, meta["budget"])
         out["resume_tick"] = out["interrupt_tick"] + idle
-    if "hold_ticks" in stage and stage["kind"] in {"back", "side"}:
+    if "hold_ticks" in stage and stage["kind"] in {"back", "side", "home"}:
         samples = {"deadline": deadline, "completion": end}
         samples.update({f"post_{sec}s": end + sec*HZ for sec in (1, 2, 5) if sec*HZ <= stage["hold_ticks"]})
         out["timepoints"] = {
             k: dict(tick=t, **_arrival(goal, _measured(s, t-1), [2, 3])) for k, t in samples.items()
         }
+        xyz = np.array([f["sparse5_meas_pos"][0] for f in s.frames[end-1:end + stage["hold_ticks"]]])
+        out["hold_peak_mm"] = float(np.linalg.norm(xyz - xyz[0], axis=1).max() * 1000)
     if stage["kind"] == "recover":
         # Report physical recovery from the command start, even when the trajectory is still moving.
         def recovered(tick):

@@ -17,7 +17,7 @@ TRANSFER = (
 # Left and right in kg, in addition to the mounted Dex3 hands.
 LOADS = ((0., 0.), (0., 0.5), (0.5, 0.), (0.5, 0.5))
 SPLITS = {"smoke": (310000, 2), "dev": (320000, 8), "final": (330000, 30), "transfer": (340000, 10),
-          "onset": (350000, 16), "handoff": (360000, 12)}
+          "onset": (350000, 16), "handoff": (360000, 12), "return": (370000, 12)}
 
 
 def digest(obj):
@@ -105,6 +105,30 @@ def _sequence(family, seed):
         h = carry()
         return [move(), reach(), lift(h), move("turn", h), move(hands=h),
                 reach("high"), recover(), move("back"), reach(), recover()]
+    if family == "return":
+        # Repeated long reaches can leave the pelvis progressively farther
+        # behind the feet. Check a prolonged quiet hold and the next step.
+        x, y, z = u(.46, .56), sign*u(.15, .23), u(.76, .82)
+        other = "right" if sign > 0 else "left"
+
+        def extend(seconds, depth, pitch, target, hold):
+            hands = {side: target, other: {"home": True}}
+            return dict(stage("lean", seconds, pelvis_z=depth, torso_rpy_deg=[0, pitch, 0],
+                              hands=hands, wait=.45), hold_ticks=hold)
+
+        low = u(.605, .645)
+        open_hand = {side: {"grip": "open", "grip_at": "start"}}
+        home = {side: {"home": True, "grip": "open"}}
+        tilt = {"normal": [0, -sign, 0], "fingers": [.9, 0., -.43]}
+        return [
+            extend(2., .68, 21, hand(x, y, .91), 100),
+            extend(1., low, u(22, 28), hand(x, y, z), 120),
+            extend(1., low, 25, hand(x, y, z, ori=tilt), 100),
+            dict(stage("open", .55, hands=open_hand), hold_ticks=100),
+            extend(1.6, .755, 0, hand(.36, sign*.31, .94), 100),
+            dict(stage("home", 1.4, wait=.6, hands=home), hold_ticks=250),
+            move(),
+        ]
     # Unseen compositions use the same vocabulary, with distinct sequence orders.
     if family == TRANSFER[0]:
         return [move(), reach(), lift(carry()), reach(across=True), recover()]
@@ -153,7 +177,7 @@ def build_manifest(split):
                     rows.append(dict(case_id=f"onset_{seed}_p{percent}_L{load}", seed=seed,
                                      family="interrupt", load=load, kg=list(kg), stages=deepcopy(stages)))
         return rows
-    families = TRANSFER if split == "transfer" else FAMILIES
+    families = {"transfer": TRANSFER, "return": ("return",)}.get(split, FAMILIES)
     rows = []
     for j, family in enumerate(families):
         for i in range(n):

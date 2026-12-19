@@ -53,6 +53,9 @@ def test_geometry_pairing_and_no_shared_mutation():
         assert immediate["source_case"] == delayed["source_case"]
         assert immediate["seed"] == delayed["seed"] and a[0] == b[0] and a[2] == b[2]
         assert a[1]["hold_ticks"] == 0 and dict(a[1], hold_ticks=250) == b[1]
+    returns = build_manifest("return")
+    assert len(returns) == 48 and seeds.isdisjoint(r["seed"] for r in returns)
+    assert all(r["stages"][-2]["hold_ticks"] == 250 and r["stages"][-1]["kind"] == "walk" for r in returns)
 
 
 def test_duration_progress_and_invalid_thresholds(tmp_path):
@@ -218,6 +221,55 @@ def test_invalid_gain_and_fixed_tapes_after_early_exit(monkeypatch):
         sc.compare("parent", "candidate")
     a.update(reference_sha256="whole")
     assert sc.compare("parent", "candidate")["valid"]
+
+
+def test_stationary_balance_is_bounded_and_preserves_targets(session):
+    from s0_bridge.agent_api.motion_preview import G1PlusPreview
+    from s0_data.agent_synth.online import quat_from_euler_xyz
+
+    def probe():
+        p = G1PlusPreview(session.model, session.bids, session.body.q, odometry=True)
+        joints = session.data.qpos[session.body.q].copy()
+        # The reference stays upright. Only encoder FK and the tilted IMU
+        # attitude put the feet ahead of the pelvis along world +Y.
+        attitude = quat_from_euler_xyz([0., -.16, np.pi/2])
+        poses = np.repeat(session.sparse5_meas[None], 11, axis=0)
+        initial = poses.copy()
+        p.begin({"hands": {"left": {"home": True}}, "base_move": None, "ankles": None})
+        first = p.condition(poses, joints, attitude, idle=False)
+        np.testing.assert_array_equal(first, poses)
+        np.testing.assert_allclose(p.balance_goal, [0., .015], atol=1.e-7)
+        for _ in range(80):
+            out = p.condition(poses, joints, attitude, idle=False)
+        np.testing.assert_array_equal(poses, initial)
+        np.testing.assert_allclose(out[:, 2:], poses[:, 2:], atol=1.e-6)
+        np.testing.assert_allclose(out[:, :2, 1] - poses[:, :2, 1], .015, atol=2.e-5)
+        np.testing.assert_allclose(out[:, :2, 0], poses[:, :2, 0], atol=1.e-6)
+        held = p.condition(poses, joints, attitude, idle=True)
+        np.testing.assert_allclose(held, out, atol=1.e-6)
+        for wait in ({"gaze": {"yaw_deg": 10.}}, {"wait_s": .5, "torso_rpy_deg": None}):
+            p.begin(wait)
+            for _ in range(15):
+                out = p.condition(poses, joints, attitude, idle=False)
+            np.testing.assert_allclose(out, held, atol=1.e-6)
+        # A fresh trajectory starts at the corrected pose. Check all future
+        # samples to catch a second application across the command boundary.
+        p.begin({"ankles": {"left": [{"pos": [.08, .12, .08]}]}, "recover": True})
+        for _ in range(15):
+            out = p.condition(held, joints, attitude, idle=False)
+            np.testing.assert_allclose(out, held, atol=1.e-6)
+        assert not p.balance_goal.any() and not p.balance.any()
+        p.begin({"recover": True})
+        for _ in range(60):
+            out = p.condition(held, joints, attitude, idle=False)
+        p.begin({"base_move": {"target_xy": [.5, 0.]}})
+        start = p.condition(out, joints, attitude, idle=False)
+        np.testing.assert_allclose(start, out, atol=1.e-6)
+        assert np.linalg.norm(p.velocity) < 1.e-6
+        p.reset()
+        assert not p.balance_goal.any() and not p.balance.any()
+
+    session._call(probe)
 
 
 def test_flow_landing_uses_received_preview_and_reset_clears_corrections(session):
