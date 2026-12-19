@@ -89,6 +89,10 @@ class _WristAnchor:
     def apply(self, window, pose):
         if not self.indices:
             return window
+        # During swing, keep the original relative arm track for balance.
+        # Resume anchoring as planned ankle travel in the preview subsides.
+        if self.trim is not None and np.linalg.norm(window[-1, 4:, :3] - window[0, 4:, :3]) >= 0.04:
+            return window
         pelvis = pose[0]
         root = window[0, 0]
         error = (root[:3] - pelvis[:3]) * 0.85
@@ -117,6 +121,7 @@ class _WristAnchor:
             # base compensation. Use the unmodified reference and encoder FK.
             # Stop integrating after 0.5 s, even during a long thinking pause.
             residual = (arm[0, :, :3] - pose[2:4, :3]).mean(axis=0)
+            # Per-axis limits keep vertical compensation independent of XY.
             self.trim += np.clip(0.2 * residual, -0.002, 0.002)
             np.clip(self.trim, -0.012, 0.012, out=self.trim)
             self.trim_ticks -= 1
@@ -645,8 +650,6 @@ class WebSimSession:
         if high[2] > floor + 0.001:
             high[2] = floor
             high[3:] = quat_from_yaw(yaw_from_quat_wxyz(high[3:]))
-        if self._anchor is not None and self._anchor.trim is not None:
-            self._anchor = None
         self.sparse5_ref = ref
 
     def _idle(self):
@@ -1042,14 +1045,18 @@ class WebSimSession:
                 # empty palms extended. Track their compiled contact-height
                 # endpoints, never override a pelvis-relative carry or grip.
                 recover_open = (
-                    self.dex3_pocket and bool(command.get("base_move"))
+                    self.dex3_pocket and traj.notes["num_footsteps"] > 0
+                    and len(poses) == entry["planned_steps"]
                     and command.get("pelvis_z") is not None
-                    and poses[-1, 0, 2] > poses[0, 0, 2]
+                    and poses[-1, 0, 2] - self._control_pose[0, 2] >= 0.01
                     and not command.get("hands") and command.get("arm_mode", "auto") == "auto"
                     and all(self.grip[side] == "open" and traj.notes["arm_intents"][side] == "contact"
                             for side in SIDES)
                 )
                 self._anchor = _WristAnchor(command.get("hands", {}), recover_open=recover_open)
+            elif t == 0 and self._anchor is not None:
+                # A new gaze or wait should hold the last correction.
+                self._anchor.trim_ticks = 0
             if t == 0 and self.feedback_mode == "b2" and ticks and command.get("pause_after_observe"):
                 self._gaze.stop_in_ticks = len(poses)
             if t == 0 and gaze:
@@ -1132,6 +1139,8 @@ class WebSimSession:
                     or command.get("pelvis_z") is not None
                     or command.get("torso_rpy_deg") is not None
                 )
+            if status != "ok" and self._anchor is not None and self._anchor.trim is not None:
+                self._anchor = None
             if status == "cancelled" and count:
                 if traj.notes["num_footsteps"]:
                     self._hold_cancelled_step(command)
@@ -1178,6 +1187,8 @@ class WebSimSession:
             raise ValueError("Expected finite force and positive duration")
 
         def push():
+            if self._anchor is not None:
+                self._anchor.trim_ticks = 0
             entry = {
                 "source": "manual",
                 "operation": "push",

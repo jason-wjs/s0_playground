@@ -131,6 +131,46 @@ def test_rise_trim_uses_shared_fk_residual_only_at_rest_and_stops_during_idle():
     assert not plan[:, :, 0].any()
 
 
+def test_open_rise_replay_and_interruption_boundaries(tmp_path, monkeypatch):
+    crouch = {
+        "duration_s": 1.5, "pelvis_z": .67, "torso_rpy_deg": [0, 24, 0],
+        "hands": {side: {"grip": "open", "waypoints": [{"pos": [.36, y, .85], "orientation": "inward"}]}
+                  for side, y in (("left", .19), ("right", -.19))},
+    }
+    rise = {"duration_s": 1., "pelvis_z": .76, "base_move": {"target_xy": [-.16, 0]}}
+    with _session() as s:
+        def start():
+            s.reset()
+            assert s.execute(crouch, observe=False)["status"] == "ok"
+
+        start()
+        assert s.execute(rise, observe=False)["status"] == "ok"
+        assert s._anchor.trim is not None
+        expected = np.stack([f["qpos"] for f in s.frames])
+        path = s.save_episode(tmp_path / "rise")
+        with monkeypatch.context() as m:
+            measure = s._measure
+            def shifted():
+                pose = measure()
+                pose[:, :3] += [.4, -.3, -.2]
+                return pose
+            m.setattr(s, "_measure", shifted)
+            start()
+            s.execute(rise, observe=False)
+            np.testing.assert_array_equal([f["qpos"] for f in s.frames], expected)
+        start()
+        cancelled = s._call(lambda: s._execute(rise, None, "manual", False, False, max_steps=10))
+        assert cancelled["status"] == "cancelled" and s._anchor is None
+        start()
+        assert s.execute({**rise, "base_move": {"target_xy": [0, 0]}}, observe=False)["status"] == "ok"
+        assert s._anchor.trim is None
+        start()
+        stop = s.execute({**rise, "observe_at": [.4], "pause_after_observe": True})
+        assert stop["status"] == "paused_for_replan"
+        assert s._anchor is None or s._anchor.trim is None
+    assert replay_episode_headless(path)["max_qpos_diff"] == 0
+
+
 @pytest.mark.parametrize("sole", ['type="capsule" size=".02 .01"', 'type="sphere" size=".03"'])
 def test_fk_uses_floating_base_above_mount_and_excludes_scene_hinges(sole):
     model = mj.MjModel.from_xml_string(f"""
