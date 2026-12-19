@@ -10,7 +10,7 @@ YAW_LIMITS_DEG = (-115.0, 115.0)
 # Intersect the public limits with the rounded joint stops in train.xml.
 _LO = np.maximum(np.radians([-25, -115]), [-0.43633, -2.0071])
 _HI = np.minimum(np.radians([36, 115]), [0.62832, 2.0071])
-_PITCH = np.array([0.01356, 0.025298, 0.29421])
+PITCH_ORIGIN = np.array([0.01356, 0.025298, 0.29421])
 _YAW = np.array([0.0, -0.0253, 0.08285])
 _CAMERA = np.array([0.049922, 0.028719, 0.072513])
 _TILT = 2 * math.atan2(0.385101, 0.922875)
@@ -42,7 +42,7 @@ def camera_pose(pitch_rad, yaw_rad, *, mount=G1_PLUS_CAMERA):
     """Return optical center and MuJoCo camera rotation relative to torso_link."""
     pitch = _ry(pitch_rad)
     head = pitch @ _rz(yaw_rad)
-    return _PITCH + pitch @ _YAW + head @ mount.pos, head @ mount.rot
+    return PITCH_ORIGIN + pitch @ _YAW + head @ mount.pos, head @ mount.rot
 
 
 def forward_kinematics(pitch_rad, yaw_rad, *, mount=G1_PLUS_CAMERA):
@@ -54,7 +54,7 @@ def _seeds(target, mount):
     # Undo pitch. The y component is invariant, and before yaw the ray is
     # camera + distance * forward. Its squared XZ radius gives a quadratic
     # in distance, including the vertical offset from pitch to yaw.
-    x, y, z = target - _PITCH
+    x, y, z = target - PITCH_ORIGIN
     y -= _YAW[1]
     center = mount.pos + [0, 0, _YAW[2]]
     forward = -mount.rot[:, 2]

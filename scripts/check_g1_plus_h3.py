@@ -99,6 +99,11 @@ def verify_log(folder, wires, report):
     report.update(log_sha256=_sha(path), audit=obs_audit.audit_b2_payload(turns))
     if not report["audit"]["passed"]:
         raise ValueError(report["audit"])
+    # HRD's Iter 8 runtime rule is stricter than public payload validation.
+    # Keep the actual verdict even when the default S0 profile is incompatible.
+    report["runtime_audit"] = obs_audit.audit_b2_turns(turns, runtime_meta=report["runtime_meta"])
+    if report["rotation_only"] and not report["runtime_audit"]["passed"]:
+        raise ValueError(report["runtime_audit"])
     clock = report["settle"]
     for i, (turn, (op, req, response)) in enumerate(zip(turns, wires, strict=True), 1):
         if turn.get("actor_type") != "scripted_probe" or turn.get("tool_profile") != "h3":
@@ -136,7 +141,12 @@ def verify_log(folder, wires, report):
 
 
 def compare_paused(out, turns, report):
-    lab, hrd = [json.loads((out / arm / "trace.json").read_bytes()) for arm in ("lab", "hrd")]
+    name = "lab_rotation" if report["rotation_only"] else "lab"
+    lab, hrd = [json.loads((out / arm / "trace.json").read_bytes()) for arm in (name, "hrd")]
+    if lab["backend"] != name or lab["feedback"] != report["runtime_meta"]:
+        raise ValueError("Different S0 runtime profiles")
+    if report["rotation_only"] and lab["feedback"] != hrd["feedback"]:
+        raise ValueError("Different HRD runtime flags")
     for key in ("git_sha", "policy_sha256", "yaml_sha256", "native_sha256"):
         if not lab[key] == hrd[key] == report[key]:
             raise ValueError(f"Different {key}")
@@ -157,14 +167,16 @@ def compare_paused(out, turns, report):
     report["paired_actions"] = len(lab["trace"])
 
 
-def run(out, policy, live):
-    dest = out / ("h3_live" if live else "h3")
+def run(out, policy, live, rotation_only):
+    name = "h3_rotation" if rotation_only else "h3"
+    dest = out / (name + "_live" if live else name)
     dest.mkdir(exist_ok=False, parents=True)
     report = dict(git_sha=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                   yaml_sha256=_sha(policy), native_sha256=_sha(native.__file__), broker_sha256=_sha(play.__file__),
-                  audit_sha256=_sha(obs_audit.__file__), live=live)
-    with H3Lab(policy, dest / "native", ignore_step_budget=False) as s:
-        report.update(policy_sha256=s.tracker_sha256, budget=s.lab.effective_max_steps, settle=s.lab.step_count)
+                  audit_sha256=_sha(obs_audit.__file__), live=live, rotation_only=rotation_only)
+    with H3Lab(policy, dest / "native", ignore_step_budget=False, rotation_only=rotation_only) as s:
+        report.update(policy_sha256=s.tracker_sha256, budget=s.lab.effective_max_steps,
+                      settle=s.lab.step_count, runtime_meta=s.runtime_audit_meta())
         broker = play.FrontierBroker(s, dest / "turns", tool_profile="h3",
                                      provenance=dict(PROVENANCE_PUBLIC_MCP, actor_type="scripted_probe"))
         tools = dest / "tools.json"
@@ -211,5 +223,7 @@ if __name__ == "__main__":
     parser.add_argument("--policy", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--live", action="store_true")
+    parser.add_argument("--rotation-only", action="store_true",
+                        help="Apply the HRD runtime limits on drift correction and gaze stabilization.")
     args = parser.parse_args()
-    run(args.out, args.policy.resolve(), args.live)
+    run(args.out, args.policy.resolve(), args.live, args.rotation_only)

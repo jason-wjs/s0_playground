@@ -13,6 +13,7 @@ import numpy as np
 from hrd.g1plus.session import G1PlusEnvAdapter
 
 from s0_assets.registry import get_robot_spec
+from s0_bridge.agent_api.gaze import PITCH_ORIGIN
 from s0_bridge.sim2sim.control import JointControl
 from web.composer import SCENES, BodyControl, ComposedWorld
 from web.hand_adapter import HandController, load_hand_manifest
@@ -101,7 +102,8 @@ class _LabControl(JointControl):
 class LabProbe(WebSimSession):
     """One 50 Hz rollout, with the native camera and mounted G1+ joint order."""
 
-    def __init__(self, policy, out, *, ignore_step_budget=True):
+    def __init__(self, policy, out, *, ignore_step_budget=True, rotation_only=False):
+        self.rotation_only = rotation_only
         self.lab = G1PlusEnvAdapter("EmptyEnv", out, policy_yaml=policy, ignore_step_budget=ignore_step_budget)
         try:
             self._prefix = self.lab.controller.robot_model.naming_prefix
@@ -116,6 +118,28 @@ class LabProbe(WebSimSession):
     def _bind_robot(self, **options):
         control = _LabControl(self.world, self.lab, self._prefix, **options)
         return self.lab._data, control, list(self.lab.sparse5_body_ids)
+
+    def _reset(self, seed):
+        if self.rotation_only:
+            # Apply before the first settle tick, including the policy history.
+            self.governor.cfg = replace(self.governor.cfg, enable_drift_feedback=False)
+        super()._reset(seed)
+
+    def _gaze_target(self, point, *, first):
+        if not self.rotation_only:
+            return super()._gaze_target(point, first=first)
+        # HRD's rotation-only stabilization latches a ray at the pitch pivot.
+        # Preserve range for the optical offset. Never translate it during motion.
+        rot = self.odometry.body_rotation(self.bids[1])
+        if first:
+            self._ray = point - (self._control_pose[1, :3] + rot @ PITCH_ORIGIN)
+        return PITCH_ORIGIN + rot.T @ self._ray
+
+    def runtime_audit_meta(self):
+        return dict(obs_audit_mode=self.feedback_mode.upper(),
+                    governor_drift_feedback=self.governor.cfg.enable_drift_feedback,
+                    neck_world_stabilize=not self.rotation_only,
+                    privileged_receipt_fields_stripped=self.feedback_mode in ("b1", "b2"))
 
     def close(self):
         try:

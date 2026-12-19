@@ -485,6 +485,11 @@ class WebSimSession:
         torso = self.data.body(self.bids[1])
         return torso.xpos, torso.xmat.reshape(3, 3)
 
+    def _gaze_target(self, point, *, first):
+        """Reproject a stationary point into the current torso frame."""
+        pos, rot = self._torso()
+        return rot.T @ (point - pos)
+
     def _judge_frame(self):
         """Offline scoring only. Freeze the physical target at exposure, never at arrival."""
         return se2_from_pelvis(self.sparse5_meas[0, :3], self.sparse5_meas[0, 3:])
@@ -970,8 +975,7 @@ class WebSimSession:
             if t == 0 and self.feedback_mode == "b2" and traj.notes["motion_duration_s"]:
                 self._anchor = _WristAnchor(command.get("hands", {}))
             if target_w is not None and (t == 0 or gaze.get("stabilize")):
-                pos, rot = self._torso()
-                aim = look_at(rot.T @ (target_w - pos), mount=self._camera_mount)
+                aim = look_at(self._gaze_target(target_w, first=t == 0), mount=self._camera_mount)
                 self._gaze.goal[:] = aim["pitch_rad"], aim["yaw_rad"]
                 self._gaze_mode = "target_O"
             elif t == 0 and gaze:

@@ -132,7 +132,19 @@ Inspect `comparison.json` for the pose and camera differences. This test uses ex
 
 These probes run HRD's FrontierBroker on the S0-controlled EmptyEnv. The adapter reads the native step budget, stops at the first requested exposure and leaves idle accounting to HRD. Its five common tools use numeric targets. Segmentation, Web measurement IDs and custom gaze rates are outside this check. HRD's B2 auditor reads the original turns. The check compares JPEGs and replies with what the caller received and accounts for every tick through finish. The paused run also compares S0 physics and sensors with `lab` and action timing and stop reasons with `hrd`. The live run uses two three-second wall-clock delays.
 
-Inspect `h3/verification.json` and `h3_live/verification.json`. Both traces identify the caller as `scripted_probe` and explicitly finish without claiming task success. Keep these separate from training trajectories. The S0 governor uses estimated translation, so the controller differs from HRD's native B2 runtime. Generic Web logs use a different wire format and cannot be submitted directly as H3 conversations.
+Inspect `h3/verification.json` and `h3_live/verification.json`. The `audit` field covers the public turns. The separate `runtime_audit` applies HRD's runtime rules. Iter 8 rejects the default S0 profile because its governor uses estimated horizontal displacement and its stabilized gaze follows a fixed point in the odometry frame. Both rely on IMU and encoder estimates.
+
+To check HRD's stricter configuration on the same sequence, run the following additional probes.
+
+```bash
+"$HRD_PYTHON" scripts/check_g1_plus_interface.py lab_rotation --out "$OUT" --policy "$POLICY"
+"$HRD_PYTHON" -m scripts.check_g1_plus_h3 --rotation-only --out "$OUT" --policy "$POLICY"
+"$HRD_PYTHON" -m scripts.check_g1_plus_h3 --rotation-only --live --out "$OUT" --policy "$POLICY"
+```
+
+In these probes the governor runs without drift correction from the first settle tick. Stabilized gaze compensates only for rotation of the torso after the target direction is set. The camera pose returned at exposure still uses current sensors. Both audits must pass. The paused probe compares the entire joint trace with `lab_rotation` and checks runtime flags, timing and stops against `hrd`. Results are in `h3_rotation/verification.json` and `h3_rotation_live/verification.json`. The S0 motion compiler, wrist correction and state estimator still differ from the native HRD implementation.
+
+All H3 probes identify the caller as `scripted_probe` and explicitly finish without claiming task success. Keep these separate from training trajectories. Generic Web logs use a different wire format and cannot be submitted directly as H3 conversations.
 
 The MCP probe launches the stdio server on a private Unix socket and saves the advertised tool list in `mcp/tools.json`. The comparison checks the JPEG received over MCP against the Web image and the logged JPEG for each observation ID and exposure tick. It records the tool list digest in `comparison.json`. Use the same renderer and JPEG encoder for Web and MCP. If the GPU renderer varies by a pixel between runs, repeat both arms on a deterministic renderer such as single-threaded Mesa llvmpipe and report the original mismatch. The check requires identical bytes.
 

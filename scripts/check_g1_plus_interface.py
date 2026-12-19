@@ -145,6 +145,7 @@ def _sha(path):
 def run(backend, out, policy, *, dojo_scene=None):
     out.mkdir(exist_ok=False, parents=True)
     hrd = backend == "hrd"
+    lab = backend in ("lab", "lab_rotation")
     bundle = yaml.safe_load(policy.read_text())
     report = {
         "backend": backend,
@@ -154,7 +155,7 @@ def run(backend, out, policy, *, dojo_scene=None):
         "clock": "paused with explicit idle ticks",
         "trace": [],
     }
-    if backend in ("lab", "hrd", "dojo"):
+    if lab or backend in ("hrd", "dojo"):
         from hrd.g1plus import session as native
 
         report["native_sha256"] = _sha(native.__file__)
@@ -165,10 +166,10 @@ def run(backend, out, policy, *, dojo_scene=None):
         s = DojoProbe(policy, dojo_scene)
         report["dojo_source_sha256"] = _sha(g1plus_session.__file__)
         report["scene_sha256"] = s.scene_sha
-    elif backend == "lab":
+    elif lab:
         from scripts.g1_plus_plants import LabProbe
 
-        s = LabProbe(policy, out / "native")
+        s = LabProbe(policy, out / "native", rotation_only=backend == "lab_rotation")
     elif hrd:
         s = native.G1PlusHarnessSession(
             "EmptyEnv",
@@ -206,7 +207,7 @@ def run(backend, out, policy, *, dojo_scene=None):
 
         obs = capture(*rpc("observe", {})) if rpc else capture(s.observe())
         report["initial"] = _state(obs)
-        if hrd:
+        if hrd or lab:
             report["feedback"] = s.runtime_audit_meta()
         for name, command in requests():
             gap = 150 if name in ("resume", "return") else 0
@@ -224,7 +225,7 @@ def run(backend, out, policy, *, dojo_scene=None):
                 if rpc else capture(s.execute(command, oid))
             )
             obs = result.get("observation")
-            if backend == "lab" and obs and obs["exposure_sim_step"] != s.lab.step_count:
+            if lab and obs and obs["exposure_sim_step"] != s.lab.step_count:
                 raise ValueError("Control and native physics clocks differ")
             row = {
                 "name": name,
@@ -420,7 +421,7 @@ def compare(out, *, dojo_scene=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("backend", choices=["web", "mcp", "hrd", "lab", "dojo", "compare"])
+    parser.add_argument("backend", choices=["web", "mcp", "hrd", "lab", "lab_rotation", "dojo", "compare"])
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--policy", type=Path)
     parser.add_argument("--dojo-scene", type=Path, help="Unscored Full40 scene directory for dojo and compare")
