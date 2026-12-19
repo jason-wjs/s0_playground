@@ -1651,6 +1651,7 @@ def _synthesize_motion_pass(
 
     z_start = float(start.sparse5_pos_O[0, 2])
     z_target = float(cmd.pelvis_z) if cmd.pelvis_z is not None else z_start
+    recover = cmd.recover or cmd.arm_mode == "recover"
 
     # --- 1. Pelvis & Ankles (Locomotion vs Stationary / Direct Ankle Override) ---
     base_active = base_chunk_nat is not None and len(steps) > 0
@@ -1721,17 +1722,40 @@ def _synthesize_motion_pass(
         pel_pos[:, :2] = start.sparse5_pos_O[0, :2][None, :]
         pel_pos[:, 2] = z_start + s_u * (z_target - z_start)
         pel_pos[0] = start.sparse5_pos_O[0]
-        if cmd.pelvis_z is not None or cmd.torso_rpy_deg is not None:
-            pel_quat = quat_slerp_wxyz(start.sparse5_quat_O[0], nom.quat[0], s_u)
+        flow_stance = g1_plus_flow and cmd.base_move is None and cmd.ankles is None
+        if cmd.pelvis_z is not None or cmd.torso_rpy_deg is not None or (flow_stance and recover):
+            pelvis_goal = nom.quat[0]
+            # Share a forward lean between hips and waist near the ankle
+            # pitch limit. Keep the requested torso and hand poses in O.
+            if (flow_stance and cmd.pelvis_z is not None and z_target < .63
+                    and cmd.torso_rpy_deg is not None and cmd.torso_rpy_deg[1] > 0 and len(cmd.hands) == 1):
+                side, hand = next(iter(cmd.hands.items()))
+                other = 3 if side == "left" else 2
+                offset = start.sparse5_pos_O[other] - start.sparse5_pos_O[0]
+                resting = np.linalg.norm(offset - (nom.pos[other] - nom.pos[0])) <= .20
+                if resting and hand.frame == "O" and hand.waypoints:
+                    depth = min_jerk((.63 - z_target) / .06)
+                    pitch = depth * min(12., .5 * cmd.torso_rpy_deg[1])
+                    pelvis_goal = quat_mul_wxyz(quat_from_euler_xyz([0., math.radians(pitch), 0.]), pelvis_goal)
+            pel_quat = quat_slerp_wxyz(start.sparse5_quat_O[0], pelvis_goal, s_u)
         else:
             pel_quat = np.broadcast_to(start.sparse5_quat_O[0], (n_frames, 4)).copy()
         pel_quat[0] = start.sparse5_quat_O[0]
 
-        # Ankles: hold start unless overridden in cmd.ankles
+        # Keep planted ankles fixed unless overridden in cmd.ankles.
         lf_pos = np.broadcast_to(start.sparse5_pos_O[4], (n_frames, 3)).copy()
         rf_pos = np.broadcast_to(start.sparse5_pos_O[5], (n_frames, 3)).copy()
         lf_quat = np.broadcast_to(start.sparse5_quat_O[4], (n_frames, 4)).copy()
         rf_quat = np.broadcast_to(start.sparse5_quat_O[5], (n_frames, 4)).copy()
+
+        if flow_stance and any(hand.home for hand in cmd.hands.values()):
+            # A measured heel or toe tilt can turn into sustained drift after
+            # the arms return home. Settle onto level soles without translating.
+            for i, quat in enumerate((lf_quat, rf_quat), 4):
+                if abs(start.sparse5_pos_O[i, 2] - nom.pos[i, 2]) > .03:
+                    continue
+                level = quat_from_yaw(yaw_from_quat_wxyz(quat[0]))
+                quat[:] = quat_slerp_wxyz(quat[0], level, s_u)
 
         if cmd.ankles is not None:
             for side, wps in cmd.ankles.items():
@@ -1766,7 +1790,6 @@ def _synthesize_motion_pass(
                 else:
                     rf_pos, rf_quat = ap, aq
 
-    recover = cmd.recover or cmd.arm_mode == "recover"
     intents = {
         side: resolve_arm_intent(
             cmd.arm_mode,
@@ -2174,8 +2197,8 @@ def compile_command(
         homes = {side: HandCommand(home=True) for side in ("left", "right")}
         cmd = replace(cmd, hands={**homes, **cmd.hands})
 
-    # Explicit torso targets use a level pelvis. Reject unreachable pitch instead
-    # of changing the requested pose or silently saturating the waist.
+    # Check explicit torso targets against a level pelvis even when a deep
+    # reach can share some of the lean with the hips.
     if cmd.torso_rpy_deg is not None and waist_pitch_bounds_deg is not None:
         pitch = cmd.torso_rpy_deg[1]
         low, high = waist_pitch_bounds_deg
@@ -2307,9 +2330,9 @@ def compile_command(
                 # than the centre translation. Reserve headroom before retiming.
                 rate = math.hypot(x, y) / cmd.duration_s
                 if (abs(y) > max(.34, 4. * abs(x))
-                        and rate <= min(.30 * max_base_speed_mps, .18 * max_ankle_speed_mps)):
+                        and rate <= min(.30 * max_base_speed_mps, .20 * max_ankle_speed_mps)):
                     # Tighter speed limits also need slower weight transfers.
-                    side_rate = min(1., max_base_speed_mps / 1.4)
+                    side_rate = min(1., max_base_speed_mps / 1.4, max_ankle_speed_mps / 3.2)
         steps, base_path_len_m, base_turn_rad = _plan_footsteps_O(
             start, cmd.base_move, prof, nom, g1_plus_flow=g1_plus_flow, retreat_rise=retreat_rise,
             side_time_s=cmd.duration_s * side_rate if side_rate else None,

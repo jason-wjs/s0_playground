@@ -337,9 +337,65 @@ def test_timed_sidesteps_keep_speed_limits_and_fixed_hand_paths(session):
     limited = compile_command(start, long, g1_plus_flow=True, max_base_speed_mps=.8)
     assert limited.notes["max_base_speed_mps"] <= .8 and not limited.notes["stretched"]
     np.testing.assert_allclose(limited.sparse5_pos_O[-1, 0, :2], [0., 1.8], atol=1.e-6)
+    slow_feet = dict(command, duration_s=5.98, wait_s=4.)
+    limited = compile_command(start, slow_feet, g1_plus_flow=True, max_ankle_speed_mps=.701)
+    assert limited.notes["max_ankle_speed_mps"] <= .701 and not limited.notes["stretched"]
+    np.testing.assert_allclose(limited.sparse5_pos_O[-1, 0, :2], [0., .75], atol=1.e-6)
     for duration in (0., float("inf"), float("nan")):
         with pytest.raises(CommandRejectedError, match="duration_s"):
             compile_command(start, Sparse5Command(duration_s=duration), g1_plus_flow=True)
+
+
+def test_deep_reach_shares_pitch_without_moving_the_requested_poses(session):
+    from s0_data.agent_synth.online import OnlineStartState, compile_command
+    from s0_dev.stability_cases import _sequence
+
+    start = session._call(session._start)
+    cmd = dict(_sequence("crouch", 320201)[0]["command"], pelvis_z=.56, torso_rpy_deg=[0, 26, 0])
+    plain = compile_command(start, cmd)
+    flow = compile_command(start, cmd, g1_plus_flow=True)
+    np.testing.assert_allclose(flow.sparse5_pos_O, plain.sparse5_pos_O, atol=1.e-6)
+    np.testing.assert_allclose(flow.sparse5_quat_O[:, 1:], plain.sparse5_quat_O[:, 1:], atol=1.e-6)
+    np.testing.assert_allclose(flow.sparse5_quat_O[0, 0], plain.sparse5_quat_O[0, 0], atol=1.e-6)
+    assert np.isclose(flow.sparse5_quat_O[-1, 0, 2], np.sin(np.deg2rad(6.)), atol=1.e-6)
+    low = OnlineStartState.from_world(
+        session.robot, flow.sparse5_pos_W[-1], flow.sparse5_quat_W[-1], hand_spec=session.hand_spec
+    )
+    for recover in ({"recover": True}, {"arm_mode": "recover"}):
+        up = compile_command(low, recover, g1_plus_flow=True)
+        np.testing.assert_allclose(up.sparse5_quat_O[-1, :2, 1:3], 0., atol=1.e-6)
+    # Two extended hands change the balance during the hold.
+    both = {"left": _sequence("crouch", 320200)[0]["command"]["hands"]["left"], **cmd["hands"]}
+    ankle = {"right": [{"pos": [.08, -.12, .08]}]}
+    for keep in (dict(cmd, hands=both), dict(cmd, pelvis_z=.65), dict(cmd, ankles=ankle)):
+        np.testing.assert_allclose(compile_command(start, keep, g1_plus_flow=True).sparse5_quat_O,
+                                   compile_command(start, keep).sparse5_quat_O, atol=1.e-6)
+    start.sparse5_pos_O[2, 0] += .35
+    extended = compile_command(start, cmd, g1_plus_flow=True)
+    np.testing.assert_allclose(extended.sparse5_quat_O[:, 0], plain.sparse5_quat_O[:, 0], atol=1.e-6)
+
+
+def test_stationary_home_settles_implicit_feet_without_a_step(session):
+    from s0_data.agent_synth.online import _yaw_from_quat_batch, compile_command, quat_from_euler_xyz
+
+    start = session._call(session._start)
+    feet = quat_from_euler_xyz(np.radians([[2., 4., 15.], [-1., -3., -10.]]))
+    start.sparse5_quat_O[4:] = feet
+    cmd = {"duration_s": 1.4, "hands": {"left": {"home": True, "grip": "open"}}}
+    plain = compile_command(start, cmd)
+    flow = compile_command(start, cmd, g1_plus_flow=True)
+    np.testing.assert_allclose(flow.sparse5_pos_O, plain.sparse5_pos_O)
+    np.testing.assert_allclose(flow.sparse5_quat_O[:, :4], plain.sparse5_quat_O[:, :4])
+    np.testing.assert_allclose(plain.sparse5_quat_O[-1, 4:], feet, atol=1.e-6)
+    np.testing.assert_allclose(flow.sparse5_quat_O[0, 4:], feet, atol=1.e-6)
+    end = flow.sparse5_quat_O[-1, 4:]
+    np.testing.assert_allclose(end[:, 1:3], 0., atol=1.e-6)
+    np.testing.assert_allclose(_yaw_from_quat_batch(end), _yaw_from_quat_batch(feet), atol=1.e-6)
+    hold = compile_command(start, {"wait_s": .5}, g1_plus_flow=True)
+    np.testing.assert_allclose(hold.sparse5_quat_O[-1, 4:], feet, atol=1.e-6)
+    start.sparse5_pos_O[4, 2] += .08
+    raised = compile_command(start, cmd, g1_plus_flow=True)
+    np.testing.assert_allclose(raised.sparse5_quat_O[-1, 4], feet[0], atol=1.e-6)
 
 
 def test_rising_retreat_respects_goals_and_explicit_steps(session):
