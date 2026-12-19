@@ -372,6 +372,11 @@ class WebSimSession:
             ),
         )
 
+    def _tick_deadline(self, due, now):
+        # Allow one physics substep of wake-up jitter without moving the 50 Hz
+        # clock. After a longer stall, start a fresh interval at this tick.
+        return now if now - due > self.model.opt.timestep else due
+
     def _owner(self):
         deadline = time.monotonic() + DT
         try:
@@ -379,6 +384,8 @@ class WebSimSession:
                 now = time.monotonic()
                 overdue = not self.paused and not self.fell and now >= deadline
                 if overdue:
+                    if self.feedback_mode == "b2":
+                        deadline = self._tick_deadline(deadline, now)
                     self._idle()
                     deadline = max(deadline + DT, time.monotonic())
                 timeout = (
@@ -389,9 +396,6 @@ class WebSimSession:
                 try:
                     request = self._requests.get(timeout=timeout)
                 except queue.Empty:
-                    if not overdue and not self.paused and not self.fell:
-                        self._idle()
-                        deadline = max(deadline + DT, time.monotonic())
                     continue
                 if request is None:
                     return
@@ -979,6 +983,8 @@ class WebSimSession:
                 if t == idx:
                     self.grip[side] = mode
                     self._grip_change[side] = self._seq
+            if live:
+                deadline = self._tick_deadline(deadline, time.monotonic())
             self._tick(poses[np.minimum(t + np.arange(self.window + 1), len(poses) - 1)])
             if self.fell or self._closed.is_set():
                 break

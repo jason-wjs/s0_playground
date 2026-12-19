@@ -429,6 +429,8 @@ def test_live_exposures_never_add_a_terminal_interval_or_burst_after_a_stall(mon
 
             def advance(seconds):
                 clock[0] += seconds
+                if len(starts) == 8:
+                    clock[0] += 0.048  # A late wake-up, independent of camera latency.
 
             def expose():
                 advance(0.075 if slow_view and len(starts) == 15 else 0.012)
@@ -448,8 +450,10 @@ def test_live_exposures_never_add_a_terminal_interval_or_burst_after_a_stall(mon
         assert result["observation"]["exposure_sim_step"] == 25 + result["steps_executed"]
         assert len(starts) == result["steps_executed"] == 30
         assert result["intermediate_observations"][0]["exposure_sim_step"] == 40
+        assert starts[8] - starts[7] == pytest.approx(0.068)
+        np.testing.assert_allclose(np.diff(starts[8:15]), 0.020)
         np.testing.assert_allclose(np.diff(starts[15:]), 0.020)
-        assert end == pytest.approx(10 + result["duration_s"] + (0.055 if slow_view else 0))
+        assert end == pytest.approx(10 + result["duration_s"] + 0.048 + (0.055 if slow_view else 0))
         assert next_tick == end
 
 
