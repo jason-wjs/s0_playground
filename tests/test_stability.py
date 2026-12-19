@@ -96,7 +96,15 @@ def test_local_spike_sustained_oscillation_and_hold():
     qvel[:, 30] = .25*np.sin(2*np.pi*14*t)
     sat[200:250, 5] = True
     sat[250:300, 6] = True
-    row = measure()
+    stages = [dict(start=0, end=160, interrupt_tick=121, resume_tick=145), dict(start=160, end=200)]
+    row = dynamics(target, qvel, sat, [str(i) for i in range(31)], stages=stages)
+    assert row["rate200_joint"] == row["acc200_joint"] == "16"
+    assert row["rate200_rad_s"] == pytest.approx(.65*50*np.sqrt(2/10))
+    assert row["acc200_rad_s2"] > 100
+    peaks = row["boundary_peaks"]
+    assert [p["tick"] for p in peaks] == [121, 145, 160, 200]
+    assert peaks[0]["jump_rad"] == .65 and peaks[0]["acc_joint"] == "16"
+    assert peaks[1]["jump_rad"] == 0.
     assert row["sat_ms"] == 100.
     assert row["jump_arm"] > LIMITS["jump_arm"]
     assert row["hf200_arm"] > LIMITS["hf200_arm"]

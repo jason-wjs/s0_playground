@@ -302,7 +302,7 @@ def _episode(s, case, traces, fixed):
         row["tracking_rms_mm"] = 1000*float(np.mean(np.sum((measured-governed)**2, axis=-1))**.5)
         row["wrist_peak_mm"] = 1000*float(np.linalg.norm((measured-governed)[:, 2:4], axis=-1).max())
         if len(s.frames) >= 4:
-            row.update(dynamics(actions, vel, np.asarray(rec.sat), s.body.names))
+            row.update(dynamics(actions, vel, np.asarray(rec.sat), s.body.names, stages=row["stages"]))
         if row["status"] == "completed":
             palms = np.asarray([_measured(s, i)[2:4] for i in range(len(s.frames)-HZ, len(s.frames))])
             row.update(tail_metrics(vel[:, :29], palms))

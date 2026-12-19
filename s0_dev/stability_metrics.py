@@ -61,9 +61,10 @@ def slip_mm(velocity):
     return 1000*worst
 
 
-def dynamics(actions, qvel, saturated, joints):
+def dynamics(actions, qvel, saturated, joints, *, stages=()):
     """50 Hz policy target and 500 Hz measured joint velocities."""
-    if len(qvel) != len(actions)*10 or not np.isfinite(actions).all() or not np.isfinite(qvel).all():
+    substeps = PHYSICS_HZ // HZ
+    if len(qvel) != len(actions)*substeps or not np.isfinite(actions).all() or not np.isfinite(qvel).all():
         raise ValueError("Inconsistent control/physics samples")
     delta = np.diff(actions, axis=0)
     acceleration = np.diff(qvel, axis=0)*PHYSICS_HZ
@@ -72,10 +73,14 @@ def dynamics(actions, qvel, saturated, joints):
     mid = sosfiltfilt(MID, qvel, axis=0)
     short, i, j = _worst_window(hp, PHYSICS_HZ//5)
     sustained, k, l = _worst_window(hp, PHYSICS_HZ)
+    rate, ti, qi = _worst_window(delta*HZ, HZ//5)
+    impact, tj, qj = _worst_window(acceleration, PHYSICS_HZ//5)
     a, b = np.unravel_index(np.abs(delta).argmax(), delta.shape)
     freq, power = welch(actions, fs=HZ, axis=0, nperseg=min(2*HZ, len(actions)), detrend="linear")
     result = {
         "action_rate_rms_rad_s": _rms(delta*HZ),
+        "rate200_rad_s": rate, "rate200_joint": joints[qi], "rate200_s": ti/HZ,
+        "acc200_rad_s2": impact, "acc200_joint": joints[qj], "acc200_s": tj/PHYSICS_HZ,
         "action_hf_pct": 100*float(power[freq > 8].sum() / max(1e-15, power.sum())),
         "jump_rad": float(abs(delta[a, b])), "jump_joint": joints[b], "jump_s": (int(a)+1)/HZ,
         "acc_peak_rad_s2": float(np.abs(acceleration).max()),
@@ -86,6 +91,19 @@ def dynamics(actions, qvel, saturated, joints):
         "sat_ms": 1000*longest(saturated)/PHYSICS_HZ,
         "sat_pct": float(saturated.mean()*100),
     }
+    # The difference at boundary t is sample t minus sample t-1. Include it
+    # once, even when a command starts on the preceding command's end tick.
+    boundaries = {stage[key] for stage in stages for key in ("start", "end", "interrupt_tick", "resume_tick")
+                  if key in stage and stage[key] > 0}
+    result["boundary_peaks"] = []
+    for t in sorted(boundaries):
+        lo, hi = t-HZ//10, min(len(actions), t+HZ//10)
+        jump = np.abs(delta[max(0, lo-1):hi-1])
+        acc = np.abs(acceleration[max(0, lo*substeps-1):hi*substeps-1])
+        result["boundary_peaks"].append(dict(
+            tick=t, jump_rad=float(jump.max()), jump_joint=joints[jump.argmax() % jump.shape[1]],
+            acc_rad_s2=float(acc.max()), acc_joint=joints[acc.argmax() % acc.shape[1]],
+        ))
     for group, region in GROUPS.items():
         if group != "neck":
             result[f"jump_{group}"] = float(np.abs(delta[:, region]).max())
