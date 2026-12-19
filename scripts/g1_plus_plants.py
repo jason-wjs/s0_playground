@@ -119,6 +119,9 @@ class LabProbe(WebSimSession):
         control = _LabControl(self.world, self.lab, self._prefix, **options)
         return self.lab._data, control, list(self.lab.sparse5_body_ids)
 
+    def _budget_exhausted(self):
+        return not self.lab.ignore_step_budget and self.lab.step_count >= self.lab.effective_max_steps
+
     def _reset(self, seed):
         if self.rotation_only:
             # Apply before the first settle tick, including the policy history.

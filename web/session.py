@@ -387,12 +387,17 @@ class WebSimSession:
         # clock. After a longer stall, start a fresh interval at this tick.
         return now if now - due > self.model.opt.timestep else due
 
+    def _budget_exhausted(self):
+        """A mounted benchmark may have a finite episode clock. Web scenes do not."""
+        return False
+
     def _owner(self):
         deadline = time.monotonic() + DT
         try:
             while not self._closed.is_set():
                 now = time.monotonic()
-                overdue = not self.paused and not self.fell and now >= deadline
+                running = not self.paused and not self.fell and not self._budget_exhausted()
+                overdue = running and now >= deadline
                 if overdue:
                     if self.feedback_mode == "b2":
                         deadline = self._tick_deadline(deadline, now)
@@ -401,7 +406,7 @@ class WebSimSession:
                 timeout = (
                     0.0
                     if overdue
-                    else (None if self.paused or self.fell else max(0.0, deadline - now))
+                    else (max(0.0, deadline - now) if running else None)
                 )
                 try:
                     request = self._requests.get(timeout=timeout)
@@ -938,6 +943,12 @@ class WebSimSession:
         try:
             if self.fell:
                 raise CommandRejectedError("FELL", "Reset before executing another command.")
+            if self._budget_exhausted():
+                result = dict(self._metrics(start_tick), status="stopped", steps_executed=0,
+                              duration_s=0.0, stop_reason="step_budget_exhausted")
+                if observe:
+                    result["observation"] = self._observe()
+                return result
             exposure = self._obs.get(observation_id)
             if exposure is not None:
                 entry.update(observation_id=observation_id, exposure_sim_step=exposure.tick)
@@ -1004,6 +1015,11 @@ class WebSimSession:
             self._tick(poses[np.minimum(t + np.arange(self.window + 1), len(poses) - 1)])
             if self.fell or self._closed.is_set():
                 break
+            if self._budget_exhausted():
+                # The native limiter takes precedence over a coincident replan.
+                if live:
+                    deadline += DT
+                break
             if t + 1 in ticks:
                 intermediate.append(self._observe())
                 if command.get("pause_after_observe"):
@@ -1029,7 +1045,9 @@ class WebSimSession:
             self.grip,
             judge_frame or frame,
         )
-        if paused_for_replan:
+        if self._budget_exhausted() and not self.fell:
+            status = "stopped"
+        elif paused_for_replan:
             status = "paused_for_replan"
         elif (self._cancel.is_set() or max_steps is not None) and count < len(poses) and not self.fell:
             status = "cancelled"
@@ -1044,6 +1062,8 @@ class WebSimSession:
             "cmd_vs_measured": errors,
             "stop_reason": "fell" if self.fell else "completed" if status == "ok" else status,
         }
+        if self._budget_exhausted() and not self.fell:
+            result["stop_reason"] = "step_budget_exhausted"
         if intermediate:
             result["intermediate_observations"] = intermediate
             entry["intermediate_observation_ids"] = [obs["observation_id"] for obs in intermediate]

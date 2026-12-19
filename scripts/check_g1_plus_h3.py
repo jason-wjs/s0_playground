@@ -74,7 +74,12 @@ class H3Lab(LabProbe):
         reply.pop("idle_ticks")
         reply.pop("sim_time_s")
         stops = reply.pop("intermediate_observations", [])
-        if reply["status"] == "paused_for_replan":
+        if reply["stop_reason"] == "step_budget_exhausted":
+            # Native H3 acknowledges a partially executed action. Only a
+            # subsequent request with zero remaining ticks is stopped outright.
+            reply["status"] = "ok" if reply["steps_executed"] else "stopped"
+            reply.pop("planned_steps", None)
+        elif reply["status"] == "paused_for_replan":
             if (not command.get("observe_at") or reply["stop_reason"] != "observe_at"
                     or len(stops) != 1 or stops[0] is not reply["observation"]
                     or not 0 < reply["steps_executed"] < reply["planned_steps"]):
