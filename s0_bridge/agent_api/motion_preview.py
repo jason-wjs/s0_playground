@@ -116,7 +116,9 @@ class G1PlusPreview:
         if step or self.stationary:
             if self.previous is not None:
                 self.previous[:, :2, :2] += self.balance
+                self.previous[:, 4:, :2] += self.stance
             self.balance.fill(0.)
+            self.stance.fill(0.)
         self.balance_goal = self.balance.copy()
         self.low = None if z is None else z < .70
         self.retreat_rise = retreat_rise
@@ -229,9 +231,15 @@ class G1PlusPreview:
             # pelvis. Do not accumulate a backward lean behind planted feet.
             feet = self.odom.fk.xpos[self.odom.feet]
             if self.stationary and abs(feet[0, 2] - feet[1, 2]) <= .03:
-                forward = yaw_mat(quat_to_mat(attitude))[:2, 0]
-                behind = feet[:, :2].mean(axis=0) @ forward
-                self.balance_goal = forward * np.clip(behind - .035, 0., .015)
+                heading = yaw_mat(quat_to_mat(attitude))[:2, :2]
+                ahead, side = feet[:, :2].mean(axis=0) @ heading
+                # A long one-handed reach can unload one leg. Re-centre
+                # laterally only while easing out of a rearward lean.
+                dx = np.clip(ahead - .020, 0., .015)
+                limit = min(.010, 2. * dx)
+                dy = np.clip(side - np.clip(side, -.015, .015), -limit, limit)
+                goal = heading @ [dx, dy]
+                self.balance_goal = goal * (.015 / max(.015, np.linalg.norm(goal)))
         # _splice may consume a one-frame suffix and clear landing immediately.
         resuming = not idle and self.landing is not None and self.resume_step == 0
         window = self._splice(window, idle)
@@ -269,8 +277,10 @@ class G1PlusPreview:
         # Once the preview is consumed, a persistent error in the separation of
         # the planted feet can make the knees oscillate. Match the measured
         # separation gradually without moving the stance midpoint or the goal.
-        correction = 0.
-        if idle and self.move and self.landing is not None and self.idle_step >= len(self.landing):
+        correction = 0. if self.move else self.stance
+        landed = (self.idle_step >= len(self.landing) if self.landing is not None
+                  else self.move.get("target_xy") is not None)
+        if idle and self.move and landed:
             feet = self.odom.fk.xpos[self.odom.feet, :2]
             delta = feet - (window[0, 4:, :2] - window[0, 0, :2])
             delta -= delta.mean(axis=0)

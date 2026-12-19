@@ -268,6 +268,45 @@ def test_stationary_balance_is_bounded_and_preserves_targets(session):
         assert np.linalg.norm(p.velocity) < 1.e-6
         p.reset()
         assert not p.balance_goal.any() and not p.balance.any()
+        # In the same rotated heading the one-sided lean should also
+        # centre laterally, within the same vector length and rate limits.
+        attitude = quat_from_euler_xyz([.08, -.11, np.pi/2])
+        p.begin({"recover": True})
+        p.condition(poses, joints, attitude, idle=False)
+        assert -.0101 < p.balance_goal[0] < -.004 and p.balance_goal[1] > .010
+        assert np.linalg.norm(p.balance_goal) <= .0150001
+        p.condition(poses, joints, attitude, idle=False)
+        assert np.linalg.norm(p.balance) <= .0008501
+
+    session._call(probe)
+
+
+def test_idle_walk_settles_stance_without_overriding_explicit_feet(session):
+    from s0_bridge.agent_api.motion_preview import G1PlusPreview
+
+    def probe():
+        p = G1PlusPreview(session.model, session.bids, session.body.q, odometry=True)
+        joints = session.data.qpos[session.body.q].copy()
+        attitude = session.sparse5_meas[0, 3:].copy()
+        poses = np.repeat(session.sparse5_meas[None], 11, axis=0)
+        poses[:, 4, 0] += .02
+        poses[:, 5, 0] -= .02
+        p.begin({"base_move": {"target_xy": [.46, -.03]}})
+        p.condition(poses, joints, attitude, idle=False)
+        for _ in range(60):
+            out = p.condition(poses, joints, attitude, idle=True)
+        assert p.landing is None and -.018 < p.stance[0, 0] < -.016
+        np.testing.assert_allclose(p.stance.sum(axis=0), 0., atol=1.e-7)
+        np.testing.assert_allclose(out[:, :4], poses[:, :4], atol=1.e-6)
+        p.begin({"gaze": {"yaw_deg": 5.}})
+        for _ in range(15):
+            np.testing.assert_allclose(p.condition(poses, joints, attitude, idle=False), out, atol=1.e-6)
+        p.begin({"base_move": {"footsteps": [{"side": "right", "xy": [.1, -.1]}]}})
+        assert not p.stance.any()
+        np.testing.assert_allclose(p.previous, out, atol=1.e-6)
+        for _ in range(30):
+            p.condition(out, joints, attitude, idle=True)
+        assert not p.stance.any()
 
     session._call(probe)
 
