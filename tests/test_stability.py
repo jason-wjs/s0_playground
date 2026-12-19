@@ -281,6 +281,46 @@ def test_stationary_balance_is_bounded_and_preserves_targets(session):
     session._call(probe)
 
 
+def test_paired_reach_pitch_uses_the_reference_and_leaves_the_feet_level(session):
+    from s0_bridge.agent_api.motion_preview import G1PlusPreview
+    from s0_bridge.runtime.math_utils import quat_mul
+
+    def probe():
+        p = G1PlusPreview(session.model, session.bids, session.body.q, odometry=True)
+        joints = session.data.qpos[session.body.q].copy()
+        window = np.repeat(session.sparse5_meas[None], 11, axis=0)
+        attitude = window[0, 0, 3:]
+        window[:, 0, 2] = .64
+        window[:, 2:4, 2] = .82
+        initial = window.copy()
+        hands = {side: {"waypoints": [{"pos": [.36, y, .82], "orientation": "inward"}]}
+                 for side, y in (("left", .2), ("right", -.2))}
+        cmd = {"pelvis_z": .64, "hands": hands}
+        p.begin(cmd)
+        for _ in range(80):
+            out = p.condition(window, joints, attitude, idle=False)
+        np.testing.assert_array_equal(initial, window)
+        np.testing.assert_array_equal(out[:, 4:], initial[:, 4:])
+        assert .55 - 1.e-6 <= out[0, 0, 2] < .595
+        half = np.deg2rad(-3.)
+        expected = quat_mul(initial[:, 1:4, 3:], [np.cos(half), 0., np.sin(half), 0.])
+        np.testing.assert_allclose(out[:, 1:4, 3:], expected, atol=1.e-6)
+        p.begin({"wait_s": 1.})
+        held = p.condition(window, joints, attitude, idle=True)
+        np.testing.assert_allclose(held[:, 1:4, 3:], expected, atol=1.e-6)
+        tilted = {"waypoints": [{"pos": [.36, .2, .82], "orientation": "down"}]}
+        for other in (dict(cmd, hands={"left": hands["left"]}), dict(cmd, hands=dict(hands, left=tilted)),
+                      dict(cmd, ankles={"right": [{"pos": [.04, -.12, .08]}]})):
+            p.reset()
+            p.begin(other)
+            assert not p.paired_reach and p.reach_pitch == 0.
+        p.begin(cmd)
+        window[:, 2, 2] = .45
+        bypass = p.condition(window, joints, attitude, idle=False)
+        np.testing.assert_array_equal(bypass[:, :, 3:], initial[:, :, 3:])
+    session._call(probe)
+
+
 def test_idle_walk_settles_stance_without_overriding_explicit_feet(session):
     from s0_bridge.agent_api.motion_preview import G1PlusPreview
 

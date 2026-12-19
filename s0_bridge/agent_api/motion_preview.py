@@ -5,7 +5,7 @@ from __future__ import annotations
 import mujoco as mj
 import numpy as np
 
-from s0_bridge.runtime.math_utils import quat_to_mat, yaw_mat
+from s0_bridge.runtime.math_utils import quat_mul, quat_to_mat, yaw_mat
 
 
 def _sole_points(model, foot):
@@ -82,6 +82,17 @@ def _blend(previous, current, weight):
     q /= np.linalg.norm(q, axis=-1, keepdims=True)
 
 
+def _inward_reach(hand):
+    """Only compensate a single level, inward-facing palm goal in O."""
+    if not isinstance(hand, dict) or hand.get("frame", "O") != "O":
+        return False
+    points = hand.get("waypoints") or []
+    if len(points) != 1:
+        return False
+    preset = points[0].get("orientation", points[0].get("palm"))
+    return isinstance(preset, str) and preset == "inward"
+
+
 class G1PlusPreview:
     """Causal command handoff and optional drift correction upstream of the safety governor."""
 
@@ -99,6 +110,7 @@ class G1PlusPreview:
         self.stance = np.zeros((2, 2))
         self.balance = np.zeros(2)
         self.height = 0.
+        self.reach_pitch = 0.
         self.begin({})
 
     def begin(self, command, *, retreat_rise=0., yaw=0.):
@@ -120,6 +132,12 @@ class G1PlusPreview:
             self.balance.fill(0.)
             self.stance.fill(0.)
         self.balance_goal = self.balance.copy()
+        if step or self.stationary or self.previous is None:
+            hands = command.get("hands") or {}
+            self.paired_reach = (
+                self.stationary and z is not None and z < .74 and len(hands) == 2
+                and all(_inward_reach(h) for h in hands.values())
+            )
         self.low = None if z is None else z < .70
         self.retreat_rise = retreat_rise
         if retreat_rise:
@@ -288,8 +306,20 @@ class G1PlusPreview:
         # Do not change either correction on the first resumed sample.
         if not resuming:
             self.stance += np.clip(.12 * (correction - self.stance), -.002, .002)
-            target = np.clip(2.5 * (window[0, 0, 2] - position[2]), -.045, .045) if self.low else 0.
+            # Two high wrists can keep the knees extended in a crouch. Use
+            # encoder height feedback for depth, but schedule pitch solely
+            # from the reference. Feeding height error into both can oscillate.
+            z = window[0, 0, 2]
+            raised = np.clip((window[0, 2:4, 2].min() - z) / .08, 0., 1.) if self.paired_reach else 0.
+            target = 0.
+            if self.low or raised:
+                target = np.clip((2.5 + 5.5 * raised) * (z - position[2]), -.045 * (1 + raised), .045)
             self.height += np.clip(.14 * (target - self.height), -.0024, .0024)
+            pitch = raised * np.clip((.75 - z) / .08, 0., 1.) if raised else 0.
+            self.reach_pitch += np.clip(.28 * (pitch - self.reach_pitch), -.044, .044)
+        if self.reach_pitch > 1.e-5:
+            half = np.deg2rad(-3. * self.reach_pitch)
+            result[:, 1:4, 3:] = quat_mul(result[:, 1:4, 3:], [np.cos(half), 0., np.sin(half), 0.])
         result[:, 4:, :2] += self.stance
         z = window[:, 0, 2]
         dz = np.clip(self.height, min(0., .542 - z.min()), max(0., .838 - z.max()))
