@@ -39,18 +39,21 @@ FPS = 50
 FAMILIES = ("standing", "reach", "lean", "crouch", "pull", "walk_turn", "resume", "floor_crouch", "sidestep")
 TARGETED_FAMILIES = ("cross_midline", "floor_crouch_roll", "crouch_resume_fast", "long_sidestep")
 PRECISION_FAMILIES = ("walk_stop_precise", "articulated_pull_push", "high_reach_lean", "bimanual_carry_place")
+FLOW_FAMILIES = ("carry_lateral", "stop_restart", "rise_step_back", "turn_carry")
 FAMILY_SETS = {
     "v5": FAMILIES,
     "v6_targeted": TARGETED_FAMILIES,
     # Cover all 13 families before repeating, with 8 targeted clips per 17.
     "v6_full": FAMILIES[:5] + TARGETED_FAMILIES + FAMILIES[5:] + TARGETED_FAMILIES,
     "v7_g1plus_precision": PRECISION_FAMILIES + TARGETED_FAMILIES,
+    "v8_g1plus_flow": FLOW_FAMILIES,
 }
 SEED_BASES = {
     "v5": 1 << 40,
     "v6_targeted": 1 << 41,
     "v6_full": 1 << 42,
     "v7_g1plus_precision": 1 << 43,
+    "v8_g1plus_flow": 1 << 44,
 }
 
 
@@ -293,6 +296,43 @@ def _sample_targeted(family, rng, side, sign):
         angle = np.deg2rad(deg)
         return {"normal": [0, -sign, 0], "fingers": [np.cos(angle), 0, -np.sin(angle)]}
 
+    if family == "rise_step_back":
+        z = u(0.56, 0.66)
+        return [
+            {
+                "duration_s": u(1.4, 2.0),
+                "pelvis_z": z,
+                "torso_rpy_deg": [-sign * u(0, 8), u(24, 30), u(-3, 3)],
+                "hands": single(u(0.25, 0.35), sign * u(0.20, 0.29), z - u(0.03, 0.16), pitched(u(40, 62))),
+            },
+            {"duration_s": u(1.0, 1.7), "wait_s": u(0.1, 0.8), "recover": True},
+            {
+                "duration_s": u(1.2, 2.1),
+                "base_move": {"target_xy": [-u(0.12, 0.38), u(-0.06, 0.06)], "turn_deg": u(-12, 12)},
+            },
+        ]
+
+    if family in ("carry_lateral", "stop_restart", "turn_carry"):
+        hx, hy, hz = u(0.26, 0.41), u(0.14, 0.25), u(0.06, 0.23)
+        both = family == "carry_lateral" or rng.random() < 0.3
+        carry = {s: reach(hx, k * hy, hz, frame="pelvis") for s, k in (("left", 1), ("right", -1))
+                 if both or s == side}
+
+        def step(dx, dy, yaw, duration, wait):
+            return {"duration_s": duration, "wait_s": wait, "hands": carry,
+                    "base_move": {"target_xy": [dx, dy], "turn_deg": yaw}}
+
+        if family == "carry_lateral":
+            dy = sign * u(0.23, 0.85)
+            start = step(u(-0.1, 0.1), dy, u(-12, 12), max(1.7, abs(dy) / u(0.20, 0.35)), u(0.1, 0.6))
+        elif family == "stop_restart":
+            start = step(u(0.15, 0.49), u(-0.12, 0.12), u(-20, 20), u(1.1, 1.9), u(0.25, 1.0))
+        else:
+            yaw = sign * u(45, 180)
+            start = step(0., 0., yaw, max(1.8, abs(yaw) / u(32, 51)), u(0.10, 0.6))
+        return [{"duration_s": u(0.9, 1.6), "hands": carry}, start,
+                step(u(0.21, 0.73), u(-0.16, 0.16), u(-32, 32), u(1.6, 2.6), u(0.15, 0.65))]
+
     if family == "walk_stop_precise":
         distance = u(0.25, 0.95)
         commands = [{
@@ -455,7 +495,7 @@ def sample_commands(family, rng):
     side = rng.choice(["left", "right"]).item()
     sign = 1 if side == "left" else -1
 
-    if family in TARGETED_FAMILIES or family in PRECISION_FAMILIES:
+    if family in TARGETED_FAMILIES or family in PRECISION_FAMILIES or family in FLOW_FAMILIES:
         return _sample_targeted(family, rng, side, sign)
 
     def hand(x, y, z, s=side, ori=None, frame="O"):
@@ -843,7 +883,8 @@ def build_one(job):
     family = cycle[i % len(cycle)]
     hand_profile = getattr(args, "hand_profile", "virtual_palm")
     name = f"dual_{i:06}_{family}"
-    for attempt in range(24):
+    # Use the full non-overlapping seed block for the paired recovery motions.
+    for attempt in range(32 if family == "rise_step_back" else 24):
         seed = SEED_BASES[family_set] + (args.seed + i) * 32 + attempt
         rng = np.random.default_rng(seed)
         commands = sample_commands(family, rng)

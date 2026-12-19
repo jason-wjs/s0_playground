@@ -168,6 +168,16 @@ def test_mirrored_commands_reflect_pose_and_orientation():
     ]
 
 
+def test_g1plus_flow_samples_are_mirrorable_and_disjoint():
+    assert set(builder.FLOW_FAMILIES).isdisjoint(builder.FAMILY_SETS["v7_g1plus_precision"])
+    assert len(set(builder.SEED_BASES.values())) == len(builder.SEED_BASES)
+    for family in builder.FLOW_FAMILIES:
+        commands = builder.sample_commands(family, np.random.default_rng(42))
+        assert any("base_move" in cmd for cmd in commands)
+        assert not any("object" in cmd for cmd in commands)
+        assert builder.mirror_commands(builder.mirror_commands(commands)) == commands
+
+
 @pytest.fixture(scope="module")
 def paired_dataset(tmp_path_factory):
     tmp_path = tmp_path_factory.mktemp("paired_g1plus")
