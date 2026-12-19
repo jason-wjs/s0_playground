@@ -181,7 +181,9 @@ The Web DSL, palm gizmos, tracking errors and observations use the grasp pocket 
 
 Use `closed` for a moderate wrap, `power` for maximum curl and `pinch` for a small edge. Each change takes 0.30 s of **simulation** time from `grip_at`. Opening unloads finger pressure for the first 60 ms. Give an end-of-motion grip at least 0.4 s of `wait_s` before lifting or withdrawing. Pausing also pauses an unfinished transition. The reported grip is the command. Check the image before moving a load.
 
-G1+ B1/B2 sessions with fingers also accept `grip="open", grip_at="waypoint_2"` to begin opening at the second planned waypoint of that hand. Count from 1. This uses the first control sample at or after the waypoint, even when the body lags. A speed adjustment also retimes the release. Stopping before it cancels it. No extra hold or contact detection is implied.
+G1+ Web sessions with fingers in B1/B2 can open the hand at a named waypoint. Check the active MCP schema for the supported `grip_at` values. For example, `grip="open", grip_at="waypoint_2"` begins opening at the second planned waypoint of that hand. Count from 1. This uses the first control sample at or after the waypoint, even when the body lags. A speed adjustment also retimes the release. Stopping before it cancels it. No extra hold or contact detection is implied.
+
+HRD Iter 8's H3 validator accepts `start` and `end` only. For a shared sequence, use `grip="open", grip_at="end"` on the placement, allow the fingers to open, inspect the returned view, and request withdrawal separately. A pocket waypoint specifies the hand pose. The centre of a grasped object can sit off that point and can move again as the fingers open.
 
 Use a combined move only when the support height and exit path are clear. For example, in a 3 s motion place at `t_frac=0.5`, repeat the same pose at `0.64` for 0.42 s of opening time, then move away from the palm surface and slightly back along the finger axis. Otherwise, separate placement and withdrawal to inspect the result in between.
 
