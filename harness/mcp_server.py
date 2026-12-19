@@ -424,7 +424,13 @@ def tools_for_gaze(gaze_capability="locked", *, measurement_refs=False, grip_mod
     }
     gaze = {
         "type": "object", "properties": angles.copy(), "additionalProperties": False,
-        "minProperties": 1,
+        "oneOf": [{"anyOf": [{"required": [key]} for key in angles],
+                   "properties": {"frame": {"const": "torso"}, "target_O": False}}],
+    }
+    gaze["properties"]["frame"] = {"type": "string", "enum": ["torso", "O"]}
+    gaze["properties"]["max_rate_deg_s"] = {
+        "type": "number", "exclusiveMinimum": 0, "maximum": 360,
+        "description": "Per-axis speed request. S0 caps it at 120 deg/s and ramps at up to 400 deg/s².",
     }
     if gaze_capability != "angle":
         point = {
@@ -432,10 +438,9 @@ def tools_for_gaze(gaze_capability="locked", *, measurement_refs=False, grip_mod
         }
         gaze["properties"]["target_O"] = {"oneOf": [point, reference]} if measurement_refs else point
         # A spatial target and direct angles are mutually exclusive.
-        gaze["oneOf"] = [
-            {"anyOf": [{"required": [key]} for key in angles]},
-            {"required": ["target_O"]},
-        ]
+        gaze["oneOf"].append({"required": ["target_O"], "properties": {
+            "frame": {"const": "O"}, "pitch_deg": False, "yaw_deg": False,
+        }})
     if gaze_capability in ("stabilize", "full"):
         gaze["properties"]["stabilize"] = {"type": "boolean"}
         gaze["not"] = {"required": ["stabilize"], "not": {"required": ["target_O"]}}

@@ -135,6 +135,16 @@ def _body_command(command, capability):
         raise ValueError("Neck is locked")
     if not isinstance(gaze, dict) or not gaze:
         raise ValueError("Expected a nonempty gaze object")
+    gaze = gaze.copy()
+    frame = "O" if "target_O" in gaze else "torso"
+    if gaze.pop("frame", frame) != frame:
+        raise ValueError(f"Expected gaze.frame={frame} for this target")
+    if "max_rate_deg_s" in gaze:
+        rate = gaze.pop("max_rate_deg_s")
+        if not _finite_number(rate) or not 0 < rate <= 360:
+            raise ValueError("Expected 0 < gaze.max_rate_deg_s <= 360")
+    if not gaze:
+        raise ValueError("Set a gaze angle or target_O")
     if "target_O" in gaze:
         if capability == "angle" or gaze.keys() - {"target_O", "stabilize"}:
             raise ValueError("Invalid spatial gaze request")
@@ -974,6 +984,8 @@ class WebSimSession:
                 break
             if t == 0 and self.feedback_mode == "b2" and traj.notes["motion_duration_s"]:
                 self._anchor = _WristAnchor(command.get("hands", {}))
+            if t == 0 and gaze:
+                self._gaze.requested_rate = math.radians(gaze.get("max_rate_deg_s", math.inf))
             if target_w is not None and (t == 0 or gaze.get("stabilize")):
                 aim = look_at(self._gaze_target(target_w, first=t == 0), mount=self._camera_mount)
                 self._gaze.goal[:] = aim["pitch_rad"], aim["yaw_rad"]

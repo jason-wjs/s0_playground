@@ -332,6 +332,32 @@ def test_native_dex3_order_and_grip_after_idle():
         assert abs(hands["left"]["finger_q_rad"][3] - hands["left"]["finger_q_rad"][5]) > 0.4
 
 
+def test_gaze_frame_and_rate_preserve_the_motion_limits_and_replay(tmp_path):
+    with _session() as s:
+        goal = {"frame": "torso", "yaw_deg": 95}
+        for gaze in (
+            {"frame": "torso"}, {"max_rate_deg_s": 1}, {**goal, "frame": "O"},
+            {"frame": "torso", "target_O": [1, 0, 0]},
+            *({**goal, "max_rate_deg_s": v} for v in (0, True, 361, np.nan)),
+        ):
+            assert s.execute({"gaze": gaze}, observe=False)["status"] == "rejected"
+        assert not s.frames
+
+        def speed(gaze):
+            result = s.execute({"duration_s": .1, "gaze": gaze}, observe=False)
+            assert result["steps_executed"] == 5
+            return np.degrees(s._gaze.velocity[1])
+
+        assert speed({**goal, "max_rate_deg_s": 20}) == pytest.approx(20)
+        assert speed(goal) == pytest.approx(60)
+        assert speed({**goal, "max_rate_deg_s": 360}) == pytest.approx(100)
+        assert speed({**goal, "max_rate_deg_s": 360}) == pytest.approx(120)
+        # A lower request preserves the braking ramp.
+        assert speed({**goal, "max_rate_deg_s": 30}) == pytest.approx(80)
+        path = s.save_episode(tmp_path / "rate")
+    assert replay_episode_headless(path)["max_qpos_diff"] == 0
+
+
 def test_short_gaze_exposures_never_shorten_a_body_move_or_execute_past_a_stop():
     with _session() as s:
         look = {"duration_s": .1, "gaze": {"yaw_deg": 15}}

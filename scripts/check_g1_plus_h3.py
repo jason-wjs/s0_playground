@@ -61,8 +61,6 @@ class H3Lab(LabProbe):
 
     def execute(self, command, observation_id):
         command = validate_public_command(command)
-        if {"frame", "max_rate_deg_s"}.intersection(command.get("gaze", {})):
-            raise ValueError("Only the shared gaze fields are supported by this probe")
         if command.get("observe_at"):
             command["pause_after_observe"] = True
         reply = super().execute(command, observation_id)

@@ -137,6 +137,7 @@ class GazeController:
 
     def __init__(self, max_vel_deg_s=120.0, max_acc_deg_s2=400.0):
         self.max_vel = math.radians(max_vel_deg_s)
+        self.requested_rate = math.inf
         self.max_acc = math.radians(max_acc_deg_s2)
         self.goal = np.zeros(2)
         self.position = np.zeros(2)
@@ -153,7 +154,7 @@ class GazeController:
         # Sum the discrete braking ramp v, v-dv, ... to stop exactly on goal.
         n = np.maximum(1, np.ceil((np.sqrt(1 + 8 * abs(delta) / (dv * dt)) - 1) / 2))
         speed = abs(delta) / (n * dt) + (n - 1) * dv / 2
-        desired = np.sign(delta) * np.minimum(self.max_vel, speed)
+        desired = np.sign(delta) * np.minimum(min(self.max_vel, self.requested_rate), speed)
         self.velocity += np.clip(desired - self.velocity, -dv, dv)
         self.position = np.clip(self.position + self.velocity * dt, _LO, _HI)
         return self.position

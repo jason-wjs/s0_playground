@@ -28,8 +28,10 @@ sys.path.insert(0, str(ROOT))
 def requests():
     target = [0.48, -0.16, 0.83]
     return (
-        ("neck", {"duration_s": 0.6, "gaze": {"yaw_deg": -25, "pitch_deg": 12}}),
-        ("point", {"duration_s": 0.7, "gaze": {"target_O": target, "stabilize": False}}),
+        ("neck", {"duration_s": 0.6, "gaze": {
+            "frame": "torso", "yaw_deg": -25, "pitch_deg": 12, "max_rate_deg_s": 120,
+        }}),
+        ("point", {"duration_s": 0.7, "gaze": {"frame": "O", "target_O": target, "stabilize": False}}),
         (
             "walk",
             {
