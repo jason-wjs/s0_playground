@@ -6,6 +6,7 @@ import subprocess
 import sys
 from copy import copy
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -176,6 +177,23 @@ def test_g1plus_flow_samples_are_mirrorable_and_disjoint():
         assert any("base_move" in cmd for cmd in commands)
         assert not any("object" in cmd for cmd in commands)
         assert builder.mirror_commands(builder.mirror_commands(commands)) == commands
+
+
+def test_g1plus_mirrored_deep_reach_keeps_depth_and_joint_speed(tmp_path):
+    args = SimpleNamespace(robot=ROBOT, family_set="v9_g1plus_depth", seed=460000, mirror_pairs=True,
+                           hand_profile="web_pocket", out_dir=tmp_path)
+    clips, _ = builder.build_one((args, 0, None))
+    assert len(clips) == 2
+    assert clips[0]["commands"] == builder.mirror_commands(clips[1]["commands"])
+    for row in clips:
+        with np.load(row["path"]) as data:
+            task = data["r_task_sparse5"][:, 0, :3]
+            bottom = task[:, 2].argmin()
+            assert task[bottom, 2] < .56
+            actual = data["root_pos"]
+            assert abs(actual[bottom, 2] - task[bottom, 2]) <= .016
+            assert np.linalg.norm(actual[:, :2] - task[:, :2], axis=1).max() <= .05
+            assert np.abs(np.diff(data["joint_pos"], axis=0)).max() * builder.FPS <= 8.
 
 
 @pytest.fixture(scope="module")
