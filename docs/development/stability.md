@@ -1,0 +1,29 @@
+# G1+ Sparse5 sequence stability
+
+Run on a compute host with the standard S0 environment. Keep one BLAS thread per worker and size the pool against the cgroup. Leave `outputs/deploy` unchanged.
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+export MUJOCO_GL=disabled
+policy=outputs/deploy/unitree_g1_plus_s2_v1/policy_s2.yaml
+limits=docs/development/stability_limits.json
+out=runs/stability
+python -m s0_dev.stability --policy "$policy" --split smoke --out "$out/parent" --workers 4 --limits "$limits" --traces
+python -m s0_dev.stability --policy "$candidate" --split smoke --out "$out/test" --workers 4 --limits "$limits"
+python -m s0_dev.stability_compare "$out/parent" "$out/test" --out "$out/comparison.json"
+```
+
+For tracker isolation run both policies with `--fixed "$out/parent/traces"` and fresh output directories. The tape includes the 25 settle ticks, post-governor preview windows, stage boundaries and original endpoints. Rejections, interrupted simulation and missing references count as failures. Missing inputs and evaluator exceptions invalidate a comparison. Keep operator-side traces private from the controller.
+
+## Protocol
+
+- [Dojo motion mapping](dojo_motion.csv) covers the motion semantics and lists omitted interactions. S1–S8 denote reach, walk/stop, crouch, turn, bimanual, height change, interruption and chain. S7 adds an unannounced stream pause to a carry motion. Transfer uses six named LocoManiLab sequences in `s0_dev/stability_cases.py`. No task object or reward enters the simulator.
+- Smoke has 32 requests. Dev, final and transfer have 256, 960 and 240. Each full geometry repeats with 0, right, left and both hands loaded. Vary heading ±20° and upper joints ±1° before warmup. The wrist load is uniform box inertia (150 × 80 × 45 mm) at each Dex3 grasp pocket, additional to the mounted hand. Core mass is 0.5 kg per loaded wrist. Diagnose larger loads with `--mass 1` or `--mass 1.5` on dev. Use `--neck sweep` for active-neck stress.
+- Precision-Mini B2 disables simulated XY feedback for every governor call. Each DSL request starts in its local ground frame. Freeze the requested endpoint at issue. S7 pauses halfway through a movement, holds for 1, 2 or 5 seconds, then resumes its original suffix. Exclude that mandated pause from the active duration ratio.
+- A sequence passes only when every stage meets 50 mm and 15° for active palms, 50 mm and 15° for the pelvis, 15° torso attitude, ≥90% progress and ≤110% of nominal duration. Score at the nominal tick or earlier completion. Progress measures horizontal projection, signed unwrapped turn or vertical travel for height changes ≥80 mm. Assess recovery at 1 s, 2 s and completion separately.
+- Check severe self-collision at 50 Hz (≥60 ms continuous or ≥2% total), torque saturation at 500 Hz (≥100 ms continuous), and loaded support slip (>30 mm). Estimate slip by integrating the load-weighted horizontal contact velocity above 20 N at 50 Hz, bridging gaps below 100 ms. Final body speed must settle within 1.5 s of a two-second hold and remain bounded.
+- [Frozen event limits](stability_limits.json) distinguish 50 Hz target jumps (rad), measured 500 Hz per-joint speed RMS (rad/s) above 8 Hz in worst 0.2 s and 1 s windows and 3–8 Hz over 1 s. Score stops over the last 0.2 s of each stage. Moving, stationary and interrupted stages have different tolerances. The neck contributes to velocity and saturation checks. Exclude the commanded scan from body settling. The thresholds are empirical simulation criteria, with no hardware safety guarantee.
+
+## Decision
+
+Use the same code, clock, gains, torque limits, case hashes and thresholds on both sides. Freeze the finalists before opening either final split. Compare equal-weight family SMCR with 10,000 paired bootstrap draws stratified by family, keeping the four loads together. Require a positive lower 95% bound. Below 70% baseline require +15 percentage points, from 70% to below 90% require +10 points or 40% fewer failures, and from 90% require 30% fewer failures. Keep transfer, stress and historical regressions separate. A statistical improvement alone cannot authorize a policy release.

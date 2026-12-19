@@ -1,0 +1,29 @@
+{
+  "schema": "s0.stability.events.v1",
+  "calibration": "T9 422c0f34 / T10 e380e8f4, B2 dev 320000–320707, 500 Hz plant, 50 Hz commands",
+  "thresholds": {
+    "jump_leg": 0.65,
+    "jump_waist": 0.18,
+    "jump_arm": 0.35,
+    "hf200_leg": 1.6,
+    "hf200_waist": 0.4,
+    "hf200_arm": 0.9,
+    "hf200_neck": 0.2,
+    "hf1s_leg": 0.85,
+    "hf1s_waist": 0.21,
+    "hf1s_arm": 0.46,
+    "hf1s_neck": 0.12,
+    "mid1s_leg": 1.5,
+    "mid1s_waist": 0.4,
+    "mid1s_arm": 0.6,
+    "mid1s_neck": 0.22,
+    "tail_palm_p2p_mm": 3,
+    "tail_palm_deg": 1.5,
+    "tail_joint_rad_s": 0.12,
+    "wrist_peak_mm": 180,
+    "stance_end_rad_s": 0.15,
+    "move_end_rad_s": 0.5,
+    "pause_end_rad_s": 0.35,
+    "pause_drift_mm": 150
+  }
+}
