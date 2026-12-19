@@ -1190,7 +1190,7 @@ class CompiledTrajectory:
 # ---------------------------------------------------------------------------
 
 
-def _retreat_rise(start: OnlineStartState, cmd: Sparse5Command) -> float:
+def _retreat_rise(start: OnlineStartState, cmd: Sparse5Command, carrying: bool) -> float:
     """How much of a short backward step coincides with straightening the torso."""
     move = cmd.base_move
     if (move.footsteps is not None or move.target_xy is None or abs(move.turn_deg) > 10.
@@ -1204,8 +1204,16 @@ def _retreat_rise(start: OnlineStartState, cmd: Sparse5Command) -> float:
     # Difference in sin(pitch) is independent of the initial heading.
     pitch = 2. * (w*qy - qx*qz)
     rise = pitch - max(0., math.sin(math.radians(cmd.torso_rpy_deg[1])))
-    return float(min_jerk((pitch - .09) / .12) * min_jerk((rise - .04) / .22)
-                 * min_jerk((1.35 - cmd.duration_s) / .55) * min_jerk(-x / .12))
+    lean = (min_jerk((pitch - .09) / .12) * min_jerk((rise - .04) / .22)
+            * min_jerk((1.35 - cmd.duration_s) / .55) * min_jerk(-x / .12))
+    # With a raised two-hand carry the knees can start deep even at a
+    # modest torso pitch. Use the requested vertical travel in that case.
+    if not carrying:
+        return float(lean)
+    dz = cmd.pelvis_z - start.sparse5_pos_O[0, 2]
+    depth = (min_jerk((dz - .05) / .04) * min_jerk((-x - .11) / .05)
+             * min_jerk((1.35 - cmd.duration_s) / .20) * min_jerk((rise - .01) / .05))
+    return float(max(lean, .75 * depth))
 
 
 def _plan_footsteps_O(
@@ -2336,11 +2344,21 @@ def compile_command(
 
     g1_plus_flow = g1_plus_flow and prof.name == "unitree_g1_plus"
     retreat_rise = 0.
+    carrying = False
     side_rate = 0.
     forward_time_s = 0.
     if cmd.base_move is not None:
         if g1_plus_flow:
-            retreat_rise = _retreat_rise(start, cmd)
+            # The raised closing step needs ankle speed headroom. Strict
+            # requests and lower limits keep the original transfer timing.
+            z = start.sparse5_pos_O[0, 2]
+            carrying = (
+                use_auto_slow and max_ankle_speed_mps >= 3.2 and max_base_speed_mps >= 1.4
+                and cmd.pelvis_z is not None and cmd.pelvis_z > z + .035
+                and not cmd.hands and not cmd.recover and cmd.arm_mode == "auto"
+                and start.sparse5_pos_O[2:4, 2].min() > z + .025
+            )
+            retreat_rise = _retreat_rise(start, cmd, carrying)
             move = cmd.base_move
             # Preserve strict timing, explicit feet and world-frame hand paths.
             if (use_auto_slow and cmd.duration_s is not None and move.footsteps is None
@@ -2372,13 +2390,15 @@ def compile_command(
             )
 
             def gait(duration, rise):
+                # Share one time scale with the preview, including after auto-slow.
+                release = float(min_jerk((1. - duration) / .2)) if carrying and rise else None
                 return synthesize_locomotion(
                     r_state, prof, nom, fps, steps, duration_s=duration,
                     swing_pitch_scale=.75 if g1_plus_flow and cmd.base_move.footsteps is None else 1.,
-                    retreat_rise=rise,
-                )
+                    retreat_rise=rise, carry_release=release,
+                ), release
 
-            base_chunk_nat = gait(cmd.duration_s, retreat_rise)
+            base_chunk_nat, carry_release = gait(cmd.duration_s, retreat_rise)
             base_nat_dur_s = (len(base_chunk_nat.sparse5_pos) - 1) / fps
 
     max_motion_dur = max_duration_s - cmd.wait_s
@@ -2443,8 +2463,8 @@ def compile_command(
                 )
             else:
                 # The compiler and the controller must use the same transfer timing.
-                retreat_rise = _retreat_rise(start, replace(cmd, duration_s=motion_dur_s))
-            base_chunk_nat = gait(motion_dur_s, retreat_rise)
+                retreat_rise = _retreat_rise(start, replace(cmd, duration_s=motion_dur_s), carrying)
+            base_chunk_nat, carry_release = gait(motion_dur_s, retreat_rise)
             minimum_s = base_chunk_nat.min_duration_s
         s5_pos_O, s5_quat_O, palm_pos_O, palm_quat_O, cmd_wrist_wps, arm_intents = _synthesize_motion_pass(
             start,
@@ -2631,6 +2651,8 @@ def compile_command(
 
     if retreat_rise and base_chunk_nat.mode != "shuffle":
         notes["retreat_rise"] = retreat_rise
+        if carry_release is not None:
+            notes["carry_release"] = carry_release
 
     return CompiledTrajectory(
         fps=fps,

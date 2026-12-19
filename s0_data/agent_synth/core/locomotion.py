@@ -49,7 +49,7 @@ def _support_guard(xy, feet, stance):
 
 def synthesize_locomotion(
     state, prof, nom, fps, steps, *, hold_after_s=0.0, duration_s=None, step_period_s=None, swing_scale=1.0,
-    swing_pitch_scale=1.0, retreat_rise=0.0,
+    swing_pitch_scale=1.0, retreat_rise=0.0, carry_release=None,
 ):
     """Sample a continuous center path through double-support foot midpoints.
 
@@ -102,10 +102,16 @@ def synthesize_locomotion(
     # Step coordinate 0..n, with swing centered on each half-integer.
     u = np.clip((times - start_hold) * n / (duration - start_hold - hold_after_s), 0.0, n)
     if retreat_rise:
-        # Give the support leg time to load as the torso rises. Preserve the
-        # exact end time and apply the same phase change to feet and pelvis.
+        # Load the support leg before rising. On a sub-second retreat, release
+        # most of this delay during transfer so the closing foot can brake.
         elapsed = u / n
-        u -= .56 * retreat_rise * elapsed * (1. - elapsed)
+        transfer = np.clip((elapsed - .18) / .65, 0., 1.)
+        release = .45 * (carry_release or 0.)
+        delay = retreat_rise * (.56 - release * min_jerk(transfer))
+        u -= delay * elapsed * (1. - elapsed)
+        # Differentiate the same phase for upper-body yaw compensation.
+        slope = retreat_rise * release * 30. * (transfer * (1. - transfer))**2 / .65
+        phase_rate = 1. + (slope * elapsed * (1. - elapsed) - delay * (1. - 2. * elapsed)) / n
     idx = np.minimum(u.astype(int), n - 1)
     tau = np.clip((u - idx - 0.5 * ds) / (1 - ds), 0.0, 1.0)
     side = sides[idx]
@@ -121,6 +127,10 @@ def synthesize_locomotion(
         lift = np.maximum(lift, 0.055 * (leg / 0.72))
     elif mode == "retreat":
         lift = np.maximum(lift, 0.060 * (leg / 0.72))
+        if carry_release is not None:
+            # The closing foot can scrape while the support knee extends.
+            depth = min_jerk((nom.z0 - state.pelvis_z - .04) / .05)
+            lift[-1] += .03 * min(1., 2. * retreat_rise) * depth
     height = lift[idx] * eval_swing_z_curve(prior, tau)
     pitch = swing_pitch_scale * eval_swing_pitch_curve(prior, tau) * np.minimum(0.55, lengths[idx] / leg)
     # Avoid pointing the toe through the support plane on low-clearance swings.
@@ -193,7 +203,7 @@ def synthesize_locomotion(
     scale = {"shuffle": 0.12, "turn": 0.32, "retreat": -0.55, "walk": 1.0}[mode]
     turn_rate *= n / (duration - start_hold - hold_after_s)
     if retreat_rise:
-        turn_rate *= (1. - .56 * retreat_rise * (1. - 2. * elapsed) / n)[:, None]
+        turn_rate *= phase_rate[:, None]
     arm_x, arm_z, arm_pitch, counter = eval_upper_body_walk(
         prior, phase, env, prof.arm_reach_m, turn_rate[:, 2]
     )

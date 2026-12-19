@@ -338,6 +338,24 @@ def test_paired_reach_pitch_uses_the_reference_and_leaves_the_feet_level(session
         p.begin({"wait_s": 1.})
         held = p.condition(window, joints, attitude, idle=True)
         np.testing.assert_allclose(held[:, 1:4, 3:], expected, atol=1.e-6)
+        # During the retreat, low carried wrists must not keep the knees bent.
+        # Keep the palms level and retain the correction across a pure wait.
+        back = {"pelvis_z": .76, "base_move": {"target_xy": [-.2, 0.]}}
+        p.begin(back, retreat_rise=.75, carry_release=1.)
+        assert p.foot_gain == pytest.approx(.72)
+        rise = window.copy()
+        rise[:, 2:4, 2] = .76
+        p.condition(rise, joints, attitude, idle=False)
+        rise[:, 0, 2] = .76
+        for _ in range(80):
+            raised = p.condition(rise, joints, attitude, idle=False)
+        np.testing.assert_allclose(raised[:, 2:4, 3:], rise[:, 2:4, 3:], atol=1.e-6)
+        np.testing.assert_allclose(raised[:, 2:4, 2], .778, atol=1.e-5)
+        p.begin({"wait_s": .5})
+        np.testing.assert_allclose(p.condition(rise, joints, attitude, idle=True), raised, atol=1.e-5)
+        p.begin(cmd)
+        p.begin(dict(back, hands=hands), retreat_rise=.75)
+        assert p.rise_z is None and p.rise_bias == 0. and p.foot_gain == .42
         tilted = {"waypoints": [{"pos": [.36, .2, .82], "orientation": "down"}]}
         for other in (dict(cmd, hands={"left": hands["left"]}), dict(cmd, hands=dict(hands, left=tilted)),
                       dict(cmd, ankles={"right": [{"pos": [.04, -.12, .08]}]})):
@@ -627,6 +645,26 @@ def test_rising_retreat_respects_goals_and_explicit_steps(session):
     assert "retreat_rise" not in ref.notes
     np.testing.assert_allclose(motion.sparse5_pos_W[[0, -1]], ref.sparse5_pos_W[[0, -1]], atol=1.e-6)
     assert "retreat_rise" not in compile_command(upright, cmd, g1_plus_flow=True).notes
+    shallow_lean = compile_command(upright, {"pelvis_z": .64, "torso_rpy_deg": [0, 11, 0], "duration_s": 1.5})
+    crouch = OnlineStartState.from_world(
+        upright.robot, shallow_lean.sparse5_pos_W[-1], shallow_lean.sparse5_quat_W[-1], hand_spec=session.hand_spec
+    )
+    crouch.sparse5_pos_O[2:4, 2] = .80
+    crouch.sparse5_pos_W, crouch.sparse5_quat_W = crouch.obs_frame.O_to_world_pose(
+        crouch.sparse5_pos_O, crouch.sparse5_quat_O
+    )
+    carry = dict(cmd, duration_s=1.1)
+    retreat = compile_command(crouch, carry, g1_plus_flow=True)
+    assert retreat.notes["retreat_rise"] == pytest.approx(.75)
+    assert retreat.notes["carry_release"] == 0.
+    assert retreat.notes["num_footsteps"] == 2
+    quick = compile_command(crouch, dict(carry, duration_s=.8), g1_plus_flow=True)
+    assert quick.notes["carry_release"] == pytest.approx(1.)
+    strict = compile_command(crouch, carry, g1_plus_flow=True, auto_slow=False)
+    limited = compile_command(crouch, carry, g1_plus_flow=True, max_ankle_speed_mps=2.5)
+    assert strict.notes.get("retreat_rise", 0.) < .5
+    assert "carry_release" not in strict.notes and "carry_release" not in limited.notes
+    np.testing.assert_array_equal(limited.sparse5_pos_O, strict.sparse5_pos_O)
     lean_back = dict(cmd, torso_rpy_deg=[0, -12, 0])
     assert "retreat_rise" not in compile_command(upright, lean_back, g1_plus_flow=True).notes
     for move in ({"target_xy": [-.18, -.05]}, {"target_xy": [-.18, 0.], "turn_deg": -9.}):

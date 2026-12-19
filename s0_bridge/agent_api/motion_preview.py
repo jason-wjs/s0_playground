@@ -113,7 +113,7 @@ class G1PlusPreview:
         self.reach_pitch = 0.
         self.begin({})
 
-    def begin(self, command, *, retreat_rise=0., yaw=0.):
+    def begin(self, command, *, retreat_rise=0., carry_release=None, yaw=0.):
         self.landing = None
         self.start_xy = None
         self.move = command.get("base_move") or {}
@@ -132,8 +132,16 @@ class G1PlusPreview:
             self.balance.fill(0.)
             self.stance.fill(0.)
         self.balance_goal = self.balance.copy()
+        # Only an implicit two-hand carry may follow a paired crouch this way.
+        # A pure wait keeps the compensation reached by the preceding command.
+        self.rise_z = None
+        self.foot_gain = .42
         if step or self.stationary or self.previous is None:
             hands = command.get("hands") or {}
+            self.rise_bias = 0.
+            if carry_release is not None and self.paired_reach:
+                self.rise_z = z
+                self.foot_gain += .30 * carry_release
             self.paired_reach = (
                 self.stationary and z is not None and z < .74 and len(hands) == 2
                 and all(_inward_reach(h) for h in hands.values())
@@ -169,9 +177,11 @@ class G1PlusPreview:
         ramp = u*u*(3. - 2.*u)
         lead = np.empty(window.shape[:2])
         transfer = .22 * min(1., stagger) * (1. - np.exp(-ticks / 3.))
-        lead[:, :4] = (progress * ramp - progress[0] * ramp[0] - transfer)[:, None]
-        lead[:, 4:] = np.maximum(swing, 0.) * ramp[:, None]
-        amount = np.clip(lead * (.42 * self.retreat_rise), -self.lead_limit, self.lead_limit)
+        lead[:, :4] = (progress * ramp - progress[0] * ramp[0] - transfer)[:, None] * (.42 * self.retreat_rise)
+        # On a paired carry the torso is still straightening. Advance the
+        # swinging foot a little further, keeping the planted foot fixed.
+        lead[:, 4:] = np.maximum(swing, 0.) * ramp[:, None] * (self.foot_gain * self.retreat_rise)
+        amount = np.clip(lead, -self.lead_limit, self.lead_limit)
         result[:, :, :2] += amount[..., None] * self.retreat_xy
         self.retreat_tick += 1
 
@@ -243,6 +253,14 @@ class G1PlusPreview:
             # The local origin belongs to the incoming command, before smoothing.
             self.start_xy = window[0, 0, :2].copy()
             self.start_odometry = position[:2].copy()
+            if self.rise_z is not None:
+                # With both wrists held at a fixed height, the tracker can keep
+                # the knees bent as the requested pelvis rises up to the hands.
+                z = window[0, 0, 2]
+                wrists = window[0, 2:4, 2]
+                rise = np.clip((self.rise_z - z - .035) / .045, 0., 1.)
+                low = np.clip((self.rise_z + .085 - wrists.mean()) / .065, 0., 1.)
+                self.rise_bias = rise * low
             if self.low is None:  # An omitted height keeps the current pose, including a crouch.
                 self.low = window[0, 0, 2] < .70
             # Repeated reaches re-anchor the next command at the measured
@@ -298,7 +316,11 @@ class G1PlusPreview:
         correction = 0. if self.move else self.stance
         landed = (self.idle_step >= len(self.landing) if self.landing is not None
                   else self.move.get("target_xy") is not None)
-        if idle and self.move and landed:
+        # During a rising retreat the requested wait can already be part of
+        # the active stream. Begin settling once the complete preview is still.
+        at_rest = (self.retreat_rise and self.retreat_tick
+                   and np.ptp(window[:, :, :3], axis=0).max() < 1.e-4)
+        if (idle or at_rest) and self.move and landed:
             feet = self.odom.fk.xpos[self.odom.feet, :2]
             delta = feet - (window[0, 4:, :2] - window[0, 0, :2])
             delta -= delta.mean(axis=0)
@@ -316,10 +338,16 @@ class G1PlusPreview:
                 target = np.clip((2.5 + 5.5 * raised) * (z - position[2]), -.045 * (1 + raised), .045)
             self.height += np.clip(.14 * (target - self.height), -.0024, .0024)
             pitch = raised * np.clip((.75 - z) / .08, 0., 1.) if raised else 0.
+            if self.rise_bias:
+                pitch = -self.rise_bias * np.clip((window[-1, 0, 2] - .66) / .08, 0., 1.)
             self.reach_pitch += np.clip(.28 * (pitch - self.reach_pitch), -.044, .044)
-        if self.reach_pitch > 1.e-5:
+        if abs(self.reach_pitch) > 1.e-5:
             half = np.deg2rad(-3. * self.reach_pitch)
-            result[:, 1:4, 3:] = quat_mul(result[:, 1:4, 3:], [np.cos(half), 0., np.sin(half), 0.])
+            # Counter lean on the rise without rotating the carried palms.
+            upper = 4 if self.reach_pitch > 0. else 2
+            result[:, 1:upper, 3:] = quat_mul(result[:, 1:upper, 3:], [np.cos(half), 0., np.sin(half), 0.])
+            if self.reach_pitch < 0.:
+                result[:, 2:4, 2] -= .018 * self.reach_pitch
         result[:, 4:, :2] += self.stance
         z = window[:, 0, 2]
         dz = np.clip(self.height, min(0., .542 - z.min()), max(0., .838 - z.max()))
