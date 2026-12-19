@@ -16,7 +16,7 @@ from pathlib import Path
 from experiments.frontier import play
 from hrd.g1plus import session as native
 from hrd.verify import obs_audit
-from hrd.verify.isolation import validate_public_command
+from hrd.verify.isolation import IsolationError, validate_public_command
 
 from harness.broker import PROVENANCE_PUBLIC_MCP
 from scripts.check_g1_plus_interface import ROOT, _gap, _sha, requests
@@ -60,7 +60,11 @@ class H3Lab(LabProbe):
         return obs
 
     def execute(self, command, observation_id):
-        command = validate_public_command(command)
+        try:
+            command = validate_public_command(command)
+        except IsolationError:
+            return {"status": "rejected", "reason": "INVALID_SCHEMA",
+                    "message": "Check the H3 command, gaze frame and target range before retrying."}
         if command.get("observe_at"):
             command["pause_after_observe"] = True
         reply = super().execute(command, observation_id)
