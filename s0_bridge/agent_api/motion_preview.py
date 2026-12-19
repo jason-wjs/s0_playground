@@ -111,6 +111,7 @@ class G1PlusPreview:
         self.balance = np.zeros(2)
         self.height = 0.
         self.reach_pitch = 0.
+        self.wrist_pitch = 0.
         self.begin({})
 
     def begin(self, command, *, retreat_rise=0., carry_release=None, side_carry=False, yaw=0.):
@@ -260,7 +261,20 @@ class G1PlusPreview:
             prev = self.previous[1:]
             if not np.array_equal(prev, window[:-1]):
                 window = window.copy()
-                _blend(prev, window[:-1], self.weights)
+                weights = self.weights
+                if (self.rise_z is not None and self.retreat_rise and self.retreat_tick < 2
+                        and self.height < -.05 and not idle):
+                    # The new command starts at the measured pelvis. When it
+                    # is well above the compensated crouch, ease the body
+                    # through that gap without delaying the hands or feet.
+                    prior_z = max(.542, self.previous[0, 0, 2] + self.height)
+                    u = np.clip((window[0, 0, 2] - prior_z - .08) / .02, 0., 1.)
+                    if u > 0.:
+                        gain = 1. - .58 * u * u * (3. - 2. * u)
+                        weights = np.broadcast_to(weights, prev.shape[:2] + (1,)).copy()
+                        weights[:, :2] *= gain
+                        _blend(prev[-1:, :2], window[-1:, :2], gain)
+                _blend(prev, window[:-1], weights)
         self.previous = window.copy()
         return window
 
@@ -363,14 +377,22 @@ class G1PlusPreview:
             pitch = raised * np.clip((.75 - z) / .08, 0., 1.) if raised else 0.
             if self.rise_bias:
                 pitch = -self.rise_bias * np.clip((window[-1, 0, 2] - .66) / .08, 0., 1.)
+            # High palms need more wrist pitch, without further torso lean.
+            wrist = pitch
+            if pitch > 0.:
+                u = np.clip((window[0, 2:4, 2].min() - z - .18) / .06, 0., 1.)
+                wrist *= 1. + .5 * u * u * (3. - 2. * u)
+            self.wrist_pitch = max(0., self.wrist_pitch + np.clip(.28 * (wrist - self.wrist_pitch), -.044, .044))
             self.reach_pitch += np.clip(.28 * (pitch - self.reach_pitch), -.044, .044)
         if abs(self.reach_pitch) > 1.e-5:
             half = np.deg2rad(-3. * self.reach_pitch)
             # Counter lean on the rise without rotating the carried palms.
-            upper = 4 if self.reach_pitch > 0. else 2
-            result[:, 1:upper, 3:] = quat_mul(result[:, 1:upper, 3:], [np.cos(half), 0., np.sin(half), 0.])
+            result[:, 1, 3:] = quat_mul(result[:, 1, 3:], [np.cos(half), 0., np.sin(half), 0.])
             if self.reach_pitch < 0.:
                 result[:, 2:4, 2] -= .018 * self.reach_pitch
+        if self.wrist_pitch > 1.e-5:
+            half = np.deg2rad(-3. * self.wrist_pitch)
+            result[:, 2:4, 3:] = quat_mul(result[:, 2:4, 3:], [np.cos(half), 0., np.sin(half), 0.])
         result[:, 4:, :2] += self.stance
         z = window[:, 0, 2]
         dz = np.clip(self.height, min(0., .542 - z.min()), max(0., .838 - z.max()))

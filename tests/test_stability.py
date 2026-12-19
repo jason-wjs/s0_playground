@@ -366,7 +366,47 @@ def test_paired_reach_pitch_uses_the_reference_and_leaves_the_feet_level(session
         window[:, 2, 2] = .45
         bypass = p.condition(window, joints, attitude, idle=False)
         np.testing.assert_array_equal(bypass[:, :, 3:], initial[:, :, 3:])
+        p.reset()
+        p.begin(cmd)
+        window[:, 2:4, 2] = .90
+        for _ in range(80):
+            before = p.wrist_pitch
+            high = p.condition(window, joints, attitude, idle=False)
+            assert abs(p.wrist_pitch - before) <= .044 + 1.e-9
+        np.testing.assert_allclose(high[:, 1, 3:], expected[:, 0], atol=1.e-6)
+        half = np.deg2rad(-4.5)
+        wrist = quat_mul(window[:, 2:4, 3:], [np.cos(half), 0., np.sin(half), 0.])
+        np.testing.assert_allclose(high[:, 2:4, 3:], wrist, atol=1.e-6)
+        p.reset()
+        assert p.wrist_pitch == 0.
     session._call(probe)
+
+
+def test_rising_carry_eases_only_the_body_across_a_large_crouch_gap():
+    from s0_bridge.agent_api.motion_preview import G1PlusPreview
+
+    p = G1PlusPreview(None, None, None, odometry=False)
+    prev = np.zeros((11, 6, 7))
+    prev[..., 3] = 1.
+    prev[:, :2, 2] = .64
+    window = prev.copy()
+    window[:, :, 0] = -.05
+    window[:, :2, 2] += .03
+    p.begin({"pelvis_z": .64, "hands": {s: {"waypoints": [{"orientation": "inward"}]}
+                                         for s in ("left", "right")}})
+    p.previous = prev.copy()
+    p.begin({"pelvis_z": .76, "base_move": {"target_xy": [-.15, 0.]}}, retreat_rise=.8, carry_release=1.)
+    p.height = -.09
+    eased = p._splice(window, False)
+    p.previous = prev.copy()
+    p.retreat_tick = 2
+    normal = p._splice(window, False)
+    np.testing.assert_array_equal(eased[:, 2:], normal[:, 2:])
+    np.testing.assert_allclose(eased[:, :2, 0], .42 * normal[:, :2, 0])
+    np.testing.assert_array_equal(window[-1], normal[-1])
+    p.previous = prev.copy()
+    p.retreat_tick, p.height = 0, -.04
+    np.testing.assert_array_equal(p._splice(window, False), normal)
 
 
 def test_idle_walk_settles_stance_without_overriding_explicit_feet(session):
@@ -729,6 +769,20 @@ def test_rising_retreat_respects_goals_and_explicit_steps(session):
     assert retreat.notes["num_footsteps"] == 2
     quick = compile_command(crouch, dict(carry, duration_s=.8), g1_plus_flow=True)
     assert quick.notes["carry_release"] == pytest.approx(1.)
+    short = dict(carry, duration_s=.9, base_move={"target_xy": [-.12, 0.]})
+    lifted = compile_command(crouch, short, g1_plus_flow=True)
+    original = compile_command(crouch, short)
+    assert lifted.notes["carry_release"] == pytest.approx(.5)
+    assert lifted.notes["max_ankle_speed_mps"] <= 3.201
+    assert np.ptp(lifted.sparse5_pos_O[:, 4:, 2], axis=0).min() > .05
+    np.testing.assert_allclose(lifted.sparse5_pos_O[[0, -1]], original.sparse5_pos_O[[0, -1]], atol=1.e-6)
+    assert not lifted.notes["stretched"]
+    fast = compile_command(crouch, dict(short, duration_s=.52), g1_plus_flow=True)
+    assert fast.notes["stretched"] and fast.notes["motion_duration_s"] >= .68
+    assert fast.notes["max_ankle_speed_mps"] <= 3.201
+    np.testing.assert_allclose(fast.sparse5_pos_O[-1], lifted.sparse5_pos_O[-1], atol=1.e-6)
+    tiny = dict(short, base_move={"target_xy": [-.09, 0.]})
+    assert "carry_release" not in compile_command(crouch, tiny, g1_plus_flow=True).notes
     strict = compile_command(crouch, carry, g1_plus_flow=True, auto_slow=False)
     limited = compile_command(crouch, carry, g1_plus_flow=True, max_ankle_speed_mps=2.5)
     assert strict.notes.get("retreat_rise", 0.) < .5

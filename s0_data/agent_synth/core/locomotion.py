@@ -75,6 +75,9 @@ def synthesize_locomotion(
     turn = path[-1, 2] - state.yaw
     if abs(turn) > 0.2 and math.hypot(dx, dy) < 0.35 * leg * abs(turn):
         mode = "turn"
+    elif carry_release is not None and dx < -.11 and dx < -abs(dy):
+        # A short rising carry still needs swing clearance while the support knee extends.
+        mode = "retreat"
     elif lengths.max() <= 0.14:
         mode = "shuffle"
         retreat_rise = 0.  # Keep the minimum transfer time and phase of a short shuffle.
@@ -226,7 +229,8 @@ def synthesize_locomotion(
     # when the wrist pitches down and the palm sweeps behind the hip.
     for idx, hand in enumerate(("left", "right"), 2):
         clear_free_wrist(prof, hand, pos[:, 0], yaw, pos[:, idx], quat[:, idx], env)
-    minimum = 0.0
+    # An automatic rising carry needs time to transfer onto each foot.
+    minimum = n * .34 if mode == "retreat" and carry_release is not None else 0.
     if mode == "shuffle":
         # Below the shortest fitted stride, taper the transfer time for micro adjustments.
         short_stride = prior["gait"]["step_len_norm_min"] * leg
