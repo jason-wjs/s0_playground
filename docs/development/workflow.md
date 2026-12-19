@@ -45,6 +45,41 @@ This diagnostic cannot establish task success, reconstruct contacts or qualify a
   A frequency alone cannot establish oscillation. Exit 0 means completed, 1 means interrupted or rejected,
   and 2 indicates a CLI or input error. The formal B-Hold gates remain separate.
 
+## Check a G1+ RGB-D exposure
+
+The single-client development session below renders a snapshot on a worker while the
+50 Hz owner keeps stepping. Only the caller waits for pixels. The regular Web session
+still renders synchronously. Run from the checkout with the G1+ YAML and ONNX side by side.
+
+```python
+from pathlib import Path
+from s0_dev.live_capture import LiveCaptureSession
+from s0_dev.palm_feedback import palm_deltas_mm
+
+with LiveCaptureSession(
+    robot="unitree_g1_plus", hand_id="dex3_1", scene="g1p_close_floor_pick", seed=414,
+    policy_yaml=Path("outputs/deploy/unitree_g1_plus_s2_v1/policy_s2.yaml"),
+    feedback_mode="b2", neck_mode="neutral_pd", gaze_capability="stabilize",
+    pd_source="robot", effort_source="robot", paused=True,
+) as bench:
+    bench.observe()  # Prepare the camera before starting the clock.
+    bench.set_paused(False)
+    view = bench.observe()
+    hit = bench.perceive([{"x": 500, "y": 500}], view["observation_id"])
+    print(view["exposure_sim_step"], palm_deltas_mm(view, hit))
+```
+
+The example samples the image center. Each result is a visible surface point minus
+the measured grasp pocket in that exposure's frame O, in millimeters. Missing depth
+produces `None`. A surface sample alone cannot establish object center or grasp success.
+Use inputs from the same session and reset. IDs can repeat across resets. The helper
+is for local analysis and leaves all five MCP methods unchanged.
+
+Use numeric waypoints and observe at command boundaries. This session rejects mid-command
+captures and measurement references. Log the exposure tick separately from receipt time.
+Compare live and paused rollouts on separate matched seeds, with calls, wall time and
+failed attempts included in the cost of each qualified trajectory.
+
 ## Freeze the question
 
 Start from [A3](examples/a3_s2_v4_job.yaml) or [H2](examples/h2_s2_v4_job.yaml). Copy it locally and replace example paths and proposed thresholds before approval. Run from the repository root. Job paths resolve from the working directory, clip paths from the manifest directory or its `data_root`. Supply the actual parent YAML and matching ONNX. Training from weights also needs a trusted `.pt`.
