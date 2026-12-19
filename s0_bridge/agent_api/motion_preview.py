@@ -96,6 +96,7 @@ class G1PlusPreview:
             self.odom.reset()
         self.previous = self.landing = None
         self.velocity = np.zeros(2)
+        self.stance = np.zeros((2, 2))
         self.height = 0.
         self.begin({})
 
@@ -104,8 +105,7 @@ class G1PlusPreview:
         self.start_xy = None
         self.move = command.get("base_move") or {}
         z = command.get("pelvis_z")
-        self.low = z is not None and z < .70
-
+        self.low = None if z is None else z < .70
 
     def _pause(self, window):
         if self.landing is not None and self.resume_step:
@@ -119,7 +119,8 @@ class G1PlusPreview:
             floor = plan[-1, 4:, 2].min()
             moving = plan[:, 4:, 2].max(axis=0) > floor + .008
             ramp = np.linspace(0., 1., len(plan)) ** 2
-            plan[:, 4:, 2] -= ramp[:, None] * (plan[-1, 4:, 2] - floor)
+            # The preview may include future liftoff while both feet are still planted.
+            plan[:, 4:, 2] = np.maximum(floor, plan[:, 4:, 2] - ramp[:, None] * (plan[-1, 4:, 2] - floor))
             for foot in (4, 5):
                 if not moving[foot - 4]:
                     continue
@@ -173,6 +174,10 @@ class G1PlusPreview:
             # The local origin belongs to the incoming command, before smoothing.
             self.start_xy = window[0, 0, :2].copy()
             self.start_odometry = position[:2].copy()
+            if self.low is None:  # An omitted height keeps the current pose, including a crouch.
+                self.low = window[0, 0, 2] < .70
+        # _splice may consume a one-frame suffix and clear landing immediately.
+        resuming = not idle and self.landing is not None and self.resume_step == 0
         window = self._splice(window, idle)
 
         velocity = np.zeros(2)
@@ -197,8 +202,21 @@ class G1PlusPreview:
         # preview for splicing so a closed-loop correction never feeds itself.
         result = window.copy()
         result[1:, :, :2] += self.future_s * self.velocity
-        target = np.clip(2.5 * (window[0, 0, 2] - position[2]), -.045, .045) if self.low else 0.
-        self.height += np.clip(.14 * (target - self.height), -.0024, .0024)
+        # Once the preview is consumed, a persistent error in the separation of
+        # the planted feet can make the knees oscillate. Match the measured
+        # separation gradually without moving the stance midpoint or the goal.
+        correction = 0.
+        if idle and self.move and self.landing is not None and self.idle_step >= len(self.landing):
+            feet = self.odom.fk.xpos[self.odom.feet, :2]
+            delta = feet - (window[0, 4:, :2] - window[0, 0, :2])
+            delta -= delta.mean(axis=0)
+            correction = .85 * np.clip(delta, -.05, .05)
+        # Do not change either correction on the first resumed sample.
+        if not resuming:
+            self.stance += np.clip(.12 * (correction - self.stance), -.002, .002)
+            target = np.clip(2.5 * (window[0, 0, 2] - position[2]), -.045, .045) if self.low else 0.
+            self.height += np.clip(.14 * (target - self.height), -.0024, .0024)
+        result[:, 4:, :2] += self.stance
         z = window[:, 0, 2]
         dz = np.clip(self.height, min(0., .542 - z.min()), max(0., .838 - z.max()))
         result[:, :2, 2] += dz

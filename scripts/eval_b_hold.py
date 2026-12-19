@@ -103,13 +103,13 @@ def scenarios(mode="fast"):
     return cases
 
 
-def benchmark_online_latency(robot="unitree_g1", n=1000, enable_com_balance=False):
+def benchmark_online_latency(robot="unitree_g1", n=1000, enable_com_balance=False, *, reference_mode="baseline"):
     """Time compilation alone. Alternate deterministic variations of all seven command families."""
     if n < 1:
         raise ValueError("n must be positive")
     offset = [0.115, -0.047, 0] if robot == "unitree_g1_plus" else [0.11, -0.01, 0]
     start = OnlineStartState.from_nominal(robot, hand_spec={"palm_offset_m": offset})
-    compiler = OnlineSparse5Compiler(enable_com_balance=enable_com_balance)
+    compiler = OnlineSparse5Compiler(enable_com_balance=enable_com_balance, g1_plus_flow=reference_mode != "baseline")
     commands = []
     wide = scenarios()[2].motion
     for i in range(20 + n):
@@ -332,7 +332,8 @@ def _worst(rows):
 
 
 def run_b_hold(policy_yaml, *, robot="unitree_g1", mode="fast", online_com_guard=False, skip_latency=False,
-               pd_source="policy", effort_source="policy", neck_mode="neutral_pd", allow_cross_robot=False):
+               pd_source="policy", effort_source="policy", neck_mode="neutral_pd", allow_cross_robot=False,
+               reference_mode="baseline"):
     policy_yaml = Path(policy_yaml).expanduser().resolve(strict=True)
     cases = scenarios(mode)
     seeds = range(3 if mode == "full" else 1)
@@ -343,6 +344,7 @@ def run_b_hold(policy_yaml, *, robot="unitree_g1", mode="fast", online_com_guard
         "policy_yaml": str(policy_yaml),
         "robot": robot,
         "mode": mode,
+        "reference_mode": reference_mode,
         "online_com_guard": online_com_guard,
         "cases": [],
         "worst_across_seeds": [],
@@ -352,7 +354,7 @@ def run_b_hold(policy_yaml, *, robot="unitree_g1", mode="fast", online_com_guard
         hand = "none" if condition == "none" else "dex3_1"
         with WebSimSession(robot=robot, policy_yaml=policy_yaml, hand_id=hand, paused=True,
                            pd_source=pd_source, effort_source=effort_source, neck_mode=neck_mode,
-                           allow_cross_robot=allow_cross_robot) as session:
+                           allow_cross_robot=allow_cross_robot, reference_mode=reference_mode) as session:
             report.update(session.body.metadata())
             if report.setdefault("policy_sha256", session.tracker_sha256) != session.tracker_sha256:
                 raise RuntimeError("Tracker changed during benchmark")
@@ -370,7 +372,9 @@ def run_b_hold(policy_yaml, *, robot="unitree_g1", mode="fast", online_com_guard
                     )
                 report["cases"].extend(rows)
                 report["worst_across_seeds"].append(_worst(rows))
-    latency = None if skip_latency else benchmark_online_latency(robot, enable_com_balance=online_com_guard)
+    latency = None if skip_latency else benchmark_online_latency(
+        robot, enable_com_balance=online_com_guard, reference_mode=reference_mode
+    )
     report["latency"] = latency
     report["latency_skipped"] = bool(skip_latency)
     report["passed_count"] = sum(r["passed"] for r in report["cases"])
@@ -387,6 +391,7 @@ def main(argv=None):
     parser.add_argument("--mode", choices=("fast", "full"), default="fast")
     add_control_args(parser)
     parser.add_argument("--robot", choices=("unitree_g1", "unitree_g1_plus"), default="unitree_g1")
+    parser.add_argument("--reference", dest="reference_mode", choices=("baseline", "flow", "flow_odom"), default="baseline")
     parser.add_argument("--online-com-guard", action="store_true")
     parser.add_argument(
         "--skip-latency",

@@ -7,8 +7,8 @@ import mujoco as mj
 import numpy as np
 import pytest
 
-from s0_dev.precision_v2 import _session
-from s0_dev.stability import _episode, _payload
+from s0_dev.precision_v2 import _session, run_precision
+from s0_dev.stability import _episode, _payload, _prefix_ticks
 from s0_dev.stability_cases import FAMILIES, TRANSFER, build_manifest
 from s0_dev.stability_metrics import (
     dynamics, failures, load_limits, phase_metrics, slip_mm, tail_metrics,
@@ -16,6 +16,12 @@ from s0_dev.stability_metrics import (
 
 ROOT = Path(__file__).resolve().parents[1]
 LIMITS = load_limits(ROOT / "docs/development/stability_limits.json")
+
+
+def test_precision_does_not_label_flow_as_simulator_xy_feedback():
+    for feedback, diagnose in (("b0", False), ("b2", True)):
+        with pytest.raises(ValueError, match="B2"):
+            run_precision(__file__, reference_mode="flow_odom", feedback=feedback, diagnose_m1=diagnose)
 
 
 def test_geometry_pairing_and_no_shared_mutation():
@@ -31,6 +37,14 @@ def test_geometry_pairing_and_no_shared_mutation():
             assert {r["load"] for r in group} == set(range(4))
             assert group[0]["stages"] == group[1]["stages"]
             assert group[0]["stages"][0] is not group[1]["stages"][0]
+    onset = build_manifest("onset")
+    assert len(onset) == len({r["case_id"] for r in onset}) == 256
+    assert seeds.isdisjoint(r["seed"] for r in onset)
+    trial = [r["stages"][0] for r in onset if r["seed"] == onset[0]["seed"]]
+    assert len(trial) == 16 and all(t["command"] == trial[0]["command"] for t in trial)
+    assert [t["pause_pct"] for t in trial[::4]] == [15, 35, 65, 85]
+    assert _prefix_ticks(trial[0], 120) == round(50 * trial[0]["command"]["duration_s"] * .15)
+    assert _prefix_ticks({}, 121) == 60
 
 
 def test_duration_progress_and_invalid_thresholds(tmp_path):
@@ -165,6 +179,10 @@ def test_paired_interval_resamples_whole_geometry_and_checks_identity():
     assert not meaningful(.9, .029, .01)["supported"]
     with pytest.raises(ValueError, match="Unpaired"):
         paired(a, b[::-1])
+    onset = [{**c, "case_sha256": c["case_id"], "failed": ["rejected"]} for c in build_manifest("onset")]
+    ok = [{**c, "failed": [] if c["load"] == 0 else ["rejected"]} for c in onset]
+    diff = paired(onset, ok)
+    assert diff["geometries"] == 16 and diff["ci95"] == [.25, .25]
 
 
 def test_invalid_gain_and_fixed_tapes_after_early_exit(monkeypatch):
@@ -178,6 +196,10 @@ def test_invalid_gain_and_fixed_tapes_after_early_exit(monkeypatch):
     result = sc.compare("parent", "candidate")
     assert result["paired"]["ci95"][0] == 1.
     assert not result["valid"] and not result["gain"]["supported"]
+    stats = sc.summarize([a, b, dict(b, failed=["base"]), dict(b, failed=["jump_leg"]),
+                          dict(b, failed=["reach", "slip"])])
+    assert stats["completed"] == 4 and stats["passed"] == 1
+    assert stats["dynamics_passed"] == stats["motion_passed"] == 2
     a.update(status="fell", failed=["fell"], reference_sha256="truncated")
     with pytest.raises(ValueError, match="fixed inputs"):
         sc.compare("parent", "candidate")
@@ -204,9 +226,20 @@ def test_flow_landing_uses_received_preview_and_reset_clears_corrections(session
         np.testing.assert_array_equal(poses, initial)
         assert out[0, 4, 2] == pytest.approx(out[0, 5, 2])
         assert poses[0, 4, 0] < out[0, 4, 0] <= poses[-1, 4, 0]
+        # During a pause, correct the distance between the planted feet without
+        # translating the stance or feeding the correction back into the landing.
+        assert np.linalg.norm(controller.stance) > .001
+        np.testing.assert_allclose(controller.stance.sum(axis=0), 0., atol=1.e-7)
+        np.testing.assert_allclose(out[0, 4:, :2].mean(axis=0), controller.previous[0, 4:, :2].mean(axis=0), atol=1.e-6)
         np.testing.assert_allclose(np.linalg.norm(out[..., 3:], axis=-1), 1., atol=1e-6)
-        suffix = controller.condition(poses, joints, attitude, idle=False)
+        # Only one unpadded frame is left. Splicing consumes the suffix on
+        # this tick, but must not decay stance before the next one.
+        short = poses.copy()
+        short[1:] = short[-1]
+        suffix = controller.condition(short, joints, attitude, idle=False)
         np.testing.assert_allclose(suffix[0], out[0], atol=1.e-6)
+        assert controller.landing is None
+        np.testing.assert_allclose(controller.previous[-1], short[-1], rtol=0, atol=1.e-12)
         controller.begin({"recover": True})
         assert controller.landing is None
         incoming = initial.copy()
@@ -218,10 +251,33 @@ def test_flow_landing_uses_received_preview_and_reset_clears_corrections(session
         for _ in range(50):
             controller.condition(hold, joints, attitude, idle=True)
         assert np.linalg.norm(controller.velocity) < .0002
+        hold[:, 0, 2] = .58
+        controller.begin({"wait_s": .5})
+        controller.condition(hold, joints, attitude, idle=False)
+        assert controller.low
         controller.reset()
         assert controller.previous is None and controller.odom.previous is None
-        assert not controller.velocity.any() and controller.height == 0.
+        assert not controller.velocity.any() and not controller.stance.any() and controller.height == 0.
     session._call(probe)
+
+
+def test_flow_turn_eases_sway_in_heading_frame_and_preserves_endpoints(session):
+    from s0_data.agent_synth.online import _yaw_from_quat_batch, compile_command
+
+    start = session._call(session._start)
+    cmd = {"base_move": {"target_xy": [.42, .06], "turn_deg": 18}, "duration_s": 2.6}
+    original = compile_command(start, cmd)
+    flow = compile_command(start, cmd, g1_plus_flow=True)
+    np.testing.assert_allclose(flow.sparse5_pos_O[[0, -1]], original.sparse5_pos_O[[0, -1]], atol=1.e-6)
+    delta = flow.sparse5_pos_O[:, 0, :2] - original.sparse5_pos_O[:, 0, :2]
+    yaw = _yaw_from_quat_batch(original.sparse5_quat_O[:, 0])
+    forward = np.column_stack((np.cos(yaw), np.sin(yaw)))
+    assert np.abs(delta[:, 0]).max() > .001
+    np.testing.assert_allclose((delta * forward).sum(axis=1), 0., atol=1.e-6)
+    # A pitched toe has nonzero quaternion x/y even while yawing.
+    def pitch(trajectory):
+        return np.linalg.norm(trajectory.sparse5_quat_O[:, 4:, 1:3], axis=2).max()
+    assert 0. < pitch(flow) < pitch(original)
 
 
 def test_pause_just_before_liftoff_and_short_repeated_interrupts():
@@ -231,13 +287,14 @@ def test_pause_just_before_liftoff_and_short_repeated_interrupts():
     window = np.zeros((11, 6, 7))
     window[:, :, 3] = 1.
     window[:, 4, 0] = np.linspace(0, .25, 11)
-    window[:, 4, 2] = np.linspace(0, .06, 11)
+    window[6:, 4, 2] = np.linspace(.001, .06, 5)
     window[1:, 4, 3:] = [np.cos(.14), 0., np.sin(.14), 0.]
     window[2::2, 4, 3:] *= -1
     hold = np.repeat(window[:1], 11, axis=0)
     preview.condition(window, None, None, idle=False)
     preview.condition(hold, None, None, idle=True)
     first = preview.landing
+    assert first[:, 4:, 2].min() >= 0.
     assert first[-1, 4, 2] == 0 and abs(first[-1, 4, 3]) == pytest.approx(1.)
     resumed = preview.condition(window, None, None, idle=False)
     assert resumed[0, 4, 0] < .08

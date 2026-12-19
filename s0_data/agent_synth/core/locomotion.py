@@ -48,7 +48,8 @@ def _support_guard(xy, feet, stance):
 
 
 def synthesize_locomotion(
-    state, prof, nom, fps, steps, *, hold_after_s=0.0, duration_s=None, step_period_s=None, swing_scale=1.0
+    state, prof, nom, fps, steps, *, hold_after_s=0.0, duration_s=None, step_period_s=None, swing_scale=1.0,
+    swing_pitch_scale=1.0,
 ):
     """Sample a continuous center path through double-support foot midpoints.
 
@@ -115,7 +116,7 @@ def synthesize_locomotion(
     elif mode == "retreat":
         lift = np.maximum(lift, 0.060 * (leg / 0.72))
     height = lift[idx] * eval_swing_z_curve(prior, tau)
-    pitch = eval_swing_pitch_curve(prior, tau) * np.minimum(0.55, lengths[idx] / leg)
+    pitch = swing_pitch_scale * eval_swing_pitch_curve(prior, tau) * np.minimum(0.55, lengths[idx] / leg)
     # Avoid pointing the toe through the support plane on low-clearance swings.
     pitch = np.clip(pitch, -height / (0.08 * prof.height_m), height / (0.13 * prof.height_m))
 

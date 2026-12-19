@@ -141,6 +141,12 @@ class _Recorder:
         return result
 
 
+def _prefix_ticks(stage, budget):
+    if "pause_pct" in stage:
+        return round(HZ * stage["command"]["duration_s"] * stage["pause_pct"] / 100)
+    return budget // 2
+
+
 def _score_stage(s, stage, meta):
     cmd, end, start = stage["command"], meta["end"], meta["start"]
     goal, origin = np.asarray(meta["target"]), np.asarray(meta["origin"])
@@ -172,7 +178,7 @@ def _score_stage(s, stage, meta):
         palm_deg=score["world_palm_ori_deg"] if active else None,
     )
     if idle:
-        out["interrupt_tick"] = start + meta["budget"]//2
+        out["interrupt_tick"] = start + _prefix_ticks(stage, meta["budget"])
         out["resume_tick"] = out["interrupt_tick"] + idle
     if stage["kind"] == "recover":
         # Report physical recovery from the command start, even when the trajectory is still moving.
@@ -199,7 +205,7 @@ def _issue(s, stage):
         # keeping pelvis-frame carry, original timing and the issued endpoint intact.
         _, traj, _ = s._compile(cmd)
         poses = np.concatenate([traj.sparse5_pos_W, traj.sparse5_quat_W], axis=-1)
-        prefix = budget//2
+        prefix = _prefix_ticks(stage, budget)
         _execute(s, cmd, prefix)
         _idle(s, stage["idle_ticks"])
         for t in range(prefix, len(poses)):
@@ -354,7 +360,8 @@ def main():
              "s0_data/agent_synth/online.py", "s0_data/agent_synth/core/*.py", "web/session.py",
              "web/composer.py", "s0_bridge/agent_api/governor.py", "s0_bridge/agent_api/motion_preview.py",
              "s0_bridge/runtime/sparse5_policy.py", "s0_bridge/runtime/math_utils.py",
-             "s0_data/agent_synth/dsl.py", "s0_assets/hands.py", "web/hand_adapter.py",
+             "s0_data/agent_synth/dsl.py", "s0_assets/unitree_g1/motion_prior.json",
+             "s0_assets/hands.py", "s0_assets/registry.py", "web/hand_adapter.py",
              "s0_assets/hands/dex3_1/**/*.yaml", "s0_assets/hands/dex3_1/**/*.xml",
              "s0_bridge/sim2sim/control.py", "s0_bridge/sim2sim/runner.py", "s0_bridge/sim2sim/suite_dex_baseline.py",
              "harness/task_suites.py", "harness/env_adapter.py", "s0_assets/unitree_g1_plus/*.yaml", "s0_assets/unitree_g1_plus/mjcf/*.xml"]

@@ -1625,14 +1625,21 @@ def _synthesize_motion_pass(
         # Pelvis XY exact from synthesize_locomotion (pos_raw[0, 0, :2] == start.sparse5_pos_O[0, :2])
         pel_pos = np.empty((n_frames, 3), dtype=np.float64)
         pel_pos[:, :2] = pos_raw[:, 0, :2]
+        heading = _yaw_from_quat_batch(quat_raw[:, 0])
         if g1_plus_flow and cmd.base_move.footsteps is None:
-            # Ease excessive lateral weight transfer without disturbing the two endpoints.
+            # Ease lateral transfer in the current heading, including on retreats.
+            # Blend diagonal moves smoothly between the two stride profiles.
             dx, dy = pel_pos[-1, :2] - pel_pos[0, :2]
-            strength = min_jerk((abs(dy) - .4) / .4 if abs(dy) > abs(dx) else dx / .2)
+            forward = min_jerk(abs(dx) / max(.001, abs(dy)))
+            gain = .35 if dx > 0 else .25
+            strength = (.25 * min_jerk((abs(dy) - .4) / .4) * (1 - forward)
+                        + gain * min_jerk(abs(dx) / .2) * forward)
             if strength > 0:
                 ticks = np.arange(n_frames)
                 ramp = min_jerk(np.minimum(ticks, n_frames - 1 - ticks) / (.25 * fps))
-                pel_pos[:, 1] += .25 * strength * ramp * (pos_raw[:, 4:6, 1].mean(axis=1) - pel_pos[:, 1])
+                lateral = np.column_stack((-np.sin(heading), np.cos(heading)))
+                offset = pos_raw[:, 4:6, :2].mean(axis=1) - pel_pos[:, :2]
+                pel_pos[:, :2] += (strength * ramp * (lateral * offset).sum(axis=1))[:, None] * lateral
                 _support_guard(pel_pos[:, :2], pos_raw[:, 4:6, :2], np.column_stack((l_st, r_st)))
         pel_pos[0, :2] = start.sparse5_pos_O[0, :2]
 
@@ -1643,7 +1650,7 @@ def _synthesize_motion_pass(
         pel_pos[0, 2] = z_start
 
         # Pelvis yaw from chunk; smoothly decay any measured initial roll/pitch to nom.quat[0]
-        yaw_arr = np.unwrap(_yaw_from_quat_batch(quat_raw[:, 0]))
+        yaw_arr = np.unwrap(heading)
         yaw_arr -= yaw_arr[0]  # exact 0.0 at t=0
         t_level = min(0.4, motion_dur_s)
         s_level = min_jerk(np.clip(times / max(t_level, 1e-6), 0.0, 1.0))
@@ -2259,7 +2266,10 @@ def compile_command(
                 rfoot_xy=start.sparse5_pos_O[5, :2].copy(),
                 rfoot_yaw=yaw_from_quat_wxyz(start.sparse5_quat_O[5]),
             )
-            base_chunk_nat = synthesize_locomotion(r_state, prof, nom, fps, steps, duration_s=cmd.duration_s)
+            base_chunk_nat = synthesize_locomotion(
+                r_state, prof, nom, fps, steps, duration_s=cmd.duration_s,
+                swing_pitch_scale=.75 if g1_plus_flow and cmd.base_move.footsteps is None else 1.,
+            )
             base_nat_dur_s = (len(base_chunk_nat.sparse5_pos) - 1) / fps
 
     max_motion_dur = max_duration_s - cmd.wait_s

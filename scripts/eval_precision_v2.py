@@ -21,6 +21,7 @@ def main(argv=None):
     parser.add_argument("--robot", choices=("unitree_g1_plus",), default="unitree_g1_plus")
     parser.add_argument("--split", choices=("dev", "sealed"), default="dev")
     parser.add_argument("--feedback", choices=("b0", "b2"), default="b0")
+    parser.add_argument("--reference", choices=("baseline", "flow", "flow_odom"), default="baseline")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--families", nargs="+", help="Subset of " + ", ".join(PRECISION_FAMILIES))
     parser.add_argument("--diagnose-m1", action="store_true", help="Run both feedback modes")
@@ -33,6 +34,7 @@ def main(argv=None):
         robot=args.robot,
         split=args.split,
         feedback=args.feedback,
+        reference_mode=args.reference,
         workers=args.workers,
         families=families,
         diagnose_m1=args.diagnose_m1,

@@ -16,7 +16,8 @@ TRANSFER = (
 )
 # Left and right in kg, in addition to the mounted Dex3 hands.
 LOADS = ((0., 0.), (0., 0.5), (0.5, 0.), (0.5, 0.5))
-SPLITS = {"smoke": (310000, 2), "dev": (320000, 8), "final": (330000, 30), "transfer": (340000, 10)}
+SPLITS = {"smoke": (310000, 2), "dev": (320000, 8), "final": (330000, 30), "transfer": (340000, 10),
+          "onset": (350000, 16)}
 
 
 def digest(obj):
@@ -124,6 +125,17 @@ def _sequence(family, seed):
 
 def build_manifest(split):
     start, n = SPLITS[split]
+    if split == "onset":
+        # Paired interruption diagnostics only. Keep timings and loads in one seed cluster.
+        rows = []
+        for seed in range(start, start+n):
+            stages = _sequence("interrupt", seed)
+            for percent in (15, 35, 65, 85):
+                stages[0]["pause_pct"] = percent
+                for load, kg in enumerate(LOADS):
+                    rows.append(dict(case_id=f"onset_{seed}_p{percent}_L{load}", seed=seed,
+                                     family="interrupt", load=load, kg=list(kg), stages=deepcopy(stages)))
+        return rows
     families = TRANSFER if split == "transfer" else FAMILIES
     rows = []
     for j, family in enumerate(families):

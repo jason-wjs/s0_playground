@@ -13,6 +13,7 @@ from s0_dev.stability_cases import build_manifest, digest
 from s0_dev.stability_metrics import LIMITS, failures
 
 EVALUATOR_FAULTS = {"error", "missing_reference"}
+TASK_FAILURES = {"base", "reach", "torso", "timeout", "wrist_peak_mm"}
 
 
 def read_run(path):
@@ -52,7 +53,12 @@ def read_run(path):
 def summarize(rows):
     def counts(part):
         passed = sum(not r["failed"] for r in part)
-        return dict(n=len(part), passed=passed, rate=passed / len(part))
+        # Only full rollouts can demonstrate either property. Keep the same denominator
+        # so a rejection, fall or early stop cannot count as a well-behaved motion.
+        done = [set(r["failed"]) for r in part if r["status"] == "completed"]
+        return dict(n=len(part), passed=passed, rate=passed / len(part), completed=len(done),
+                    dynamics_passed=sum(not (f - TASK_FAILURES) for f in done),
+                    motion_passed=sum(not (f & TASK_FAILURES) for f in done))
 
     parts = {}
     for field in ("family", "load"):

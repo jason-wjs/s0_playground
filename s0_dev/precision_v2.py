@@ -832,6 +832,9 @@ def run_precision(
     start = time.monotonic()
     path = Path(policy_yaml).expanduser().resolve(strict=True)
     options = dict(policy_yaml=path, robot=robot, **control)
+    reference = control.get("reference_mode", "baseline")
+    if reference != "baseline" and (feedback != "b2" or diagnose_m1):
+        raise ValueError("Flow uses B2 feedback. Use --feedback b2 without --diagnose-m1.")
     manifest = build_cases(split)
     cases = m1_cases(manifest) if diagnose_m1 else manifest
     selected = {c.family for c in cases} if families is None else set(families)
@@ -862,6 +865,7 @@ def run_precision(
     return {
         **results[0][2],
         "schema": "s0.precision_mini.v2",
+        "reference_mode": reference,
         "split": split,
         "manifest_sha256": manifest_sha256(manifest),
         "suite_sha256": manifest_sha256([c for c in cases if c.family in selected]),
