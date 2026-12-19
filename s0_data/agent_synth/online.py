@@ -1024,6 +1024,8 @@ def parse_command(raw: dict[str, Any] | Sparse5Command) -> Sparse5Command:
     """Parse and strictly validate a raw dictionary into a ``Sparse5Command``."""
     if isinstance(raw, Sparse5Command):
         _validate_arm_options(raw.arm_mode, raw.recover)
+        if raw.duration_s is not None and not (0. < raw.duration_s < math.inf):
+            raise CommandRejectedError("OUT_OF_RANGE", "duration_s must be positive and finite.")
         return raw
     if not isinstance(raw, dict):
         raise CommandRejectedError("INVALID_SCHEMA", f"Command must be a dict, got {type(raw).__name__}")
@@ -1214,6 +1216,7 @@ def _plan_footsteps_O(
     *,
     g1_plus_flow: bool = False,
     retreat_rise: float = 0.,
+    side_time_s: float | None = None,
 ) -> tuple[list[tuple[Side, np.ndarray, float]], float, float]:
     """Plan alternating footsteps in ``O`` and return ``(steps, path_len_m, abs_turn_rad)``."""
     if base_move.footsteps is not None:
@@ -1292,8 +1295,21 @@ def _plan_footsteps_O(
     steps = []
     if abs(float(target_xy[1])) > 0.08 and abs(float(target_xy[1])) >= 0.5 * abs(float(target_xy[0])):
         # Lateral-dominant stepping: move lead then trail at each progress increment (zero leg crossing)
+        extra = 0.
+        if side_time_s is not None:
+            # About 0.75 s per pair at full speed. Too few swings drag the trailing foot.
+            # Too many short swings enter the slow shuffle regime (<= 14 cm).
+            pairs = math.floor(side_time_s / .75 + .5)
+            n_strides = max(2, math.ceil(dist / .35), min(pairs, math.floor(dist / .14 + .30)))
+            if n_strides >= 3:
+                # Brake before the stop without asking earlier pairs for
+                # more than 35 cm or 0.42 m/s of centre travel at full speed.
+                capacity = min(.35 * n_strides, .42 * side_time_s)
+                extra = max(0., min(.30 / (n_strides - 1), capacity / dist - 1.))
         for k in range(1, n_strides + 1):
             frac = k / n_strides
+            if k < n_strides:
+                frac *= 1. + extra
             c_k = start_xy + frac * target_xy
             y_k = frac * turn_rad
             steps.append((lead_side, _nominal_foot_xy_from_pelvis(c_k, y_k, nom, lead_side, widen=widen), y_k))
@@ -2277,11 +2293,26 @@ def compile_command(
 
     g1_plus_flow = g1_plus_flow and prof.name == "unitree_g1_plus"
     retreat_rise = 0.
+    side_rate = 0.
     if cmd.base_move is not None:
         if g1_plus_flow:
             retreat_rise = _retreat_rise(start, cmd)
+            move = cmd.base_move
+            # Preserve strict timing, explicit feet and world-frame hand paths.
+            if (use_auto_slow and cmd.duration_s is not None and move.footsteps is None
+                    and move.target_xy is not None and abs(move.turn_deg) < 8.
+                    and not any(h.frame == "O" and h.waypoints for h in cmd.hands.values())):
+                x, y = move.target_xy
+                # Side sway and single-foot transfers have higher peak speeds
+                # than the centre translation. Reserve headroom before retiming.
+                rate = math.hypot(x, y) / cmd.duration_s
+                if (abs(y) > max(.34, 4. * abs(x))
+                        and rate <= min(.30 * max_base_speed_mps, .18 * max_ankle_speed_mps)):
+                    # Tighter speed limits also need slower weight transfers.
+                    side_rate = min(1., max_base_speed_mps / 1.4)
         steps, base_path_len_m, base_turn_rad = _plan_footsteps_O(
-            start, cmd.base_move, prof, nom, g1_plus_flow=g1_plus_flow, retreat_rise=retreat_rise
+            start, cmd.base_move, prof, nom, g1_plus_flow=g1_plus_flow, retreat_rise=retreat_rise,
+            side_time_s=cmd.duration_s * side_rate if side_rate else None,
         )
         if steps:
             r_state = RobotState(
@@ -2359,9 +2390,14 @@ def compile_command(
     max_stretch_iters = 3
 
     for _iter in range(max_stretch_iters + 1):
-        if stretched and retreat_rise:
-            # The compiler and the controller must use the same transfer timing.
-            retreat_rise = _retreat_rise(start, replace(cmd, duration_s=motion_dur_s))
+        if stretched and (retreat_rise or side_rate):
+            if side_rate:
+                steps, _, _ = _plan_footsteps_O(
+                    start, cmd.base_move, prof, nom, g1_plus_flow=True, side_time_s=motion_dur_s * side_rate
+                )
+            else:
+                # The compiler and the controller must use the same transfer timing.
+                retreat_rise = _retreat_rise(start, replace(cmd, duration_s=motion_dur_s))
             base_chunk_nat = gait(motion_dur_s, retreat_rise)
             minimum_s = base_chunk_nat.min_duration_s
         s5_pos_O, s5_quat_O, palm_pos_O, palm_quat_O, cmd_wrist_wps, arm_intents = _synthesize_motion_pass(
@@ -2378,16 +2414,23 @@ def compile_command(
             stretch_explicit_durations=stretch_explicit_durations,
         )
         speeds, wrist_side_speeds, ankle_side_speeds = _measure_peak_speeds(s5_pos_O, s5_quat_O, cmd, fps)
-        ratio = max(
+        gait_ratio = max(
             minimum_s / motion_dur_s,
-            speeds["max_wrist_speed_mps"] / max(max_wrist_speed_mps, 1e-6),
-            speeds["max_wrist_ang_speed_radps"] / max(max_wrist_ang_speed_radps, 1e-6),
             speeds["max_base_speed_mps"] / max(max_base_speed_mps, 1e-6),
             speeds["max_base_yaw_speed_radps"] / max(max_base_yaw_speed_radps, 1e-6),
             speeds["max_ankle_speed_mps"] / max(max_ankle_speed_mps, 1e-6),
         )
+        ratio = max(
+            gait_ratio,
+            speeds["max_wrist_speed_mps"] / max(max_wrist_speed_mps, 1e-6),
+            speeds["max_wrist_ang_speed_radps"] / max(max_wrist_ang_speed_radps, 1e-6),
+        )
         if ratio <= 1.0 + 1e-3:
             break
+        if gait_ratio > 1.0 + 1e-3:
+            # Give the current steps more time. Adding a pair here could
+            # accelerate the lateral weight transfer on each retry.
+            side_rate = 0.
 
         # Compute minimum duration needed for the next pass
         if stretch_explicit_durations:

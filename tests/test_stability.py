@@ -293,6 +293,55 @@ def test_flow_turn_eases_sway_in_heading_frame_and_preserves_endpoints(session):
     assert 0. < pitch(flow) < pitch(original)
 
 
+def test_timed_sidesteps_close_on_the_original_goal(session):
+    from s0_data.agent_synth.online import compile_command
+
+    start = session._call(session._start)
+    for y, duration, count in [(.75, 2.5, 6), (-.75, 3.6, 10), (.384, 2.78, 6), (-.488, 3.05, 6)]:
+        command = {"base_move": {"target_xy": [.025, y]}, "duration_s": duration}
+        flow = compile_command(start, command, g1_plus_flow=True)
+        assert flow.notes["num_footsteps"] == count and not flow.notes["stretched"]
+        np.testing.assert_allclose(flow.sparse5_pos_O[-1, 0, :2], [.025, y], atol=1.e-6)
+        feet = flow.sparse5_pos_O[:, 4:6]
+        assert np.all(feet[:, 0, 1] > feet[:, 1, 1])
+        lift = (feet[:, :, 2] - feet[0, :, 2] > .02).argmax(axis=0)
+        assert np.argmin(lift) == int(y < 0)
+    # The original planner is independent of the requested duration.
+    assert compile_command(start, command).notes["num_footsteps"] == 4
+
+
+def test_timed_sidesteps_keep_speed_limits_and_fixed_hand_paths(session):
+    from s0_data.agent_synth.online import CommandRejectedError, Sparse5Command, compile_command
+    from s0_dev.precision_v2 import _hand
+
+    start = session._call(session._start)
+    command = {"base_move": {"target_xy": [0., .75]}, "duration_s": 2.5, "wait_s": 1.5}
+    assert compile_command(start, command, g1_plus_flow=True).notes["num_footsteps"] == 6
+    strict = compile_command(start, dict(command, duration_s=1.85), g1_plus_flow=True, auto_slow=False)
+    assert strict.notes["num_footsteps"] == 8 and not strict.notes["stretched"]
+    # Advancing the intermediate steps used to put the right wrist out of reach.
+    world = {"right": {"frame": "O", "waypoints": [{"pos": [.435, .60, .88], "orientation": "inward"}]}}
+    fixed = {"base_move": {"target_xy": [0., .90]}, "duration_s": 2.6, "hands": world}
+    assert compile_command(start, fixed, g1_plus_flow=True).notes["num_footsteps"] == 10
+    # Grip only does not impose a world-frame path.
+    grip = dict(command, hands={"left": {"grip": "power"}})
+    assert compile_command(start, grip, g1_plus_flow=True).notes["num_footsteps"] == 6
+    # A tight wrist speed limit stretches the motion, so recompute the step count.
+    reach = dict(command, hands={"left": _hand([.32, .17, .14], frame="pelvis")})
+    slow = compile_command(start, reach, g1_plus_flow=True, max_wrist_speed_mps=.80)
+    assert slow.notes["stretched"] and slow.notes["num_footsteps"] == 8
+    assert slow.notes["max_wrist_speed_mps"] <= .80
+    np.testing.assert_allclose(slow.sparse5_pos_O[-1, 0, :2], [0., .75], atol=1.e-6)
+    # With a tight base limit, adding steps after each stretch can exhaust the time budget.
+    long = {"base_move": {"target_xy": [0., 1.8]}, "duration_s": 7.6}
+    limited = compile_command(start, long, g1_plus_flow=True, max_base_speed_mps=.8)
+    assert limited.notes["max_base_speed_mps"] <= .8 and not limited.notes["stretched"]
+    np.testing.assert_allclose(limited.sparse5_pos_O[-1, 0, :2], [0., 1.8], atol=1.e-6)
+    for duration in (0., float("inf"), float("nan")):
+        with pytest.raises(CommandRejectedError, match="duration_s"):
+            compile_command(start, Sparse5Command(duration_s=duration), g1_plus_flow=True)
+
+
 def test_rising_retreat_respects_goals_and_explicit_steps(session):
     from s0_data.agent_synth.online import OnlineStartState, compile_command
 

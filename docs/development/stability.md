@@ -29,6 +29,10 @@ The two experimental modes are also available via `WebSimSession(reference_mode=
 
 Rapid retreat timing applies to a short, predominantly backward automatic step while the torso straightens. Explicit footsteps, world-fixed hand commands, long walks and upright retreats keep their previous gait. The compiler retains the speed guards and the minimum shuffle time. Preview lead ramps up over 400 ms and preserves the current sample. The pelvis, torso and both wrists receive the same horizontal lead. Only the relative swing of the two feet changes independently.
 
+For automatic side steps with a requested duration, both flow modes aim for one lead–trail pair every 0.75 s. This applies to lateral travel above 34 cm with less than 8° of turn and a fore-aft displacement below a quarter of the lateral displacement. Mean translation speed must stay within 30% of the base speed limit and 18% of the ankle speed limit. Strict timing, explicit foot placements and world-frame hand paths retain their original plan.
+
+The planner limits the centre increment to 35 cm and caps the pair count to avoid short shuffles. With three or more pairs, it redistributes up to 30% of the last stride across earlier pairs to brake before the stop. The earlier pairs have a mean translation speed cap of 0.42 m/s at the default limits. Tightening the base limit reduces both the cadence and this cap. A wrist speed constraint can lengthen the motion and trigger replanning. A gait speed constraint freezes the step count so each step gets more time. The wait interval does not buy extra movement time. The final target stays unchanged.
+
 Pass the same `--reference` to the historical regression suites. The B-Hold latency field measures the DSL compiler. Measure the 50 Hz control loop separately.
 
 ```bash
