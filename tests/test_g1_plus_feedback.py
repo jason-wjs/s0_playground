@@ -85,28 +85,50 @@ def test_only_explicit_O_wrist_uses_bounded_horizontal_correction():
     plan[..., 3] = 1
     plan[:, 2, :3] = [.2, .18, .9]
     initial = plan.copy()
-    root = plan[0, 0].copy()
+    pose = plan[0].copy()
+    root = pose[0]
     root[:3] = [-.2, 0., -.15]
     for step in range(50):
-        corrected = anchor.apply(plan, root)
+        corrected = anchor.apply(plan, pose)
         if step == 0:
             assert 0 < corrected[0, 2, 0] - .2 <= .01001
     np.testing.assert_array_equal(plan, initial)
     np.testing.assert_allclose(corrected[:, 2, 0], .26, atol=1e-5)
     corrected[:, 2, 0] = .2
     np.testing.assert_allclose(corrected, initial)
-    assert _WristAnchor({"left": {"grip": "open"}}).apply(plan, root) is plan
+    assert _WristAnchor({"left": {"grip": "open"}}).apply(plan, pose) is plan
 
     hands["right"]["frame"] = "O"
     plan[:, 3, :3] = [.2, -.18, .9]
     pair = _WristAnchor(hands)
     root[3:] = [.995004165, 0, 0, .099833417]
     for _ in range(10):
-        corrected = pair.apply(plan, root)
+        corrected = pair.apply(plan, pose)
     # A rigidly held object requires one transform for both hands.
     span = np.linalg.norm(corrected[:, 2, :3] - corrected[:, 3, :3], axis=1)
     np.testing.assert_allclose(span, .36, atol=1e-7)
     assert np.all(corrected[:, 2:4, 0] > .2)
+
+
+def test_rise_trim_uses_shared_fk_residual_only_at_rest_and_stops_during_idle():
+    plan = np.zeros((11, 6, 7))
+    plan[..., 3] = 1
+    plan[:, 2:4, 1] = [.2, -.2]
+    pose = plan[0].copy()
+    pose[2:4, 0] = [-.04, -.02]
+    anchor = _WristAnchor({}, recover_open=True)
+    plan[-1, 0, 0] = .1
+    np.testing.assert_array_equal(anchor.apply(plan, pose), plan)
+    plan[-1, 0, 0] = 0
+    first = anchor.apply(plan, pose)
+    np.testing.assert_allclose(first[:, 2:4, 0], .002)
+    for _ in range(24):
+        last = anchor.apply(plan, pose)
+    np.testing.assert_allclose(last[:, 2:4, 0], .012)
+    pose[2:4, 0] = .03
+    np.testing.assert_array_equal(anchor.apply(plan, pose), last)
+    np.testing.assert_array_equal(last[:, :, 1:], plan[:, :, 1:])
+    assert not plan[:, :, 0].any()
 
 
 @pytest.mark.parametrize("sole", ['type="capsule" size=".02 .01"', 'type="sphere" size=".03"'])

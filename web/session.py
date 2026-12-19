@@ -68,7 +68,7 @@ class _Exposure:
 
 
 class _WristAnchor:
-    """Keep O waypoints fixed as the estimated base lags the reference.
+    """Compensate base lag for O waypoints and open-hand recovery.
 
     Sparse5 tracks the hands relative to its moving root. Express each requested
     wrist in the current root frame and map it back to the planned root, before
@@ -76,17 +76,20 @@ class _WristAnchor:
     for holding, receipts, or scoring.
     """
 
-    def __init__(self, hands):
-        self.indices = [
+    def __init__(self, hands, *, recover_open=False):
+        self.indices = [2, 3] if recover_open else [
             i for i, side in enumerate(SIDES, 2)
             if (hand := hands.get(side)) and hand.get("waypoints") and hand.get("frame", "O") == "O"
         ]
+        self.trim = np.zeros(3) if recover_open else None
+        self.trim_ticks = round(0.5 / DT) if recover_open else 0
         self.offset = np.zeros(3)
         self.yaw = 0.0
 
-    def apply(self, window, pelvis):
+    def apply(self, window, pose):
         if not self.indices:
             return window
+        pelvis = pose[0]
         root = window[0, 0]
         error = (root[:3] - pelvis[:3]) * 0.85
         error[2] = 0  # Ankle loading and knee flexion change the estimated floor height.
@@ -107,6 +110,17 @@ class _WristAnchor:
         arm = window[:, self.indices]
         out[:, self.indices, :3] = root[:3] + rot.O_to_world_vec(arm[..., :3] - root[:3] + self.offset)
         out[:, self.indices, 3:] = rot.O_to_world_quat(arm[..., 3:])
+        if self.trim is None:
+            return out
+        if self.trim_ticks and np.array_equal(window[0], window[-1]):
+            # At rest the two open wrists share a small residual even after
+            # base compensation. Use the unmodified reference and encoder FK.
+            # Stop integrating after 0.5 s, even during a long thinking pause.
+            residual = (arm[0, :, :3] - pose[2:4, :3]).mean(axis=0)
+            self.trim += np.clip(0.2 * residual, -0.002, 0.002)
+            np.clip(self.trim, -0.012, 0.012, out=self.trim)
+            self.trim_ticks -= 1
+        out[:, 2:4, :3] += self.trim
         return out
 
 
@@ -631,6 +645,8 @@ class WebSimSession:
         if high[2] > floor + 0.001:
             high[2] = floor
             high[3:] = quat_from_yaw(yaw_from_quat_wxyz(high[3:]))
+        if self._anchor is not None and self._anchor.trim is not None:
+            self._anchor = None
         self.sparse5_ref = ref
 
     def _idle(self):
@@ -680,7 +696,7 @@ class WebSimSession:
         self.sparse5_ref = window[0].copy()
         pose = self._control_pose
         if self._anchor is not None:
-            window = self._anchor.apply(window, pose[0])
+            window = self._anchor.apply(window, pose)
         self._seq += 1
         self.governor.ingest(
             Sparse5Frame(window[0], d.time, self._seq, future_keypoints=window),
@@ -1022,7 +1038,18 @@ class WebSimSession:
             if self._cancel.is_set() or self._closed.is_set():
                 break
             if t == 0 and self.feedback_mode == "b2" and traj.notes["motion_duration_s"]:
-                self._anchor = _WristAnchor(command.get("hands", {}))
+                # With no hand instruction, a rising step can leave both
+                # empty palms extended. Track their compiled contact-height
+                # endpoints, never override a pelvis-relative carry or grip.
+                recover_open = (
+                    self.dex3_pocket and bool(command.get("base_move"))
+                    and command.get("pelvis_z") is not None
+                    and poses[-1, 0, 2] > poses[0, 0, 2]
+                    and not command.get("hands") and command.get("arm_mode", "auto") == "auto"
+                    and all(self.grip[side] == "open" and traj.notes["arm_intents"][side] == "contact"
+                            for side in SIDES)
+                )
+                self._anchor = _WristAnchor(command.get("hands", {}), recover_open=recover_open)
             if t == 0 and self.feedback_mode == "b2" and ticks and command.get("pause_after_observe"):
                 self._gaze.stop_in_ticks = len(poses)
             if t == 0 and gaze:
