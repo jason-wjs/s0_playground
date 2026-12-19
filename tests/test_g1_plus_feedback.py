@@ -315,10 +315,31 @@ def test_posture_sequence_keeps_the_stance_but_uses_the_live_gaze_frame():
         np.testing.assert_allclose(traj.sparse5_pos_W[-1, 2:], held[2:, :3], atol=1e-6)
         assert np.linalg.norm(held[2:, :3] - s._control_pose[2:, :3]) > 1e-3
 
-        # A new arm plan starts at the measured pose. The next bend must
-        # not restore the pre-action wrists, even after a preview.
+        # Grip events keep the stance. A new reach starts at the measured
+        # wrist and finishes at the point in the live observation frame.
         release = {"hands": {"right": {"grip": "open"}}, "duration_s": 0.5}
         assert s.execute(release, observe=False)["status"] == "ok"
+        plan = s.preview_command(stand)
+        np.testing.assert_allclose(plan["positions"][-1, 2:], held[2:, :3], atol=1e-6)
+        goal = [0.36, -0.21, 0.83]
+        reach = dict(stand, hands={"right": {"waypoints": [{"pos": goal, "orientation": "inward"}]}})
+        plan = s.preview_command(reach)
+        np.testing.assert_allclose(plan["positions"][0, 3], s._control_pose[3, :3], atol=1e-3)
+        np.testing.assert_allclose(plan["palms"]["right"][-1], s._start().obs_frame.O_to_world_point(goal), atol=1e-6)
+        np.testing.assert_allclose(plan["positions"][-1, 4:], held[4:, :3], atol=1e-6)
+
+        # Contact commands use the sensed stance as well as the sensed palm.
+        # Ask for the same point with a closing event, then for a carry.
+        reach["hands"]["right"].update(grip="closed", grip_at="end")
+        carry = dict(stand, hands={"right": {"frame": "pelvis", "grip": "power"}})
+        for move in (reach, carry):
+            plan = s.preview_command(move)
+            np.testing.assert_allclose(plan["positions"][-1, 4:], s._control_pose[4:, :3], atol=1e-6)
+        assert s.preview_command(dict(stand, hands={"left": None}))["status"] == "rejected"
+
+        # Restore the live start after locomotion, with no old stance to replay.
+        walk = {"duration_s": 1.8, "base_move": {"target_xy": [.24, 0], "turn_deg": 0}}
+        assert s.execute(walk, observe=False)["status"] == "ok"
         plan = s.preview_command(stand)
         np.testing.assert_allclose(plan["positions"][-1, 2:], s._control_pose[2:, :3], atol=1e-6)
 

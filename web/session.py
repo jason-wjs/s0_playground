@@ -114,12 +114,21 @@ def _finite_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def _posture_only(command):
-    return (
-        ("torso_rpy_deg" in command or "pelvis_z" in command)
-        and not any(command.get(k) for k in ("base_move", "ankles", "hands", "recover"))
-        and command.get("arm_mode", "auto") == "auto"
-    )
+def _stationary(command, grip):
+    if command.get("arm_mode", "auto") != "auto" or any(command.get(k) for k in ("base_move", "ankles", "recover")):
+        return False
+    hands = command.get("hands", {})
+    if not isinstance(hands, dict):
+        return False
+    for side, hand in hands.items():
+        if not isinstance(hand, dict) or hand.get("home"):
+            return False
+        # Reaching with a grasp or release and lifting a held object both
+        # depend on the measured start, including pelvis height.
+        if hand.get("waypoints") or hand.get("frame") == "pelvis":
+            if hand.get("grip") is not None or grip.get(side) != "open":
+                return False
+    return True
 
 
 def _body_command(command, capability):
@@ -839,10 +848,14 @@ class WebSimSession:
             body = Sparse5Command(duration_s=duration)
         elif gaze and BODY_FIELDS.isdisjoint(body):
             body.setdefault("duration_s", 0.6)
-        if self._continue_posture and _posture_only(command):
+        if self._continue_posture and _stationary(command, self.grip):
             # Repeated bending must not turn tracking error into a new stance
             # or hand target. Keep the observation frame and gaze target live.
             pos, quat = start.obs_frame.world_to_O_pose(self.sparse5_ref[:, :3], self.sparse5_ref[:, 3:])
+            # A free reach still starts at the sensed wrist.
+            for i, side in enumerate(SIDES, 2):
+                if command.get("hands", {}).get(side, {}).get("waypoints"):
+                    pos[i], quat[i] = start.sparse5_pos_O[i], start.sparse5_quat_O[i]
             start = replace(start, sparse5_pos_O=pos, sparse5_quat_O=quat, sparse5_pos_W=None, sparse5_quat_W=None)
         traj = self.compiler.compile(start, body)
         for _, _, mode in traj.finger_schedule:
@@ -1087,7 +1100,11 @@ class WebSimSession:
         if self.feedback_mode == "b2":
             result["planned_steps"] = entry["planned_steps"]
             if count and traj.notes["motion_duration_s"]:
-                self._continue_posture = status == "ok" and _posture_only(command)
+                self._continue_posture = status == "ok" and _stationary(command, self.grip) and (
+                    self._continue_posture
+                    or command.get("pelvis_z") is not None
+                    or command.get("torso_rpy_deg") is not None
+                )
             if status == "cancelled" and count:
                 if traj.notes["num_footsteps"]:
                     self._hold_cancelled_step(command)
