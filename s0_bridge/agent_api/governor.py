@@ -148,6 +148,7 @@ class AgentCommandGovernor:
 
         Leaves frame k=0 untouched, and adjusts future frames k >= 1 via:
             p_hat_xy[t+k] = p_xy[t+k] + clip(kp * (p_ref_xy[t] - p_sim_xy[t]), -vmax, vmax) * k * dt
+        With walking feedback, each increment also respects the slew budget.
         """
         p_ref_xy = win[0, 0, :2]
         p_sim_xy = np.asarray(sim_pelvis_xy, dtype=np.float32).reshape(2)
@@ -168,8 +169,26 @@ class AgentCommandGovernor:
                 gain = self.cfg.walking_forward_kp - self.cfg.drift_kp
                 velocity += self._walk_weight * (gain * (error @ forward) * forward)
         corr_vel = np.clip(velocity, -self.cfg.drift_vmax, self.cfg.drift_vmax).astype(np.float32)
-        k_steps = np.arange(1, self.W + 1, dtype=np.float32)[:, None, None]  # (W, 1, 1)
-        win[1:, :, :2] = win[1:, :, :2] + corr_vel[None, None, :] * (k_steps * self.cfg.control_dt)
+        k_steps = np.arange(1, self.W + 1, dtype=np.float32)
+        if self.cfg.walking_forward_kp is not None and self.cfg.enable_rate_limit:
+            # The raw window has already been slew limited. A fast swing can
+            # have too little speed left for the full horizontal correction.
+            # Solve |d + a*c| <= limit and share the smallest feasible upper
+            # bound per interval so all six keypoints keep their relative pose.
+            d = np.diff(win[:, :, :3], axis=0).astype(np.float64)
+            c = corr_vel.astype(np.float64) * self.cfg.control_dt
+            limit = self.cfg.max_lin_vel_mps * self.cfg.control_dt
+            room = np.maximum(0., limit ** 2 - np.einsum("ijk,ijk->ij", d, d))
+            dot = d[:, :, :2] @ c
+            c2 = c @ c
+            over = 2 * dot + c2 > room
+            if over.any():
+                scale = np.ones(self.W)
+                projected = dot[over]
+                bound = (np.sqrt(projected ** 2 + c2 * room[over]) - projected) / c2
+                np.minimum.at(scale, np.nonzero(over)[0], bound)
+                k_steps = np.cumsum(scale, dtype=np.float32)
+        win[1:, :, :2] += corr_vel * (k_steps[:, None, None] * self.cfg.control_dt)
         return win
 
     def step(

@@ -298,6 +298,27 @@ def test_governor_repeated_targets_follow_the_full_slew_recurrence():
             np.testing.assert_array_equal(gov.step(None, now_s=0), expected)
 
 
+def test_walking_correction_shares_remaining_speed_across_future_keypoints():
+    gov = AgentCommandGovernor(GovernorConfig(
+        walking_forward_kp=3.0, max_lin_vel_mps=2.5, drift_vmax=0.25,
+    ))
+    kp = np.zeros((6, 7), dtype=np.float32)
+    kp[:, 3] = 1.
+    gov.reset(kp, now_s=0.)
+    win = np.repeat(kp[None], gov.W + 1, axis=0)
+    win[1:, 4, :3] = [0.047, 0., 0.012]  # lifting the foot uses part of the speed budget
+    win[2:, 5, 0] = 0.050  # the other foot has no spare speed on this interval
+    win[3:, 5, 0] = 0.0  # the return swing can take the full correction
+    gov.ingest(Sparse5Frame(kp, 0, 1, future_keypoints=win), now_s=0.)
+    got = gov.step(np.array([-0.10, 0.]), now_s=0.)
+    np.testing.assert_array_equal(got[0], kp)
+    assert np.linalg.norm(np.diff(got[:, :, :3], axis=0), axis=-1).max() <= 0.050001
+    first = np.sqrt(.05 ** 2 - .012 ** 2) - .047
+    np.testing.assert_allclose(got[1:4, 0, 0], [first, first, first + .005], atol=1e-7)
+    # Keep each hand and foot fixed relative to the planned pelvis.
+    np.testing.assert_allclose(got[..., :3] - got[:, :1, :3], win[..., :3], atol=1e-7)
+
+
 def test_walking_correction_tracks_heading_and_decays_at_rest():
     gov = AgentCommandGovernor(GovernorConfig(drift_kp=0.5, walking_forward_kp=3.0))
     kp = np.zeros((6, 7), np.float32)
