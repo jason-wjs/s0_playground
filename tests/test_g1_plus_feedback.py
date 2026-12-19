@@ -380,6 +380,20 @@ def test_short_gaze_exposures_never_shorten_a_body_move_or_execute_past_a_stop()
         np.testing.assert_array_equal(s.sparse5_ref, ref)
 
 
+def test_native_step_limit_wins_over_replan_without_late_grip_or_clock_advancement(monkeypatch):
+    with _session() as s:
+        limit = s._seq + 10
+        monkeypatch.setattr(s, "_budget_exhausted", lambda: s._seq >= limit)
+        move = dict(duration_s=.4, hands={"right": {"grip": "closed", "grip_at": "end"}},
+                    observe_at=[.5], pause_after_observe=True)
+        for expected in (10, 0):
+            result = s.execute(move)
+            assert result["status"] == "stopped" and result["stop_reason"] == "step_budget_exhausted"
+            assert result["steps_executed"] == expected
+            assert result["observation"]["exposure_sim_step"] == s._seq == limit
+            assert s.grip["right"] == "open" and "intermediate_observations" not in result
+
+
 def test_b2_pause_stops_at_exposure_and_revokes_the_previous_observation(tmp_path):
     with _session() as s:
         obs = s.observe()
