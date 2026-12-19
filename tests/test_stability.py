@@ -457,6 +457,31 @@ def test_forward_support_keeps_short_staggered_and_tightly_timed_steps(session):
     assert first_leg(compile_command(start, cmd, g1_plus_flow=True)) == 1
 
 
+def test_forward_walk_shares_large_trailing_swing_only_with_time_to_stop():
+    from s0_data.agent_synth.online import OnlineStartState, compile_command
+
+    start = OnlineStartState.from_nominal("unitree_g1_plus")
+    cmd = {"base_move": {"target_xy": [.55, .01], "turn_deg": -20}, "duration_s": 2.4}
+    original = compile_command(start, cmd)
+    planned = compile_command(start, cmd, g1_plus_flow=True)
+    assert original.notes["num_footsteps"] == 3 and planned.notes["num_footsteps"] == 4
+    assert len(planned.sparse5_pos_O) == len(original.sparse5_pos_O)
+    np.testing.assert_allclose(planned.sparse5_pos_O[[0, -1]], original.sparse5_pos_O[[0, -1]], atol=1.e-6)
+    np.testing.assert_allclose(planned.sparse5_quat_O[-1], original.sparse5_quat_O[-1], atol=1.e-6)
+    for turn, steps in ((0, 3), (-20, 4), (20, 4)):
+        arc = dict(cmd, base_move={"target_xy": [.48, 0.], "turn_deg": turn})
+        assert compile_command(start, arc, g1_plus_flow=True).notes["num_footsteps"] == steps
+    # Leftward travel leads with the left foot, shortening the right swing on a right turn.
+    arc = dict(cmd, base_move={"target_xy": [.48, .08], "turn_deg": -20})
+    assert compile_command(start, arc, g1_plus_flow=True).notes["num_footsteps"] == 3
+    for command, options in ((dict(cmd, duration_s=1.9), {}), (cmd, {"auto_slow": False}),
+                             (cmd, {"max_ankle_speed_mps": 2.5})):
+        assert compile_command(start, command, g1_plus_flow=True, **options).notes["num_footsteps"] == 3
+    start.sparse5_pos_O[4, 0] += .04  # Left foot already forward on a right turn.
+    arc = dict(cmd, base_move={"target_xy": [.48, 0.], "turn_deg": -20})
+    assert compile_command(start, arc, g1_plus_flow=True).notes["num_footsteps"] == 3
+
+
 def test_timed_sidesteps_close_on_the_original_goal(session):
     from s0_data.agent_synth.online import compile_command
 

@@ -1217,7 +1217,7 @@ def _plan_footsteps_O(
     g1_plus_flow: bool = False,
     retreat_rise: float = 0.,
     side_time_s: float | None = None,
-    forward_flow: bool = False,
+    forward_time_s: float = 0.,
 ) -> tuple[list[tuple[Side, np.ndarray, float]], float, float]:
     """Plan alternating footsteps in ``O`` and return ``(steps, path_len_m, abs_turn_rad)``."""
     if base_move.footsteps is not None:
@@ -1290,9 +1290,20 @@ def _plan_footsteps_O(
         proj_l = float(np.dot(start.sparse5_pos_O[4, :2], motion_dir))
         proj_r = float(np.dot(start.sparse5_pos_O[5, :2], motion_dir))
         lead_side = "left" if proj_l <= proj_r else "right"
+    start_xy = start.sparse5_pos_O[0, :2].copy()
+    if (forward_time_s >= 2. and n_strides == 2 and abs(turn_rad) < max_step_yaw
+            and abs(target_xy[1]) < .30 * target_xy[0]):
+        # In a two-stride plan the trailing foot goes directly to its final
+        # placement. Split a long swing only with 0.5 s per footfall to spare.
+        trailing = "right" if lead_side == "left" else "left"
+        foot = start.sparse5_pos_O[5 if trailing == "right" else 4, :2]
+        goal = _nominal_foot_xy_from_pelvis(start_xy + target_xy, turn_rad, nom, trailing, widen=widen)
+        leg = nom.z0 - np.mean(nom.pos[4:, 2])
+        if np.linalg.norm(goal - foot) > .70 * leg:
+            n_strides = 3
     # G1+ tracks longer forward carries more consistently with initial right
     # support. Keep the outer/trailing-foot rule for short or offset starts.
-    if forward_flow and n_strides >= 3 and abs(turn_rad) < max_step_yaw:
+    if forward_time_s and n_strides >= 3 and abs(turn_rad) < max_step_yaw:
         x, y = target_xy
         feet = start.sparse5_pos_O[4:6, :2] - start.sparse5_pos_O[0, :2]
         if (abs(y) <= .05 * n_strides and abs(y) < .30 * x
@@ -1301,7 +1312,6 @@ def _plan_footsteps_O(
             lead_side = "left"
     trail_side: Side = "right" if lead_side == "left" else "left"
 
-    start_xy = start.sparse5_pos_O[0, :2].copy()
     steps = []
     if abs(float(target_xy[1])) > 0.08 and abs(float(target_xy[1])) >= 0.5 * abs(float(target_xy[0])):
         # Lateral-dominant stepping: move lead then trail at each progress increment (zero leg crossing)
@@ -2327,7 +2337,7 @@ def compile_command(
     g1_plus_flow = g1_plus_flow and prof.name == "unitree_g1_plus"
     retreat_rise = 0.
     side_rate = 0.
-    forward_flow = False
+    forward_time_s = 0.
     if cmd.base_move is not None:
         if g1_plus_flow:
             retreat_rise = _retreat_rise(start, cmd)
@@ -2340,14 +2350,15 @@ def compile_command(
                 # Side sway and single-foot transfers have higher peak speeds
                 # than the centre translation. Reserve headroom before retiming.
                 rate = math.hypot(x, y) / cmd.duration_s
-                forward_flow = x > 0 and rate <= min(.30 * max_base_speed_mps, .15 * max_ankle_speed_mps)
+                if x > 0 and rate <= min(.30 * max_base_speed_mps, .15 * max_ankle_speed_mps):
+                    forward_time_s = cmd.duration_s * min(1., max_base_speed_mps / 1.4, max_ankle_speed_mps / 3.2)
                 if (abs(move.turn_deg) < 8. and abs(y) > max(.34, 4. * abs(x))
                         and rate <= min(.30 * max_base_speed_mps, .20 * max_ankle_speed_mps)):
                     # Tighter speed limits also need slower weight transfers.
                     side_rate = min(1., max_base_speed_mps / 1.4, max_ankle_speed_mps / 3.2)
         steps, base_path_len_m, base_turn_rad = _plan_footsteps_O(
             start, cmd.base_move, prof, nom, g1_plus_flow=g1_plus_flow, retreat_rise=retreat_rise,
-            side_time_s=cmd.duration_s * side_rate if side_rate else None, forward_flow=forward_flow,
+            side_time_s=cmd.duration_s * side_rate if side_rate else None, forward_time_s=forward_time_s,
         )
         if steps:
             r_state = RobotState(
