@@ -125,9 +125,17 @@ class AgentCommandGovernor:
         out[:, :3] = prev_frame[:, :3] + dp * scale
 
         max_da = self.cfg.max_ang_vel_radps * dt
-        ang = quat_angle_rad(prev_frame[:, 3:7], out[:, 3:7])
+        q0, q1 = prev_frame[:, 3:7], out[:, 3:7]
+        if self.cfg.walking_forward_kp is None:
+            ang = quat_angle_rad(q0, q1)
+        else:
+            # Both endpoints are unit quaternions. Near the slew boundary
+            # acos(dot) can underestimate the angle in float32. Use the
+            # shorter chord so q and -q still describe the same rotation.
+            chord = np.minimum(np.linalg.norm(q0 - q1, axis=-1), np.linalg.norm(q0 + q1, axis=-1))
+            ang = 4.0 * np.arcsin(0.5 * chord)
         alpha = np.where(ang > max_da, max_da / np.maximum(ang, 1e-8), 1.0)
-        out[:, 3:7] = quat_slerp(prev_frame[:, 3:7], out[:, 3:7], alpha)
+        out[:, 3:7] = quat_slerp(q0, q1, alpha)
         return out
 
     def _clamp_arm_reach(self, win: np.ndarray) -> np.ndarray:

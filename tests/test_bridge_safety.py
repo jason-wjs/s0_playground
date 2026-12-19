@@ -321,6 +321,25 @@ def test_walking_correction_preserves_lift_and_does_not_brake_other_targets():
     np.testing.assert_allclose(got, target, atol=1e-7)
 
 
+def test_walking_slew_near_angular_limit_is_independent_of_quaternion_sign():
+    gov = AgentCommandGovernor(GovernorConfig(walking_forward_kp=3.0, max_ang_vel_radps=8.0))
+    pose = np.zeros((6, 7), dtype=np.float32)
+    # A request at 8.1643 rad/s where the float32 dot product rounds up.
+    pose[:, 3:] = [-0.53160143, 0.59795398, 0.59648770, 0.06366740]
+    target = pose.copy()
+    target[:, 3:] = [0.51855642, -0.65382659, -0.54389608, -0.08824559]
+    target[::2, 3:] *= -1
+    gov.reset(pose, now_s=0.)
+    gov.ingest(Sparse5Frame(target, 0., 1), now_s=0.)
+    win = gov.step(now_s=0.)
+    q = np.concatenate((pose[None], win))[:, :, 3:].astype(float)
+    q /= np.linalg.norm(q, axis=-1, keepdims=True)
+    dot = np.abs(np.sum(q[:-1] * q[1:], axis=-1))
+    speed = 2 * np.arccos(np.minimum(dot, 1)) / gov.cfg.control_dt
+    np.testing.assert_allclose(speed[0], 8., rtol=0., atol=2e-5)
+    assert speed[1:].max() < .17
+
+
 def test_walking_correction_tracks_heading_and_decays_at_rest():
     gov = AgentCommandGovernor(GovernorConfig(drift_kp=0.5, walking_forward_kp=3.0))
     kp = np.zeros((6, 7), np.float32)
