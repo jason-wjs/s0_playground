@@ -20,7 +20,7 @@ import numpy as np
 import onnxruntime as ort
 
 from s0_assets.hands import _quat_wxyz_to_mat, compose_rigid_bodies
-from s0_data.agent_synth.online import CommandRejectedError, _yaw_from_quat_batch, quat_angle_rad
+from s0_data.agent_synth.online import CommandRejectedError, ObsFrameO, _yaw_from_quat_batch, quat_angle_rad
 from s0_dev.precision_v2 import (
     HZ, SIDES, _Stopped, _arrival, _check, _execute, _idle, _measured, _nominal,
     _session, _target,
@@ -206,6 +206,21 @@ def _score_stage(s, stage, meta):
     return out
 
 
+def _route_drift(frames, stages, initial, scores):
+    """Compose requested planar steps from a single origin, without re-anchoring on drift."""
+    route = ObsFrameO(initial["origin"], initial["yaw"])
+    for st, score in zip(stages, scores, strict=True):
+        move = st["command"].get("base_move", {})
+        xy = move.get("target_xy", [0., 0.])
+        yaw = route.yaw_w + np.radians(move.get("turn_deg", 0.))
+        route = ObsFrameO(route.O_to_world_point([*xy, 0.]), yaw)
+        frame = frames[score["scored_at"] - 1]
+        pos = frame["sparse5_meas_pos"][0, :2]
+        heading = _yaw_from_quat_batch(frame["sparse5_meas_quat"][0])
+        score["route_xy_mm"] = float(1000 * np.linalg.norm(pos - route.origin_w[:2]))
+        score["route_yaw_deg"] = float(abs((np.degrees(heading - yaw) + 180.) % 360. - 180.))
+
+
 def _issue(s, stage):
     cmd = stage["command"]
     frame, target = _target(s, cmd)
@@ -286,6 +301,7 @@ def _episode(s, case, traces, fixed):
         row["mass_kg"] = float(s.model.body_mass.sum())
         if row["status"] == "completed":
             row["stages"] = [_score_stage(s, st, m) for st, m in zip(case["stages"], meta, strict=True)]
+            _route_drift(s.frames, case["stages"], meta[0], row["stages"])
         if not s.frames or row["status"] == "non_finite":
             return row
         windows, actions, vel = map(np.asarray, (rec.windows, rec.actions, rec.vel))

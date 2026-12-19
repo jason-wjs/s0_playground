@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from s0_dev.precision_v2 import _session, run_precision
-from s0_dev.stability import _episode, _payload, _prefix_ticks
+from s0_dev.stability import _episode, _payload, _prefix_ticks, _route_drift
 from s0_dev.stability_cases import FAMILIES, TRANSFER, build_manifest
 from s0_dev.stability_metrics import (
     dynamics, failures, load_limits, phase_metrics, slip_mm, tail_metrics,
@@ -56,6 +56,22 @@ def test_geometry_pairing_and_no_shared_mutation():
     returns = build_manifest("return")
     assert len(returns) == 48 and seeds.isdisjoint(r["seed"] for r in returns)
     assert all(r["stages"][-2]["hold_ticks"] == 250 and r["stages"][-1]["kind"] == "walk" for r in returns)
+
+
+def test_route_drift_accumulates_in_the_original_frame():
+    # Turn 90 degrees from north and walk one metre west. Neither a short
+    # turn nor a subsequent stationary reach can reset the requested path.
+    stages = [dict(command={"base_move": m}) for m in ({"turn_deg": 90}, {"target_xy": [1., 0.]})]
+    stages.append(dict(command={"pelvis_z": .65}))
+    frames = []
+    for x, yaw in [(2., 170.), (1., -179.), (1.03, 180.), (1., 180.)]:
+        a = np.radians(yaw) / 2.
+        frames.append(dict(sparse5_meas_pos=np.array([[x, 3., .7]]),
+                           sparse5_meas_quat=np.array([[np.cos(a), 0., 0., np.sin(a)]])))
+    scores = [dict(scored_at=t) for t in (1, 2, 3)]
+    _route_drift(frames, stages, dict(origin=[2., 3., .76], yaw=np.pi/2), scores)
+    assert [s["route_xy_mm"] for s in scores] == pytest.approx([0., 0., 30.])
+    assert [s["route_yaw_deg"] for s in scores] == pytest.approx([10., 1., 0.])
 
 
 def test_duration_progress_and_invalid_thresholds(tmp_path):
