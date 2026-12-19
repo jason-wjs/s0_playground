@@ -1238,11 +1238,25 @@ class WebSimSession:
         return render_rgbd(self._renderer, self.data, self.world.head_cam_name)
 
     def _observe(self):
-        from scipy.spatial.transform import Rotation
-
-        from harness.env_adapter import add_axis_ticks, camera_intrinsics
+        from harness.env_adapter import add_axis_ticks
 
         rgb, depth = self._render_camera()
+        observation, exposure = self._sample_observation()
+        observation["rgb"] = add_axis_ticks(rgb)
+        self._publish_observation(observation["observation_id"], exposure, rgb, depth)
+        return observation
+
+    def _publish_observation(self, oid, exposure, rgb, depth):
+        self.latest_observation_id = oid
+        self._obs[oid] = _Exposure(rgb, depth, *exposure)
+        if len(self._obs) > 16:
+            self._obs.pop(next(iter(self._obs)))
+
+    def _sample_observation(self):
+        from scipy.spatial.transform import Rotation
+
+        from harness.env_adapter import camera_intrinsics
+
         cam = self.data.camera(self.world.head_cam_name)
         fovy = float(self.model.cam_fovy[cam.id])
         start = self._start(observation=True)
@@ -1282,13 +1296,10 @@ class WebSimSession:
             params["cam_rot_w"] = cam.xmat.reshape(3, 3).copy()
         self._obs_count += 1
         oid = f"obs_{self._obs_count:06d}"
-        self.latest_observation_id = oid
         # B1 keeps historical execution feedback for the paired ablation.
         # RGB-D unprojection uses the encoder estimate in both B1/B2.
         control_frame = self._start().obs_frame if self.feedback_mode == "b1" else start.obs_frame
-        self._obs[oid] = _Exposure(rgb, depth, params, control_frame, self._judge_frame(), self._seq)
-        if len(self._obs) > 16:
-            self._obs.pop(next(iter(self._obs)))
+        exposure = (params, control_frame, self._judge_frame(), self._seq)
         hands = {}
         for side in SIDES:
             pos, quat = start.palm_pose_O(side)
@@ -1316,7 +1327,6 @@ class WebSimSession:
             **proprioception,
             "observation_id": oid,
             "task_prompt": self.task_prompt,
-            "rgb": add_axis_ticks(rgb),
             "sim_time_s": self.data.time,
             "fell": self.fell,
             "hands": hands,
@@ -1324,7 +1334,7 @@ class WebSimSession:
             "pelvis_z_m": float(start.sparse5_pos_O[0, 2]),
             "torso_rpy_deg": torso.as_euler("xyz", degrees=True).tolist(),
             "camera": camera,
-        }
+        }, exposure
 
     def observe(self):
         return self._call(self._observe)
