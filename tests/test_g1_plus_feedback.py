@@ -380,6 +380,37 @@ def test_short_gaze_exposures_never_shorten_a_body_move_or_execute_past_a_stop()
         np.testing.assert_array_equal(s.sparse5_ref, ref)
 
 
+def test_b2_neck_setpoint_obeys_slew_limits_across_replan_and_surprise_cancel(tmp_path):
+    with _session() as s:
+        targets = [s.body.aux_target.copy()]
+        tick = s._tick
+
+        def record(*args, **kwargs):
+            tick(*args, **kwargs)
+            targets.append(s.body.aux_target.copy())
+
+        s._tick = record
+        r = s.execute({"duration_s": 1., "gaze": {"yaw_deg": 90, "pitch_deg": 35},
+                       "observe_at": [.32], "pause_after_observe": True})
+        assert r["status"] == "paused_for_replan" and r["steps_executed"] == 16
+        neck = r["observation"]["neck_state"]
+        assert neck["yaw_deg"] > 5
+        s._call(lambda: [s._idle() for _ in range(15)])
+        angles = np.degrees([f["qpos"][s.body.aux_q] for f in s.frames[16:]])
+        assert np.max(abs(angles - [neck["pitch_deg"], neck["yaw_deg"]])) < 1.5
+
+        reverse = {"duration_s": 1., "gaze": {"yaw_deg": -100}}
+        r = s._call(lambda: s._execute(reverse, None, "manual", False, False, max_steps=14))
+        assert r["status"] == "cancelled" and r["steps_executed"] == 14
+        s._call(lambda: [s._idle() for _ in range(40)])
+        speed = np.diff(np.degrees(targets), axis=0) * 50
+        assert abs(speed).max() <= 120 + 1e-8
+        assert abs(np.diff(speed, axis=0)).max() * 50 <= 400 + 1e-8
+        del s._tick
+        path = s.save_episode(tmp_path / "neck")
+    assert replay_episode_headless(path)["max_qpos_diff"] == 0.0
+
+
 def test_native_step_limit_wins_over_replan_without_late_grip_or_clock_advancement(monkeypatch):
     with _session() as s:
         limit = s._seq + 10

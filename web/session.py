@@ -995,6 +995,8 @@ class WebSimSession:
                 break
             if t == 0 and self.feedback_mode == "b2" and traj.notes["motion_duration_s"]:
                 self._anchor = _WristAnchor(command.get("hands", {}))
+            if t == 0 and self.feedback_mode == "b2" and ticks and command.get("pause_after_observe"):
+                self._gaze.stop_in_ticks = len(poses)
             if t == 0 and gaze:
                 self._gaze.requested_rate = math.radians(gaze.get("max_rate_deg_s", math.inf))
             if target_w is not None and (t == 0 or gaze.get("stabilize")):
@@ -1024,7 +1026,7 @@ class WebSimSession:
                 intermediate.append(self._observe())
                 if command.get("pause_after_observe"):
                     if self.gaze_capability != "locked":
-                        self._gaze.hold(self.data.qpos[self.body.aux_q])
+                        self._gaze.hold(self.data.qpos[self.body.aux_q], smooth=self.feedback_mode == "b2")
                         self._gaze_mode = "angles"
                     paused_for_replan = True
                     if self.feedback_mode != "b2":
@@ -1073,7 +1075,7 @@ class WebSimSession:
                 if traj.notes["num_footsteps"]:
                     self._hold_cancelled_step(command)
                 if self.gaze_capability != "locked":
-                    self._gaze.hold(self.data.qpos[self.body.aux_q])
+                    self._gaze.hold(self.data.qpos[self.body.aux_q], smooth=True)
                     self._gaze_mode = "angles"
             if paused_for_replan:
                 result["stop_reason"] = "observe_at"

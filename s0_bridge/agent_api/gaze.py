@@ -139,14 +139,18 @@ class GazeController:
         self.max_vel = math.radians(max_vel_deg_s)
         self.requested_rate = math.inf
         self.max_acc = math.radians(max_acc_deg_s2)
+        self.stop_in_ticks = 0
         self.goal = np.zeros(2)
         self.position = np.zeros(2)
         self.velocity = np.zeros(2)
 
-    def hold(self, angles):
-        """Stop at the observed viewpoint, accounting for neck PD tracking lag."""
-        self.position[:] = self.goal[:] = np.clip(angles, _LO, _HI)
-        self.velocity.fill(0)
+    def hold(self, angles, *, smooth=False):
+        """Hold the observed viewpoint. B2 retains the PD setpoint and braking ramp."""
+        self.stop_in_ticks = 0
+        self.goal[:] = np.clip(angles, _LO, _HI)
+        if not smooth:
+            self.position[:] = self.goal
+            self.velocity.fill(0)
 
     def step(self, dt=0.02):
         delta = np.clip(self.goal, _LO, _HI) - self.position
@@ -154,7 +158,13 @@ class GazeController:
         # Sum the discrete braking ramp v, v-dv, ... to stop exactly on goal.
         n = np.maximum(1, np.ceil((np.sqrt(1 + 8 * abs(delta) / (dv * dt)) - 1) / 2))
         speed = abs(delta) / (n * dt) + (n - 1) * dv / 2
-        desired = np.sign(delta) * np.minimum(min(self.max_vel, self.requested_rate), speed)
+        limit = min(self.max_vel, self.requested_rate)
+        if self.stop_in_ticks:
+            # A view that ends a command has a fixed deadline. Reserve enough
+            # deceleration to reach zero setpoint speed on the exposure tick.
+            self.stop_in_ticks -= 1
+            limit = min(limit, self.stop_in_ticks * dv)
+        desired = np.sign(delta) * np.minimum(limit, speed)
         self.velocity += np.clip(desired - self.velocity, -dv, dv)
         self.position = np.clip(self.position + self.velocity * dt, _LO, _HI)
         return self.position
