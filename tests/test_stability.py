@@ -627,6 +627,31 @@ def test_stationary_home_settles_implicit_feet_without_a_step(session):
     np.testing.assert_allclose(raised.sparse5_quat_O[-1, 4], feet[0], atol=1.e-6)
 
 
+def test_high_carry_crouch_brakes_early_without_buying_time(session):
+    from s0_data.agent_synth.online import compile_command
+
+    start = session._call(session._start)
+    hands = {s: {"waypoints": [{"pos": [.36, y, .84], "orientation": "inward"}]}
+             for s, y in (("left", .2), ("right", -.2))}
+    cmd = dict(pelvis_z=.65, torso_rpy_deg=[0, 24, 0], hands=hands, duration_s=1.5, wait_s=.2)
+    original = compile_command(start, cmd, g1_plus_flow=True, auto_slow=False)
+    early = compile_command(start, cmd, g1_plus_flow=True)
+    assert early.sparse5_pos_O[37, 0, 2] < original.sparse5_pos_O[37, 0, 2] - .01
+    assert len(early.sparse5_pos_O) == len(original.sparse5_pos_O) == 86
+    for field in ("sparse5_pos_O", "sparse5_quat_O"):
+        np.testing.assert_allclose(getattr(early, field)[[0, 75, -1]], getattr(original, field)[[0, 75, -1]], atol=1.e-6)
+    # An advance must not force a stretch or override explicit timing.
+    limit = original.notes["max_base_speed_mps"] * 1.001
+    assert early.notes["max_base_speed_mps"] > limit
+    limited = compile_command(start, cmd, g1_plus_flow=True, max_base_speed_mps=limit)
+    longer = compile_command(start, {**cmd, "wait_s": .4}, g1_plus_flow=True)
+    np.testing.assert_array_equal(longer.sparse5_pos_O[:76], original.sparse5_pos_O[:76])
+    hands["left"]["waypoints"][0]["t_frac"] = 1.
+    timed = compile_command(start, cmd, g1_plus_flow=True)
+    for same in (limited, timed):
+        np.testing.assert_array_equal(same.sparse5_pos_O, original.sparse5_pos_O)
+
+
 def test_rising_retreat_respects_goals_and_explicit_steps(session):
     from s0_data.agent_synth.online import OnlineStartState, compile_command
 

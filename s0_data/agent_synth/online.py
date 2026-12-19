@@ -1652,6 +1652,23 @@ def _g1_hip_shift(pos: np.ndarray, quat: np.ndarray, ramp: np.ndarray) -> np.nda
     return ramp * np.clip(-excess / (1.0 - 0.188 - 2 * 0.060), -0.06, 0.0)
 
 
+def _high_carry_crouch(start: OnlineStartState, cmd: Sparse5Command) -> bool:
+    """A two-hand descent with no intermediate targets or explicit waypoint timing."""
+    if (cmd.base_move is not None or cmd.ankles is not None or cmd.recover or cmd.arm_mode == "recover"
+            or cmd.pelvis_z is None or cmd.pelvis_z >= min(.70, start.sparse5_pos_O[0, 2] - .04)
+            or cmd.wait_s >= .40
+            or len(cmd.hands) != 2):
+        return False
+    for hand in cmd.hands.values():
+        if hand.frame != "O" or len(hand.waypoints) != 1:
+            return False
+        wp = hand.waypoints[0]
+        if (wp.t_frac is not None or wp.duration_s is not None or wp.pos[2] <= cmd.pelvis_z + .04
+                or not isinstance(wp.orientation, str) or wp.orientation != "inward"):
+            return False
+    return True
+
+
 def _synthesize_motion_pass(
     start: OnlineStartState,
     cmd: Sparse5Command,
@@ -1665,6 +1682,7 @@ def _synthesize_motion_pass(
     stretch_explicit_durations: bool = False,
     enable_com_balance: bool = False,
     g1_plus_flow: bool = False,
+    advance_crouch: bool = False,
 ) -> tuple[
     np.ndarray,  # s5_pos_O (N, 6, 3)
     np.ndarray,  # s5_quat_O (N, 6, 4)
@@ -1675,6 +1693,13 @@ def _synthesize_motion_pass(
     n_frames = max(2, int(round(motion_dur_s * fps)) + 1)
     times = np.linspace(0.0, motion_dur_s, n_frames)
     u = times / max(motion_dur_s, 1e-9)
+    if advance_crouch:
+        # Give shoulders time to brake while the knees flex. Move wrists and
+        # body along one smooth clock, keeping both ends and the wait fixed.
+        # Fade out the advance when the command already allows 200–400 ms
+        # to settle. A long wait needs no change to the approach.
+        u = u + .30 * min_jerk((.40 - cmd.wait_s) / .20) * u * (1. - u)
+        times = u * motion_dur_s
     s_u = min_jerk(u)
 
     z_start = float(start.sparse5_pos_O[0, 2])
@@ -2453,7 +2478,8 @@ def compile_command(
     stretched = False
     stretched_duration_s: float | None = None
     stretch_explicit_durations = False
-    max_stretch_iters = 3
+    advance_crouch = g1_plus_flow and use_auto_slow and _high_carry_crouch(start, cmd)
+    max_stretch_iters = 3 + int(advance_crouch)
 
     for _iter in range(max_stretch_iters + 1):
         if stretched and (retreat_rise or side_rate):
@@ -2477,6 +2503,7 @@ def compile_command(
             base_chunk_nat,
             enable_com_balance=enable_com_balance,
             g1_plus_flow=g1_plus_flow,
+            advance_crouch=advance_crouch,
             stretch_explicit_durations=stretch_explicit_durations,
         )
         speeds, wrist_side_speeds, ankle_side_speeds = _measure_peak_speeds(s5_pos_O, s5_quat_O, cmd, fps)
@@ -2493,6 +2520,10 @@ def compile_command(
         )
         if ratio <= 1.0 + 1e-3:
             break
+        if advance_crouch:
+            # Keep the original timing whenever the advance would need extra time.
+            advance_crouch = False
+            continue
         if gait_ratio > 1.0 + 1e-3:
             # Give the current steps more time. Adding a pair here could
             # accelerate the lateral weight transfer on each retry.
