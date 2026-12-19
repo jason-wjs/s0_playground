@@ -212,9 +212,9 @@ class G1PlusPreview:
         if self.landing is None:
             if self.previous is None or np.max(np.abs(self.previous[0, :, :3] - self.previous[-1, :, :3])) <= 1.e-4:
                 return window
-            # Only the already received 200 ms preview is available. Lower the
-            # swinging foot over 180 ms and arrive with a level sole.
-            plan = self.previous[:10].copy()
+            # Use the last received sample plus all ten future ticks. The
+            # foot lands level at the end of that 200 ms preview.
+            plan = self.previous.copy()
             floor = plan[-1, 4:, 2].min()
             moving = plan[:, 4:, 2].max(axis=0) > floor + .008
             ramp = np.linspace(0., 1., len(plan)) ** 2
@@ -233,7 +233,7 @@ class G1PlusPreview:
             self.landing = plan
             self.idle_step = self.resume_step = 0
         self.idle_step += 1
-        return self.landing[np.minimum(self.idle_step + np.arange(11), 9)]
+        return self.landing[np.minimum(self.idle_step + np.arange(11), len(self.landing) - 1)]
 
     def _splice(self, window, idle):
         if idle:
@@ -351,13 +351,13 @@ class G1PlusPreview:
         # the planted feet can make the knees oscillate. Match the measured
         # separation gradually without moving the stance midpoint or the goal.
         correction = 0. if self.move else self.stance
-        landed = (self.idle_step >= len(self.landing) if self.landing is not None
-                  else self.move.get("target_xy") is not None)
+        auto_move = bool(self.move) and self.move.get("footsteps") is None
+        landed = self.landing is None or self.idle_step >= len(self.landing)
         # During a rising retreat the requested wait can already be part of
         # the active stream. Begin settling once the complete preview is still.
         at_rest = (self.retreat_rise and self.retreat_tick
                    and np.ptp(window[:, :, :3], axis=0).max() < 1.e-4)
-        if (idle or at_rest) and self.move and landed:
+        if (idle or at_rest) and auto_move and landed:
             feet = self.odom.fk.xpos[self.odom.feet, :2]
             delta = feet - (window[0, 4:, :2] - window[0, 0, :2])
             delta -= delta.mean(axis=0)

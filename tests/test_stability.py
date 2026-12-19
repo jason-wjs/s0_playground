@@ -448,6 +448,21 @@ def test_idle_walk_settles_stance_without_overriding_explicit_feet(session):
         for _ in range(30):
             p.condition(out, joints, attitude, idle=True)
         assert not p.stance.any()
+        # An interrupted explicit swing is still an explicit foot placement.
+        swing = poses.copy()
+        swing[:, 5, 0] += np.linspace(0., .12, 11)
+        p.condition(swing, joints, attitude, idle=False)
+        for _ in range(30):
+            p.condition(poses, joints, attitude, idle=True)
+        assert p.landing is not None and not p.stance.any()
+
+        # A pure turn has an implicit zero translation and uses automatic steps.
+        p.reset()
+        p.begin({"base_move": {"turn_deg": 90.}})
+        p.condition(poses, joints, attitude, idle=False)
+        for _ in range(60):
+            p.condition(poses, joints, attitude, idle=True)
+        assert -.018 < p.stance[0, 0] < -.016
 
     session._call(probe)
 
@@ -469,6 +484,7 @@ def test_flow_landing_uses_received_preview_and_reset_clears_corrections(session
         for _ in range(25):
             out = controller.condition(hold, joints, attitude, idle=True)
         np.testing.assert_array_equal(poses, initial)
+        np.testing.assert_array_equal(controller.landing[:, 4, :2], initial[:, 4, :2])
         assert out[0, 4, 2] == pytest.approx(out[0, 5, 2])
         assert poses[0, 4, 0] < out[0, 4, 0] <= poses[-1, 4, 0]
         # During a pause, correct the distance between the planted feet without
