@@ -24,8 +24,11 @@ def read_run(path):
     result = json.loads((path / "result.json").read_text())
     if any(result.get(k) != v for k, v in header.items()) or header["manifest_sha256"] != digest(cases):
         raise ValueError(f"Invalid provenance: {path}")
-    if header["split"] in {"transfer", "final"} and cases != build_manifest(header["split"]):
-        raise ValueError("Changed acceptance cases")
+    if header["split"] in {"transfer", "final"}:
+        if header.get("mode") != "end_to_end":
+            raise ValueError("Acceptance requires end-to-end runs")
+        if cases != build_manifest(header["split"]):
+            raise ValueError("Changed acceptance cases")
     limits = header["limits"]
     check_limits(limits, header["split"])
     rows = [json.loads(line) for line in (path / "episodes.jsonl").read_text().splitlines()]

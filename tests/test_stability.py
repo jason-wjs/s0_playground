@@ -231,6 +231,19 @@ def test_paired_interval_resamples_whole_geometry_and_checks_identity():
     assert diff["geometries"] == 16 and diff["ci95"] == [.25, .25]
 
 
+@pytest.mark.parametrize("split", ["final", "transfer"])
+def test_acceptance_reader_rejects_fixed_inputs(tmp_path, split):
+    from s0_dev.stability_cases import digest
+    from s0_dev.stability_compare import read_run
+
+    header = dict(schema="s0.stability.v5", reference="baseline", split=split,
+                  manifest_sha256=digest([]), mode="fixed", feedback="b2")
+    (tmp_path / "manifest.json").write_text(json.dumps(dict(header, cases=[])))
+    (tmp_path / "result.json").write_text(json.dumps(header))
+    with pytest.raises(ValueError, match="end-to-end"):
+        read_run(tmp_path)
+
+
 def test_invalid_gain_and_fixed_tapes_after_early_exit(monkeypatch):
     from s0_dev import stability_compare as sc
 

@@ -26,6 +26,31 @@ from scripts import build_g1_hold_dataset as builder
 ROBOT = "unitree_g1_plus"
 
 
+def test_average_actor_keeps_frozen_tensors_and_rejects_incompatible_inputs(tmp_path):
+    from scripts.average_g1_plus_policy import average
+
+    def save(name, seed, value, scale=1.):
+        path = tmp_path / name
+        args = dict(robot=ROBOT, interface="sparse5", seed=seed, init="parent")
+        actor = {"enc.0.weight": torch.tensor([value]), "dec.0.weight": torch.tensor([-value]),
+                 "scale": torch.tensor([scale])}
+        torch.save(dict(args=args, iteration=6000, pi=actor), path)
+        return path
+
+    a, b = save("a", 0, 1.), save("b", 101, 3.)
+    mix = average([a, b], [.25, .75])
+    assert [s["seed"] for s in mix["mix"]] == [0, 101]
+    assert {k: v.item() for k, v in mix["pi"].items()} == {
+        "enc.0.weight": 2.5, "dec.0.weight": -2.5, "scale": 1.,
+    }
+    with pytest.raises(ValueError, match="summing to one"):
+        average([a, b], [.25, .5])
+    with pytest.raises(ValueError, match="Duplicate seed"):
+        average([a, a], [.5, .5])
+    with pytest.raises(ValueError, match="frozen tensor"):
+        average([a, save("other", 202, 3., scale=2.)], [.5, .5])
+
+
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
     monkeypatch.setenv("PM_MOTION_CACHE", "0")
