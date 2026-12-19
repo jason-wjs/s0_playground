@@ -280,7 +280,9 @@ def public_response(response, op=None, *, feedback_mode="b0", motion_receipt=Fal
     if not isinstance(response, dict):
         return {}
     out = _project(response, {**_COMMON, **fields})
-    if "observation" not in out or out.get("status") not in ("ok", "paused_for_replan", "stopped"):
+    steps = out.get("steps_executed")
+    if ("observation" not in out or out.get("status") not in ("ok", "paused_for_replan", "stopped")
+            or type(steps) is not int or steps <= 0):
         out.pop("motion_estimate", None)
     if feedback_mode == "b1" and out.get("reason") in _B1_ADVICE:
         out["message"] = _B1_ADVICE[out["reason"]]

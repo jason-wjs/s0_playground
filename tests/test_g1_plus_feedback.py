@@ -339,6 +339,9 @@ def test_b2_motion_estimate_follows_the_exposure_and_plan(tmp_path):
         assert "motion_estimate" not in broker.handle_request("execute", {"observation_id": oid, "command": cmd})
         for other in ("b0", "b1", "b2"):
             assert "motion_estimate" not in public_response(result, "execute", feedback_mode=other)
+        for steps in (0, -1, True, None):
+            stopped = dict(result, status="stopped", steps_executed=steps)
+            assert "motion_estimate" not in public_response(stopped, "execute", feedback_mode="b2", motion_receipt=True)
         for patch in ({"delta_xy_m": [0, 0, 0]}, {"yaw_error_deg": float("inf")},
                       {"right_palm_error_m": [0, False, 0]}, {"gaze_offset_deg": 181}, {"xpos": [0, 0, 0]}):
             raw = dict(result, motion_estimate={**estimate, **patch})
