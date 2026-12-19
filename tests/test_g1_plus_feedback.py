@@ -301,6 +301,28 @@ def test_b2_editor_builds_from_the_estimate_even_if_telemetry_drifts(monkeypatch
         app.close()
 
 
+def test_posture_sequence_keeps_the_stance_but_uses_the_live_gaze_frame():
+    bend = {"pelvis_z": 0.64, "torso_rpy_deg": [0, 24, 0], "duration_s": 1.24}
+    stand = {"pelvis_z": 0.75, "torso_rpy_deg": [0, 0, 0], "duration_s": 1.24}
+    point = [0.4, 0.12, 0.12]
+    with _session() as s:
+        assert s.execute(bend, observe=False)["status"] == "ok"
+        held = s.sparse5_ref.copy()
+        assert s.execute({"gaze": {"pitch_deg": 8}, "duration_s": 0.4}, observe=False)["status"] == "ok"
+        assert s.preview_command({"pelvis_z": 3})["status"] == "rejected"
+        _, traj, target = s._call(lambda: s._compile(dict(stand, gaze={"target_O": point})))
+        np.testing.assert_allclose(target, s._start().obs_frame.O_to_world_point(point), atol=1e-8)
+        np.testing.assert_allclose(traj.sparse5_pos_W[-1, 2:], held[2:, :3], atol=1e-6)
+        assert np.linalg.norm(held[2:, :3] - s._control_pose[2:, :3]) > 1e-3
+
+        # A new arm plan starts at the measured pose. The next bend must
+        # not restore the pre-action wrists, even after a preview.
+        release = {"hands": {"right": {"grip": "open"}}, "duration_s": 0.5}
+        assert s.execute(release, observe=False)["status"] == "ok"
+        plan = s.preview_command(stand)
+        np.testing.assert_allclose(plan["positions"][-1, 2:], s._control_pose[2:, :3], atol=1e-6)
+
+
 def test_invalid_dynamics_aborts_instead_of_returning_a_fall():
     with _session() as s:
         s.data.warning.number[mj.mjtWarning.mjWARN_BADQACC] = 1
