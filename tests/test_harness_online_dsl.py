@@ -685,6 +685,48 @@ def test_explicit_pelvis_grip_moves_with_rise_using_the_measured_offset():
         assert old.finger_schedule == new.finger_schedule
 
 
+def test_release_tracks_each_hands_compiled_waypoint_and_respects_a_replan():
+    state = OnlineStartState.from_nominal("unitree_g1_plus")
+    hands = {}
+    for side, index in (("left", 1), ("right", 2)):
+        pos = state.palm_pose_W(side)[0]
+        hands[side] = dict(grip="open", grip_at=f"waypoint_{index}", waypoints=[
+            dict(pos=pos.tolist(), t_frac=.251), dict(pos=pos.tolist(), t_frac=.75)
+        ])
+    cmd = dict(duration_s=1., wait_s=.4, hands=hands)
+    with pytest.raises(CommandRejectedError, match="grip_at"):
+        compile_command(state, cmd)
+    compiler = OnlineSparse5Compiler(waypoint_release=True)
+    path = compiler.compile(state, cmd)
+    assert path.finger_schedule == [(13, "left", "open"), (38, "right", "open")]
+    assert path.control_intervals(.5).finger_schedule == [(12, "left", "open")]
+    assert path.control_intervals(.1).finger_schedule == []
+    # No change to arm motion, commanded duration or the stationary tail.
+    baseline = compile_command(state, {**cmd, "hands": {s: dict(h, grip_at="end") for s, h in hands.items()}})
+    np.testing.assert_array_equal(path.sparse5_pos_W, baseline.sparse5_pos_W)
+    np.testing.assert_array_equal(path.sparse5_quat_W, baseline.sparse5_quat_W)
+    hand = hands["right"]
+    for invalid in (dict(grip="power"), dict(grip=None), dict(grip_at="waypoint_0"),
+                    dict(grip_at="waypoint_3"), dict(grip_at=0.5), dict(grip_at=[])):
+        with pytest.raises(CommandRejectedError, match="grip_at"):
+            compiler.compile(state, dict(cmd, hands={"right": dict(hand, **invalid)}))
+
+
+def test_release_follows_rescaled_segment_times():
+    state = OnlineStartState.from_nominal("unitree_g1_plus")
+    pos = state.palm_pose_W("right")[0]
+    cmd = dict(duration_s=.8, wait_s=.2, hands={"right": dict(
+        grip="open", grip_at="waypoint_1", waypoints=[
+            dict(pos=(pos + [.06, 0, .06]).tolist(), duration_s=.2),
+            dict(pos=pos.tolist(), duration_s=.6),
+        ],
+    )})
+    traj = compile_command(state, cmd, waypoint_release=True, max_wrist_speed_mps=.25)
+    steps = len(traj.sparse5_pos_W) - 1 - 10
+    assert steps > 40
+    assert traj.finger_schedule == [(math.ceil(.25 * steps), "right", "open")]
+
+
 def test_short_sidestep_and_retreat_retain_the_original_sway():
     start = OnlineStartState.from_nominal("unitree_g1_plus")
     for xy in ([0, 0.28], [-0.22, 0], [0, 0]):

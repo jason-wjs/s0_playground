@@ -414,8 +414,15 @@ def tools_for_gaze(gaze_capability="locked", *, measurement_refs=False, grip_mod
         }
         numeric = _HAND_COMMAND_SCHEMA["properties"]["waypoints"]["items"]["properties"]["pos"]
         for hand in props["hands"]["properties"].values():
-            waypoint = hand["properties"]["waypoints"]["items"]["properties"]
+            fields = hand["properties"]
+            waypoint = fields["waypoints"]["items"]["properties"]
             waypoint["pos"] = {"oneOf": [deepcopy(numeric), reference]}
+            if "grip_at" in fields:
+                count = fields["waypoints"]["maxItems"]
+                fields["grip_at"].update(
+                    enum=["start", "end", *(f"waypoint_{i + 1}" for i in range(count))],
+                    description="With grip=open only, waypoint_N starts opening at that planned waypoint (1-based).",
+                )
     if gaze_capability == "locked":
         return tools
     angles = {

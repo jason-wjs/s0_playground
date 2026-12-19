@@ -425,6 +425,24 @@ def test_native_step_limit_wins_over_replan_without_late_grip_or_clock_advanceme
             assert s.grip["right"] == "open" and "intermediate_observations" not in result
 
 
+def test_b2_replan_drops_future_release_but_applies_one_at_the_exposure(tmp_path):
+    with _session() as s:
+        closed = s.execute(dict(duration_s=.5, hands={"right": {"grip": "power", "grip_at": "start"}}))
+        obs = closed["observation"]
+        for fraction, expected in ((.25, "power"), (.5, "open")):
+            pos = obs["hands"]["right"]["palm_pos_O"]
+            hand = dict(grip="open", grip_at="waypoint_2", waypoints=[
+                dict(pos=pos, t_frac=t) for t in (.25, .5, 1.)
+            ])
+            move = dict(duration_s=1.6, hands={"right": hand}, observe_at=[fraction], pause_after_observe=True)
+            result = s.execute(move, obs["observation_id"])
+            assert result["status"] == "paused_for_replan"
+            obs = result["observation"]
+            assert s.grip["right"] == obs["hands"]["right"]["grip"] == expected
+        path = s.save_episode(tmp_path / "waypoint_release")
+    assert replay_episode_headless(path)["max_qpos_diff"] == 0.
+
+
 def test_b2_pause_stops_at_exposure_and_revokes_the_previous_observation(tmp_path):
     with _session() as s:
         obs = s.observe()
@@ -569,6 +587,10 @@ def test_measured_waypoints_require_current_public_points_and_a_fixed_frame():
     assert "measurement_id" not in json.dumps(tools_for_gaze("full"))
     execute = next(t for t in tools if t["name"] == "robot_execute")
     command = execute["inputSchema"]["properties"]["command"]["properties"]
+    for hand in command["hands"]["properties"].values():
+        timings = hand["properties"]["grip_at"]["enum"]
+        assert timings == ["start", "end", *(f"waypoint_{n}" for n in range(1, 13))]
+    assert "waypoint_1" not in json.dumps(tools_for_gaze("full"))
     assert "norm_xy" in json.dumps(command["gaze"]["properties"]["target_O"])
     prompt = build_codex_system_prompt("Reach", 2, measurement_refs=True)
     assert "norm_xy" in prompt and "then `robot_perceive`" not in prompt

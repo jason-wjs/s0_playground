@@ -66,13 +66,14 @@ from .core.upper_body import (
 Side = Literal["left", "right"]
 HandFrame = Literal["O", "pelvis"]
 GripMode = Literal["open", "closed", "power", "pinch", "lateral"]
-GripTiming = Literal["start", "end"]
+GripTiming = str  # start, end or an explicitly enabled waypoint_N release
 PalmPreset = Literal["inward", "down", "up", "forward"]
 
 VALID_SIDES: frozenset[str] = frozenset({"left", "right"})
 VALID_HAND_FRAMES: frozenset[str] = frozenset({"O", "pelvis"})
 VALID_GRIP_MODES: frozenset[str] = frozenset({"open", "closed", "power", "pinch", "lateral"})
 VALID_GRIP_TIMINGS: frozenset[str] = frozenset({"start", "end"})
+_RELEASE_AT = {f"waypoint_{i + 1}": i for i in range(12)}
 VALID_PALM_PRESETS: frozenset[str] = frozenset({"inward", "down", "up", "forward"})
 
 _TOP_LEVEL_KEYS: frozenset[str] = frozenset(
@@ -946,7 +947,7 @@ def _parse_hand_command(side: Side, raw: Any) -> HandCommand:
         )
 
     frame = raw.get("frame", "O")
-    if frame not in VALID_HAND_FRAMES:
+    if not isinstance(frame, str) or frame not in VALID_HAND_FRAMES:
         raise CommandRejectedError(
             "INVALID_SCHEMA",
             f"hands.{side}.frame must be 'O' or 'pelvis', got {frame!r}",
@@ -954,17 +955,10 @@ def _parse_hand_command(side: Side, raw: Any) -> HandCommand:
 
     home = bool(raw.get("home", False))
     grip = raw.get("grip", None)
-    if grip is not None and grip not in VALID_GRIP_MODES:
+    if grip is not None and (not isinstance(grip, str) or grip not in VALID_GRIP_MODES):
         raise CommandRejectedError(
             "INVALID_SCHEMA",
             f"hands.{side}.grip must be one of {sorted(VALID_GRIP_MODES)}, got {grip!r}",
-        )
-
-    grip_at = raw.get("grip_at", "end")
-    if grip_at not in VALID_GRIP_TIMINGS:
-        raise CommandRejectedError(
-            "INVALID_SCHEMA",
-            f"hands.{side}.grip_at must be 'start' or 'end', got {grip_at!r}",
         )
 
     waypoints: list[PalmWaypoint] = []
@@ -1032,7 +1026,7 @@ def _parse_hand_command(side: Side, raw: Any) -> HandCommand:
         waypoints=waypoints,
         home=home,
         grip=grip,  # type: ignore[arg-type]
-        grip_at=grip_at,  # type: ignore[arg-type]
+        grip_at=raw.get("grip_at", "end"),
     )
 
 
@@ -1084,10 +1078,26 @@ def _validate_arm_options(mode, recover):
         raise CommandRejectedError("INVALID_SCHEMA", "recover must be a boolean")
 
 
-def parse_command(raw: dict[str, Any] | Sparse5Command) -> Sparse5Command:
+def _validate_grip_timing(hands: dict[Side, HandCommand], waypoint_release: bool) -> None:
+    for side, hand in hands.items():
+        at = hand.grip_at
+        if isinstance(at, str):
+            if at in VALID_GRIP_TIMINGS:
+                continue
+            if (waypoint_release and hand.grip == "open" and at in _RELEASE_AT
+                    and _RELEASE_AT[at] < len(hand.waypoints)):
+                continue
+        msg = f"hands.{side}.grip_at must be 'start' or 'end'"
+        if waypoint_release:
+            msg += ", or 'waypoint_N' for grip='open' at an existing waypoint (count from 1)"
+        raise CommandRejectedError("INVALID_SCHEMA", msg)
+
+
+def parse_command(raw: dict[str, Any] | Sparse5Command, *, waypoint_release: bool = False) -> Sparse5Command:
     """Parse and strictly validate a raw dictionary into a ``Sparse5Command``."""
     if isinstance(raw, Sparse5Command):
         _validate_arm_options(raw.arm_mode, raw.recover)
+        _validate_grip_timing(raw.hands, waypoint_release)
         return raw
     if not isinstance(raw, dict):
         raise CommandRejectedError("INVALID_SCHEMA", f"Command must be a dict, got {type(raw).__name__}")
@@ -1172,6 +1182,7 @@ def parse_command(raw: dict[str, Any] | Sparse5Command) -> Sparse5Command:
                     "INVALID_SCHEMA", f"Invalid hand side {side!r}; expected 'left' or 'right'"
                 )
             hands[side] = _parse_hand_command(side, h_spec)  # type: ignore[arg-type, index]
+        _validate_grip_timing(hands, waypoint_release)
 
     ankles: dict[Side, list[AnkleWaypoint]] | None = None
     if raw.get("ankles") is not None:
@@ -2403,6 +2414,7 @@ def compile_command(
     waist_pitch_bounds_deg: tuple[float, float] | None = None,
     enable_com_balance: bool = False,
     g1_plus_motion: bool = False,
+    waypoint_release: bool = False,
 ) -> CompiledTrajectory:
     """Compile a high-level ``Sparse5Command`` from live ``OnlineStartState`` into a 50 Hz trajectory."""
     t_start = time.perf_counter()
@@ -2413,7 +2425,7 @@ def compile_command(
     if max_duration_s <= 0.0 or not math.isfinite(max_duration_s):
         raise ValueError(f"max_duration_s must be positive finite, got {max_duration_s}")
 
-    cmd = parse_command(command)
+    cmd = parse_command(command, waypoint_release=waypoint_release)
     if auto_slow is not None:
         use_auto_slow = bool(auto_slow)
     elif cmd.auto_slow is not None:
@@ -2755,6 +2767,12 @@ def compile_command(
         hcmd = cmd.hands.get(side)
         if hcmd is not None and hcmd.grip is not None:
             f_idx = 0 if hcmd.grip_at == "start" else (n_motion - 1)
+            if hcmd.grip_at in _RELEASE_AT:
+                # Use the final, possibly stretched knot and the first sample
+                # at or after it. wait_s is outside the motion time base.
+                _, tk, _ = cmd_wrist_wps[side][_RELEASE_AT[hcmd.grip_at]]
+                tick = math.ceil(tk * (n_motion - 1) / motion_dur_s - 1e-9)
+                f_idx = min(n_motion - 1, max(1, tick))
             finger_schedule.append((f_idx, side, hcmd.grip))
     finger_schedule.sort(key=lambda item: (item[0], item[1]))
 
@@ -2850,6 +2868,7 @@ class OnlineSparse5Compiler:
     waist_pitch_bounds_deg: tuple[float, float] | None = None
     enable_com_balance: bool = False
     g1_plus_motion: bool = False
+    waypoint_release: bool = False
 
     def compile(
         self,
@@ -2880,6 +2899,7 @@ class OnlineSparse5Compiler:
             waist_pitch_bounds_deg=self.waist_pitch_bounds_deg,
             enable_com_balance=self.enable_com_balance,
             g1_plus_motion=self.g1_plus_motion,
+            waypoint_release=self.waypoint_release,
         )
 
 

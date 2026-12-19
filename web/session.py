@@ -303,6 +303,7 @@ class WebSimSession:
             waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high))),
             g1_plus_motion=feedback_mode == "b2",
             enable_com_balance=feedback_mode == "b2",
+            waypoint_release=self.odometry is not None and self.world.hand_id != "none",
         )
         self.grip_modes = () if self.world.hand_id == "none" else ("open", "closed", "power", "pinch")
         self.governor = AgentCommandGovernor(

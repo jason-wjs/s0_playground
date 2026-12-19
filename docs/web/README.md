@@ -181,6 +181,10 @@ The Web DSL, palm gizmos, tracking errors and observations use the grasp pocket 
 
 Use `closed` for a moderate wrap, `power` for maximum curl and `pinch` for a small edge. Each change takes 0.30 s of **simulation** time from `grip_at`. Opening unloads finger pressure for the first 60 ms. Give an end-of-motion grip at least 0.4 s of `wait_s` before lifting or withdrawing. Pausing also pauses an unfinished transition. The reported grip is the command. Check the image before moving a load.
 
+G1+ B1/B2 sessions with fingers also accept `grip="open", grip_at="waypoint_2"` to begin opening at the second planned waypoint of that hand. Count from 1. This uses the first control sample at or after the waypoint, even when the body lags. A speed adjustment also retimes the release. Stopping before it cancels it. No extra hold or contact detection is implied.
+
+Use a combined move only when the support height and exit path are clear. For example, in a 3 s motion place at `t_frac=0.5`, repeat the same pose at `0.64` for 0.42 s of opening time, then move away from the palm surface and slightly back along the finger axis. Otherwise, separate placement and withdrawal to inspect the result in between.
+
 The inspector flags a sustained loss of external finger pressure during idle. The warning needs 100 ms above 0.1 N followed by 100 ms below or at that threshold. It cannot distinguish a dropped item from a supported one. The scene verifier still evaluates the physical outcome.
 
 The Web Dex3 model uses an elliptic friction cone with `impratio=10` for the whole world, torsional friction on the hands and rounded proximal thumb collisions. No changes to the training XML, palm sites, tracker, motor limits or sliding friction are needed.
