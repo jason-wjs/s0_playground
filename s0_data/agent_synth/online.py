@@ -1188,6 +1188,24 @@ class CompiledTrajectory:
 # ---------------------------------------------------------------------------
 
 
+def _retreat_rise(start: OnlineStartState, cmd: Sparse5Command) -> float:
+    """How much of a short backward step coincides with straightening the torso."""
+    move = cmd.base_move
+    if (move.footsteps is not None or move.target_xy is None or abs(move.turn_deg) > 10.
+            or cmd.duration_s is None or cmd.torso_rpy_deg is None
+            or any(hand.frame == "O" for hand in cmd.hands.values())):
+        return 0.
+    x, y = move.target_xy
+    if x >= -.08 or abs(y) > .06 or math.hypot(x, y) > .24:
+        return 0.
+    w, qx, qy, qz = start.sparse5_quat_O[1]
+    # Difference in sin(pitch) is independent of the initial heading.
+    pitch = 2. * (w*qy - qx*qz)
+    rise = pitch - max(0., math.sin(math.radians(cmd.torso_rpy_deg[1])))
+    return float(min_jerk((pitch - .09) / .12) * min_jerk((rise - .04) / .22)
+                 * min_jerk((1.35 - cmd.duration_s) / .55) * min_jerk(-x / .12))
+
+
 def _plan_footsteps_O(
     start: OnlineStartState,
     base_move: BaseMoveSpec,
@@ -1195,6 +1213,7 @@ def _plan_footsteps_O(
     nom: NominalPose,
     *,
     g1_plus_flow: bool = False,
+    retreat_rise: float = 0.,
 ) -> tuple[list[tuple[Side, np.ndarray, float]], float, float]:
     """Plan alternating footsteps in ``O`` and return ``(steps, path_len_m, abs_turn_rad)``."""
     if base_move.footsteps is not None:
@@ -1234,7 +1253,8 @@ def _plan_footsteps_O(
     if g1_plus_flow and abs(target_xy[1]) > abs(target_xy[0]):
         max_step_len = 0.215  # lateral lead/trail pairs with a carried posture
     elif g1_plus_flow and target_xy[0] < 0:
-        max_step_len = 0.19  # avoid a single long step when backing out of a crouch
+        # Avoid compressing a third swing into a rapid rise and retreat.
+        max_step_len = .19 + .05 * min(1., 2. * retreat_rise)
     max_step_yaw = math.radians(26.0)
 
     # Pure turn in place
@@ -1257,6 +1277,10 @@ def _plan_footsteps_O(
         lead_side: Side = "left" if float(target_xy[1]) > 0.0 else "right"
     elif abs(turn_rad) > 0.12:
         lead_side = "left" if turn_rad > 0.0 else "right"
+    elif retreat_rise > .05 and dist > .14:
+        # Move the forward foot first. Within 2 cm of a square stance load the
+        # right leg first, without overriding the lateral and turning guards.
+        lead_side = "left" if start.sparse5_pos_O[4, 0] >= start.sparse5_pos_O[5, 0] - .02 else "right"
     else:
         motion_dir = target_xy / max(dist, 1e-9)
         proj_l = float(np.dot(start.sparse5_pos_O[4, :2], motion_dir))
@@ -2244,7 +2268,7 @@ def compile_command(
             },
         )
 
-    # Plan footsteps and synthesize natural locomotion chunk once (reused if duration stretches)
+    # Keep the landing sequence fixed during automatic speed adjustment.
     steps: list[tuple[Side, np.ndarray, float]] = []
     base_path_len_m = 0.0
     base_turn_rad = 0.0
@@ -2252,9 +2276,12 @@ def compile_command(
     base_nat_dur_s = 0.0
 
     g1_plus_flow = g1_plus_flow and prof.name == "unitree_g1_plus"
+    retreat_rise = 0.
     if cmd.base_move is not None:
+        if g1_plus_flow:
+            retreat_rise = _retreat_rise(start, cmd)
         steps, base_path_len_m, base_turn_rad = _plan_footsteps_O(
-            start, cmd.base_move, prof, nom, g1_plus_flow=g1_plus_flow
+            start, cmd.base_move, prof, nom, g1_plus_flow=g1_plus_flow, retreat_rise=retreat_rise
         )
         if steps:
             r_state = RobotState(
@@ -2266,10 +2293,15 @@ def compile_command(
                 rfoot_xy=start.sparse5_pos_O[5, :2].copy(),
                 rfoot_yaw=yaw_from_quat_wxyz(start.sparse5_quat_O[5]),
             )
-            base_chunk_nat = synthesize_locomotion(
-                r_state, prof, nom, fps, steps, duration_s=cmd.duration_s,
-                swing_pitch_scale=.75 if g1_plus_flow and cmd.base_move.footsteps is None else 1.,
-            )
+
+            def gait(duration, rise):
+                return synthesize_locomotion(
+                    r_state, prof, nom, fps, steps, duration_s=duration,
+                    swing_pitch_scale=.75 if g1_plus_flow and cmd.base_move.footsteps is None else 1.,
+                    retreat_rise=rise,
+                )
+
+            base_chunk_nat = gait(cmd.duration_s, retreat_rise)
             base_nat_dur_s = (len(base_chunk_nat.sparse5_pos) - 1) / fps
 
     max_motion_dur = max_duration_s - cmd.wait_s
@@ -2327,6 +2359,11 @@ def compile_command(
     max_stretch_iters = 3
 
     for _iter in range(max_stretch_iters + 1):
+        if stretched and retreat_rise:
+            # The compiler and the controller must use the same transfer timing.
+            retreat_rise = _retreat_rise(start, replace(cmd, duration_s=motion_dur_s))
+            base_chunk_nat = gait(motion_dur_s, retreat_rise)
+            minimum_s = base_chunk_nat.min_duration_s
         s5_pos_O, s5_quat_O, palm_pos_O, palm_quat_O, cmd_wrist_wps, arm_intents = _synthesize_motion_pass(
             start,
             cmd,
@@ -2502,6 +2539,9 @@ def compile_command(
         "t0_pos_err_m": t0_pos_err,
         "t0_ori_err_deg": t0_ori_err_deg,
     }
+
+    if retreat_rise and base_chunk_nat.mode != "shuffle":
+        notes["retreat_rise"] = retreat_rise
 
     return CompiledTrajectory(
         fps=fps,

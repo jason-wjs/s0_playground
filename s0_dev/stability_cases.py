@@ -17,7 +17,7 @@ TRANSFER = (
 # Left and right in kg, in addition to the mounted Dex3 hands.
 LOADS = ((0., 0.), (0., 0.5), (0.5, 0.), (0.5, 0.5))
 SPLITS = {"smoke": (310000, 2), "dev": (320000, 8), "final": (330000, 30), "transfer": (340000, 10),
-          "onset": (350000, 16)}
+          "onset": (350000, 16), "handoff": (360000, 12)}
 
 
 def digest(obj):
@@ -125,6 +125,23 @@ def _sequence(family, seed):
 
 def build_manifest(split):
     start, n = SPLITS[split]
+    if split == "handoff":
+        # Reuse only the development DSL requests. Apply the physical wrist
+        # inertia once, without Precision-Mini's historical downward wrench.
+        from s0_dev.precision_v2 import HZ, MIRROR, RESUME, build_cases
+
+        rows = []
+        trials = [c for c in build_cases("dev") if c.family in (MIRROR, RESUME)]
+        for seed, c in zip(range(start, start+n), trials, strict=True):
+            kind = "side" if c.family == MIRROR else "back"
+            walk = _sequence("bimanual", seed)[2]
+            for hold in (0, 5*HZ):
+                stages = [dict(kind="setup", command=c.setup, hold_ticks=c.setup_hold_ticks),
+                          dict(kind=kind, command=c.command, hold_ticks=hold), walk]
+                for load, kg in enumerate(LOADS):
+                    rows.append(dict(case_id=f"handoff_{seed}_h{hold}_L{load}", seed=seed, family=c.family,
+                                     source_case=c.case_id, load=load, kg=list(kg), stages=deepcopy(stages)))
+        return rows
     if split == "onset":
         # Paired interruption diagnostics only. Keep timings and loads in one seed cluster.
         rows = []

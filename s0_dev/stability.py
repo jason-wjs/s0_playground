@@ -150,7 +150,11 @@ def _prefix_ticks(stage, budget):
 def _score_stage(s, stage, meta):
     cmd, end, start = stage["command"], meta["end"], meta["start"]
     goal, origin = np.asarray(meta["target"]), np.asarray(meta["origin"])
-    deadline = min(end, start + meta["budget"] + stage.get("idle_ticks", 0))
+    # The compiled trajectory includes the initial sample at t=0. It must
+    # not grant another 20 ms to reach the target, even on a stretched path.
+    requested = _nominal(cmd) - 1
+    idle = stage.get("idle_ticks", 0)
+    deadline = min(end, start + requested + idle)
     measured = _measured(s, deadline-1)
     active = [i for i, side in enumerate(SIDES, 2) if side in cmd.get("hands", {}) or cmd.get("recover")]
     score = _arrival(goal, measured, active or [2, 3])
@@ -167,10 +171,9 @@ def _score_stage(s, stage, meta):
         progress = np.degrees(heading[-1]-heading[0]) / yaw
     elif abs(dz) >= .08:
         progress = (measured[0, 2]-origin[2]) / dz
-    idle = stage.get("idle_ticks", 0)
     out = dict(
         kind=stage["kind"], start=start, end=end, scored_at=deadline,
-        duration_ratio=(end-start-idle)/meta["budget"], progress=float(progress),
+        requested_ticks=requested, duration_ratio=(end-start-idle)/requested, progress=float(progress),
         base_mm=score["world_pelvis_err_mm"], yaw_deg=score["world_pelvis_yaw_deg"],
         torso_deg=float(np.degrees(quat_angle_rad(goal[1, 3:], measured[1, 3:]))),
         has_palm_target=bool(active),
@@ -180,6 +183,12 @@ def _score_stage(s, stage, meta):
     if idle:
         out["interrupt_tick"] = start + _prefix_ticks(stage, meta["budget"])
         out["resume_tick"] = out["interrupt_tick"] + idle
+    if "hold_ticks" in stage and stage["kind"] in {"back", "side"}:
+        samples = {"deadline": deadline, "completion": end}
+        samples.update({f"post_{sec}s": end + sec*HZ for sec in (1, 2, 5) if sec*HZ <= stage["hold_ticks"]})
+        out["timepoints"] = {
+            k: dict(tick=t, **_arrival(goal, _measured(s, t-1), [2, 3])) for k, t in samples.items()
+        }
     if stage["kind"] == "recover":
         # Report physical recovery from the command start, even when the trajectory is still moving.
         def recovered(tick):
@@ -257,6 +266,8 @@ def _episode(s, case, traces, fixed):
                 if replay is None:
                     for stage in case["stages"]:
                         meta.append(_issue(s, stage))
+                        if stage.get("hold_ticks"):
+                            _idle(s, stage["hold_ticks"])
                     _idle(s, 2*HZ)
                 else:
                     if rec.initial_sha256 != initial or rec.warmup != warmup:
@@ -367,7 +378,7 @@ def main():
              "harness/task_suites.py", "harness/env_adapter.py", "s0_assets/unitree_g1_plus/*.yaml", "s0_assets/unitree_g1_plus/mjcf/*.xml"]
     source = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
               for pattern in paths for p in root.glob(pattern)}
-    header = dict(schema="s0.stability.v4", split=args.split, manifest_sha256=digest(cases),
+    header = dict(schema="s0.stability.v5", split=args.split, manifest_sha256=digest(cases),
                   mode="fixed" if args.fixed else "end_to_end", neck=args.neck, feedback="b2", reference=args.reference,
                   policy=str(args.policy), versions=[platform.python_version(), mj.__version__, ort.__version__,
                                                      np.__version__], sources=source, limits=limits)

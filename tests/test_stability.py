@@ -45,6 +45,14 @@ def test_geometry_pairing_and_no_shared_mutation():
     assert [t["pause_pct"] for t in trial[::4]] == [15, 35, 65, 85]
     assert _prefix_ticks(trial[0], 120) == round(50 * trial[0]["command"]["duration_s"] * .15)
     assert _prefix_ticks({}, 121) == 60
+    handoff = build_manifest("handoff")
+    assert len(handoff) == len({r["case_id"] for r in handoff}) == 96
+    assert seeds.isdisjoint(r["seed"] for r in handoff)
+    for immediate, delayed in zip(handoff[::8], handoff[4::8], strict=True):
+        a, b = immediate["stages"], delayed["stages"]
+        assert immediate["source_case"] == delayed["source_case"]
+        assert immediate["seed"] == delayed["seed"] and a[0] == b[0] and a[2] == b[2]
+        assert a[1]["hold_ticks"] == 0 and dict(a[1], hold_ticks=250) == b[1]
 
 
 def test_duration_progress_and_invalid_thresholds(tmp_path):
@@ -155,7 +163,12 @@ def test_full_replay_and_no_ground_truth_xy(session, tmp_path, monkeypatch):
     original = session._call(lambda: _episode(session, case, tmp_path, None))
     assert original["status"] == "completed" and len(seen) > original["ticks"]
     assert all(x is None for x in seen)
-    assert original["stages"][0]["duration_ratio"] == 1
+    stage = original["stages"][0]
+    walk = case["stages"][0]
+    ticks = round(50 * walk["command"]["duration_s"]) + round(50 * walk["command"]["wait_s"])
+    assert stage["requested_ticks"] == ticks
+    assert stage["scored_at"] == ticks + walk["idle_ticks"] == stage["end"] - 1
+    assert stage["duration_ratio"] == (ticks + 1) / ticks
     assert session._call(lambda: _episode(session, case, None, tmp_path)) == original
     assert session.governor.step is check
     heavy = {**case, "kg": [0., 1.]}
@@ -278,6 +291,82 @@ def test_flow_turn_eases_sway_in_heading_frame_and_preserves_endpoints(session):
     def pitch(trajectory):
         return np.linalg.norm(trajectory.sparse5_quat_O[:, 4:, 1:3], axis=2).max()
     assert 0. < pitch(flow) < pitch(original)
+
+
+def test_rising_retreat_respects_goals_and_explicit_steps(session):
+    from s0_data.agent_synth.online import OnlineStartState, compile_command
+
+    level = compile_command(session._call(session._start), {"torso_rpy_deg": [0, 3, 0], "duration_s": 1.})
+    upright = OnlineStartState.from_world(
+        session.robot, level.sparse5_pos_W[-1], level.sparse5_quat_W[-1], hand_spec=session.hand_spec
+    )
+    setup = compile_command(upright, {"pelvis_z": .67, "torso_rpy_deg": [0, 25, 0], "duration_s": 1.5})
+    low = OnlineStartState.from_world(
+        upright.robot, setup.sparse5_pos_W[-1], setup.sparse5_quat_W[-1], hand_spec=session.hand_spec
+    )
+    cmd = dict(duration_s=.8, pelvis_z=.76, torso_rpy_deg=[0, 5, 0], base_move={"target_xy": [-.21, .02]})
+    ref = compile_command(low, cmd)
+    motion = compile_command(low, cmd, g1_plus_flow=True)
+    assert motion.notes["retreat_rise"] > .9 and motion.notes["num_footsteps"] == 2
+    assert "retreat_rise" not in ref.notes
+    np.testing.assert_allclose(motion.sparse5_pos_W[[0, -1]], ref.sparse5_pos_W[[0, -1]], atol=1.e-6)
+    assert "retreat_rise" not in compile_command(upright, cmd, g1_plus_flow=True).notes
+    lean_back = dict(cmd, torso_rpy_deg=[0, -12, 0])
+    assert "retreat_rise" not in compile_command(upright, lean_back, g1_plus_flow=True).notes
+    for move in ({"target_xy": [-.18, -.05]}, {"target_xy": [-.18, 0.], "turn_deg": -9.}):
+        diagonal = compile_command(low, dict(cmd, base_move=move), g1_plus_flow=True)
+        assert diagonal.sparse5_pos_O[10, 5, 2] > diagonal.sparse5_pos_O[10, 4, 2]
+    # Force a stretch beyond the rapid transfer interval and check the speed guard.
+    slow = compile_command(low, cmd, g1_plus_flow=True, max_ankle_speed_mps=.60)
+    assert slow.notes["stretched"] and slow.notes["motion_duration_s"] >= 1.35
+    assert "retreat_rise" not in slow.notes and slow.notes["max_ankle_speed_mps"] <= .601
+    explicit = dict(cmd, base_move={"footsteps": [{"side": "right", "xy": [-.15, -.12]}]})
+    direct = compile_command(low, explicit, g1_plus_flow=True)
+    assert "retreat_rise" not in direct.notes
+    np.testing.assert_array_equal(direct.sparse5_pos_O, compile_command(low, explicit).sparse5_pos_O)
+
+
+def test_retreat_lead_is_local_to_future_samples():
+    from s0_bridge.agent_api.motion_preview import G1PlusPreview
+
+    p = G1PlusPreview(None, None, None, odometry=False)
+    p.begin({"base_move": {"target_xy": [-.20, .0]}}, retreat_rise=1., yaw=np.pi/2)
+    p.start_xy = np.array([1., 2.])
+    p.retreat_tick = 20
+    w = np.zeros((11, 6, 7))
+    w[..., 3] = w[..., 6] = np.sqrt(.5)
+    w[:, :, :2] = p.start_xy
+    w[:, :, 1] -= np.linspace(.035, .15, 11)[:, None]
+    w[:, 4, 1] -= .06
+    out = w.copy()
+    p._lead_retreat(w, out, False)
+    np.testing.assert_array_equal(w[0], out[0])
+    np.testing.assert_allclose(out[..., 0], w[..., 0])
+    np.testing.assert_allclose(out[:, 2:4] - out[:, :1], w[:, 2:4] - w[:, :1])
+    assert out[-1, 0, 1] < w[-1, 0, 1]
+    assert np.max(np.abs(out - w)) <= .070001
+    # One foot at its goal, the other foot closing from a split stance.
+    w[:, 4, 1] = 1.8
+    w[:, 5, 1] = np.linspace(2., 1.8, 11)
+    out = w.copy()
+    p._lead_retreat(w, out, False)
+    np.testing.assert_array_equal(w[:, 4], out[:, 4])
+    assert (out[:, 5, 1] <= w[:, 5, 1]).all() and out[5, 5, 1] < w[5, 5, 1]
+    # A moving landing plan must not receive a new push during a pause.
+    out = w.copy()
+    p._lead_retreat(w, out, True)
+    np.testing.assert_array_equal(out, w)
+    assert p.retreat_tick == 22 and not p.retreat_rise
+    p.begin({"base_move": {"target_xy": [-.2, .02]}}, retreat_rise=1., yaw=np.pi/4)
+    p.retreat_tick = 20
+    p.start_xy = np.array([1., 2.])
+    w[..., :2] = p.start_xy + np.linspace(0., 1., 11)[:, None, None] * p.retreat_xy
+    out = w.copy()
+    p._lead_retreat(w, out, False)
+    assert np.max(np.linalg.norm(out[..., :2] - w[..., :2], axis=2)) == pytest.approx(.07)
+    np.testing.assert_allclose(out[-1, 0, :2] - w[-1, 0, :2], p.retreat_xy * p.lead_limit)
+    p.begin({})
+    assert not p.retreat_rise
 
 
 def test_pause_just_before_liftoff_and_short_repeated_interrupts():

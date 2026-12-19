@@ -547,15 +547,6 @@ def _trial(session, case, probe, row):
     row["measured_O"] = _pose_O(frame, arrived)
     if probe.record_traces:
         row["layers"] = _layers(session, probe, frame, target, active, start, end)
-    if case.family == RESUME:
-        at_one = _arrival(target, _measured(session, start + HZ - 1), active)
-        palm, pelvis = at_one["world_palm_err_mm"], at_one["world_pelvis_err_mm"]
-        row.update(
-            resume_1s_world_palm_mm=palm,
-            resume_1s_world_pelvis_mm=pelvis,
-            resume_1s_ok=palm <= 25 and pelvis <= 25,
-        )
-
     probe.phase = "hold"
     if case.wrench_ticks:
         # Distribute total horizontal wrench evenly across active wrist(s).
@@ -563,6 +554,34 @@ def _trial(session, case, probe, row):
         _idle(session, case.wrench_ticks)
         force[wrists, :2] = 0
     _idle(session, case.post_ticks)
+    # Score a fresh command (or the final restart) at its physical deadline.
+    # Keep the legacy actual-arrival metrics above for direct comparison.
+    requested = row["nominal_ticks"] - len(segments)
+    row["requested_ticks"] = requested
+    samples = {"deadline": min(start + requested, end) - 1}
+    for seconds in (1, 2, 3):
+        if seconds * HZ <= case.post_ticks:
+            samples[f"post_{seconds}s"] = end + case.wrench_ticks + seconds * HZ - 1
+    row["timepoints"] = {}
+    for label, tick in samples.items():
+        at = _arrival(target, _measured(session, tick), active)
+        at["tick"] = tick + 1
+        row["timepoints"][label] = at
+    if case.family == RESUME:
+        # Count from the first recovery tick, including any automatic slow-down.
+        # The historical 1 s criterion checks both palms and the pelvis in position only.
+        for label, tick in (("1s", start + HZ - 1), ("2s", start + 2 * HZ - 1), ("final", -1)):
+            if tick >= len(session.frames):
+                continue  # A short diagnostic hold cannot establish recovery at a later time.
+            at = _arrival(target, _measured(session, tick), active)
+            palm, pelvis = at["world_palm_err_mm"], at["world_pelvis_err_mm"]
+            row[f"resume_{label}_world_palm_mm"] = palm
+            row[f"resume_{label}_world_pelvis_mm"] = pelvis
+            row[f"resume_{label}_ok"] = max(palm, pelvis) <= 25
+        frames = session.frames[start:end]
+        actual = np.array([f["sparse5_meas_quat"][1] for f in frames])
+        reference = np.array([f["sparse5_ref_quat"][1] for f in frames])
+        row["resume_peak_torso_error_deg"] = float(np.degrees(quat_angle_rad(actual, reference)).max())
     poses = [arrived] + [_measured(session, i) for i in range(end, len(session.frames))]
     row.update(_drift(poses, active))
     for tick in (HZ, 3 * HZ):
@@ -690,6 +709,21 @@ _REQUIRED = (
 
 def _validate(row):
     required = list(_REQUIRED)
+    # Archived v2 rows predate the second clock. Validate both clocks when recorded.
+    if "timepoints" in row or "requested_ticks" in row:
+        required.append("requested_ticks")
+        points = row.get("timepoints", {})
+        for seconds in range(min(3, row["post_ticks"] // HZ) + 1):
+            label = f"post_{seconds}s" if seconds else "deadline"
+            point = points.get(label, {})
+            for key in ("tick", "world_palm_err_mm", "world_palm_ori_deg", "world_pelvis_err_mm"):
+                if point.get(key) is None or not math.isfinite(point[key]):
+                    raise ValueError(f"Missing or non-finite {label}.{key} on completed {row['family']}")
+        if row["family"] == RESUME:
+            required.extend(("resume_final_world_palm_mm", "resume_final_world_pelvis_mm",
+                             "resume_peak_torso_error_deg"))
+            if row["executed_ticks"] + row["post_ticks"] >= 2 * HZ:
+                required.extend(("resume_2s_world_palm_mm", "resume_2s_world_pelvis_mm"))
     if row["family"] != WRENCH:
         required.append("post_3s_palm_mm")
     if row["family"] == RESUME:

@@ -203,18 +203,35 @@ def test_policy_smoke(monkeypatch):
                     assert {"requested", "compiled", "governed", "measured", "per_tick"} <= row["layers"].keys()
                     assert row["layers"]["per_tick"]["ticks"] == row["executed_ticks"]
                     assert row["executed_ticks"] / row["nominal_ticks"] == row["duration_stretch_ratio"]
+                    start = row["total_ticks"] - case.post_ticks - case.wrench_ticks - row["executed_ticks"]
+                    at = row["timepoints"]
+                    assert row["requested_ticks"] == row["nominal_ticks"] - 1
+                    assert at["deadline"]["tick"] == start + min(row["requested_ticks"], row["executed_ticks"])
+                    assert at["post_1s"]["world_palm_err_mm"] == pytest.approx(row["post_1s_palm_mm"])
+                    if family != p.WRENCH:
+                        assert at["post_2s"]["tick"] == row["total_ticks"] - 50
+                        assert at["post_3s"]["tick"] == row["total_ticks"]
                     assert not s.data.xfrc_applied.any()
                     if case.condition == p.LOADED:
                         # Total vertical load across active wrists must equal exactly 0.5 kg (-4.905 N).
                         total_z = np.array(forces)[:, np.array(case.active) - 2, 2].sum(axis=1)
                         np.testing.assert_allclose(total_z, -0.5 * 9.81, atol=1e-5)
                     if family == p.RESUME:
-                        index = row["total_ticks"] - case.post_ticks - row["executed_ticks"] + 49
-                        pose = p._measured(s, index)
                         frame = ObsFrameO(*row["frame_O"])
                         palms = np.array([row["target_O"][k][:3] for k in ("left_palm", "right_palm")])
-                        err = p._mm(frame.world_to_O_point(pose[2:4, :3]) - palms)
-                        assert row["resume_1s_world_palm_mm"] == pytest.approx(err)
+                        for label, index in (("1s", start + 49), ("2s", start + 99), ("final", row["total_ticks"] - 1)):
+                            pose = p._measured(s, index)
+                            err = p._mm(frame.world_to_O_point(pose[2:4, :3]) - palms)
+                            pelvis = np.linalg.norm(frame.world_to_O_point(pose[0, :3]) - row["target_O"]["pelvis"][:3]) * 1000
+                            assert row[f"resume_{label}_world_palm_mm"] == pytest.approx(err)
+                            assert row[f"resume_{label}_world_pelvis_mm"] == pytest.approx(pelvis)
+                            assert row[f"resume_{label}_ok"] == (max(err, pelvis) <= 25)
+                        assert 0 <= row["resume_peak_torso_error_deg"] <= 180
+                        p._validate(row)
+                        with pytest.raises(ValueError, match="resume_2s_world_palm_mm"):
+                            p._validate({**row, "resume_2s_world_palm_mm": np.nan})
+                        with pytest.raises(ValueError, match="deadline.world_palm_err_mm"):
+                            p._validate({**row, "timepoints": {**at, "deadline": {"tick": 1}}})
                     if family == p.WRENCH:
                         f_arr = np.array(forces)[:, :, :2].sum(axis=1)
                         active_mask = np.linalg.norm(f_arr, axis=1) > 1e-6

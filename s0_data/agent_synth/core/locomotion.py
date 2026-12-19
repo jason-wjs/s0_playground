@@ -49,7 +49,7 @@ def _support_guard(xy, feet, stance):
 
 def synthesize_locomotion(
     state, prof, nom, fps, steps, *, hold_after_s=0.0, duration_s=None, step_period_s=None, swing_scale=1.0,
-    swing_pitch_scale=1.0,
+    swing_pitch_scale=1.0, retreat_rise=0.0,
 ):
     """Sample a continuous center path through double-support foot midpoints.
 
@@ -77,6 +77,7 @@ def synthesize_locomotion(
         mode = "turn"
     elif lengths.max() <= 0.14:
         mode = "shuffle"
+        retreat_rise = 0.  # Keep the minimum transfer time and phase of a short shuffle.
     elif dx < -abs(dy):
         mode = "retreat"
     else:
@@ -100,6 +101,11 @@ def synthesize_locomotion(
     times = np.linspace(0.0, duration, max(2, round(duration * fps) + 1))
     # Step coordinate 0..n, with swing centered on each half-integer.
     u = np.clip((times - start_hold) * n / (duration - start_hold - hold_after_s), 0.0, n)
+    if retreat_rise:
+        # Give the support leg time to load as the torso rises. Preserve the
+        # exact end time and apply the same phase change to feet and pelvis.
+        elapsed = u / n
+        u -= .56 * retreat_rise * elapsed * (1. - elapsed)
     idx = np.minimum(u.astype(int), n - 1)
     tau = np.clip((u - idx - 0.5 * ds) / (1 - ds), 0.0, 1.0)
     side = sides[idx]
@@ -188,6 +194,8 @@ def synthesize_locomotion(
 
     scale = {"shuffle": 0.12, "turn": 0.32, "retreat": -0.55, "walk": 1.0}[mode]
     turn_rate *= n / (duration - start_hold - hold_after_s)
+    if retreat_rise:
+        turn_rate *= (1. - .56 * retreat_rise * (1. - 2. * elapsed) / n)[:, None]
     arm_x, arm_z, arm_pitch, counter = eval_upper_body_walk(
         prior, phase, env, prof.arm_reach_m, turn_rate[:, 2]
     )

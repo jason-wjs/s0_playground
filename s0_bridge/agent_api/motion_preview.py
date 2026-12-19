@@ -100,12 +100,47 @@ class G1PlusPreview:
         self.height = 0.
         self.begin({})
 
-    def begin(self, command):
+    def begin(self, command, *, retreat_rise=0., yaw=0.):
         self.landing = None
         self.start_xy = None
         self.move = command.get("base_move") or {}
         z = command.get("pelvis_z")
         self.low = None if z is None else z < .70
+        self.retreat_rise = retreat_rise
+        if retreat_rise:
+            c, s = np.cos(yaw), np.sin(yaw)
+            self.forward = np.array([c, s])
+            self.retreat_xy = np.array([[c, -s], [s, c]]) @ self.move["target_xy"]
+            self.lead_limit = .07 / np.linalg.norm(self.retreat_xy)
+            self.retreat_tick = 0
+
+    def _lead_retreat(self, window, result, idle):
+        """Lead the closing foot and the pelvis through a rapid backward weight transfer."""
+        if idle:
+            # An interrupted transfer lands the feet from the last received
+            # preview. Do not inject a new push into the landing or its suffix.
+            self.retreat_rise = 0.
+            return
+        if np.array_equal(window[:-1, :, :2], window[1:, :, :2]):
+            return
+        x = self.move["target_xy"][0]
+        progress = np.clip((window[:, 0, :2] - self.start_xy) @ self.forward / x, 0., 1.)
+        # A planted foot has no advance, even with a split stance or a turn.
+        swing = (window[:, 4:, :2] - window[:1, 4:, :2]) @ self.forward / x
+        # Temper the upper-body lead while support transfers between staggered
+        # feet. Project along the current heading to remove the stance width.
+        forward = quat_to_mat(window[0, 0, 3:])[:2, 0]
+        stagger = abs((window[0, 4, :2] - window[0, 5, :2]) @ forward / x)
+        ticks = np.arange(len(window))
+        u = np.clip((ticks + self.retreat_tick) / 20., 0., 1.)
+        ramp = u*u*(3. - 2.*u)
+        lead = np.empty(window.shape[:2])
+        transfer = .22 * min(1., stagger) * (1. - np.exp(-ticks / 3.))
+        lead[:, :4] = (progress * ramp - progress[0] * ramp[0] - transfer)[:, None]
+        lead[:, 4:] = np.maximum(swing, 0.) * ramp[:, None]
+        amount = np.clip(lead * (.42 * self.retreat_rise), -self.lead_limit, self.lead_limit)
+        result[:, :, :2] += amount[..., None] * self.retreat_xy
+        self.retreat_tick += 1
 
     def _pause(self, window):
         if self.landing is not None and self.resume_step:
@@ -202,6 +237,8 @@ class G1PlusPreview:
         # preview for splicing so a closed-loop correction never feeds itself.
         result = window.copy()
         result[1:, :, :2] += self.future_s * self.velocity
+        if self.retreat_rise:
+            self._lead_retreat(window, result, idle)
         # Once the preview is consumed, a persistent error in the separation of
         # the planted feet can make the knees oscillate. Match the measured
         # separation gradually without moving the stance midpoint or the goal.
