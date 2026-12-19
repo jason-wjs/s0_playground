@@ -141,6 +141,7 @@ class WebSimSession:
         pd_source="policy",
         effort_source="policy",
         allow_cross_robot=False,
+        reference_mode="baseline",
     ):
         if world is not None and neck_mode is not None and world.neck_mode != neck_mode:
             raise ValueError("Requested neck mode differs from the composed world")
@@ -190,8 +191,18 @@ class WebSimSession:
             self.window = self.policy.W
             self.body.configure(self.policy)
         low, high = np.degrees(self.model.joint("waist_pitch_joint").range)
+        if reference_mode not in ("baseline", "flow", "flow_odom"):
+            raise ValueError(f"Unknown reference mode {reference_mode}")
+        self.preview = None
+        if reference_mode != "baseline":
+            if self.robot != "unitree_g1_plus" or self.window != 10:
+                raise ValueError("Flow requires G1+ with a ten-tick preview")
+            from s0_bridge.agent_api.motion_preview import G1PlusPreview
+
+            self.preview = G1PlusPreview(self.model, self.bids, self.body.q, odometry=reference_mode == "flow_odom")
         self.compiler = OnlineSparse5Compiler(
-            waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high)))
+            waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high))),
+            g1_plus_flow=self.preview is not None,
         )
         self.grip_modes = () if self.world.hand_id == "none" else ("open", "closed", "power", "pinch")
         self.governor = AgentCommandGovernor(
@@ -362,6 +373,8 @@ class WebSimSession:
         self.grip = dict.fromkeys(SIDES, "open")
         self._grip_change = dict.fromkeys(SIDES, 0)
         self._seq = 0
+        if self.preview is not None:
+            self.preview.reset()
         if self.policy:
             self.policy.reset()
             self.policy.activate()
@@ -397,14 +410,22 @@ class WebSimSession:
             result[i, :3], result[i, 3:] = wrist_to_palm_pose(pose[i, :3], pose[i, 3:], *offset)
         return result
 
+    def _hold_pose(self):
+        if self.preview is not None and self.preview.landing is not None:
+            return self.preview.previous[0]
+        return self.sparse5_ref
+
     def _hold(self):
-        return np.repeat(self.sparse5_ref[None], self.window + 1, axis=0)
+        return np.repeat(self._hold_pose()[None], self.window + 1, axis=0)
 
     def _idle(self):
         if self._idle_start is None:
             self._idle_start = self._palms(self.sparse5_meas)
         self.idle_ticks += 1
-        self._tick(self._hold())
+        if self.preview is None:
+            self._tick(self._hold())
+        else:
+            self._tick(self._hold(), idle=True)
         drift = np.linalg.norm((self._palms(self.sparse5_meas) - self._idle_start)[:, :3], axis=1)
         self.idle_pelvis_drift_m = max(self.idle_pelvis_drift_m, float(drift[0]))
         self.idle_palm_drift_m = max(self.idle_palm_drift_m, float(max(drift[2:4])))
@@ -442,15 +463,20 @@ class WebSimSession:
             if self._idle_start is not None and list(history) == [True] * 5 + [False] * 5:
                 self._last_touch_loss[index] = self.data.time - 4 * DT
 
-    def _tick(self, window, settle=False):
+    def _tick(self, window, settle=False, *, idle=False):
         d, b = self.data, self.body
+        # Keep the original input for operator logs and holds. Apply all optional
+        # changes before the governor's velocity, reach and timeout protections.
         self.sparse5_ref = window[0].copy()
+        if self.preview is not None and not settle:
+            window = self.preview.condition(window, d.qpos[b.q], self.sparse5_meas[0, 3:], idle=idle)
         self._seq += 1
         self.governor.ingest(
-            Sparse5Frame(self.sparse5_ref, d.time, self._seq, future_keypoints=window),
+            Sparse5Frame(window[0], d.time, self._seq, future_keypoints=window),
             now_s=d.time,
         )
-        governed = self.governor.step(self.sparse5_meas[0, :2], now_s=d.time)
+        xy = self.sparse5_meas[0, :2] if self.preview is None else None
+        governed = self.governor.step(xy, now_s=d.time)
         if self.policy:
             target, _ = self.policy.step(
                 d.qpos[b.q],
@@ -537,9 +563,10 @@ class WebSimSession:
             # The compiler includes both endpoints. Hold the previous reference
             # for exactly duration / DT ticks without integrating tracking drift.
             n = len(traj.sparse5_pos_W) - 1
-            traj.sparse5_pos_W = np.broadcast_to(self.sparse5_ref[:, :3], (n, 6, 3))
-            traj.sparse5_quat_W = np.broadcast_to(self.sparse5_ref[:, 3:], (n, 6, 4))
-            palms = self._palms(self.sparse5_ref)
+            held = self._hold_pose()
+            traj.sparse5_pos_W = np.broadcast_to(held[:, :3], (n, 6, 3))
+            traj.sparse5_quat_W = np.broadcast_to(held[:, 3:], (n, 6, 4))
+            palms = self._palms(held)
             traj.palm_target_pos_W = {
                 side: np.broadcast_to(palms[i, :3], (n, 3)) for i, side in enumerate(SIDES, 2)
             }
@@ -615,6 +642,8 @@ class WebSimSession:
         entry["frame"] = [frame.origin_w.tolist(), frame.yaw_w]
         self.commands.append(entry)
         self._idle_start = None
+        if self.preview is not None:
+            self.preview.begin(command)
         poses = np.concatenate([traj.sparse5_pos_W, traj.sparse5_quat_W], axis=-1)
         limit = len(poses) if max_steps is None else min(len(poses), int(max_steps))
         gaze = command.get("gaze", {})
@@ -723,7 +752,7 @@ class WebSimSession:
             self.data.xfrc_applied[self.bids[1], :3] = force
             try:
                 for _ in range(max(1, round(duration_s / DT))):
-                    self._tick(self._hold())
+                    self._tick(self._hold(), idle=True)
                     if self.fell or self._closed.is_set():
                         break
                     if not self.paused:

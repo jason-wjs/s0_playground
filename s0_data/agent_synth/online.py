@@ -51,7 +51,7 @@ from s0_data.agent_synth.dsl import (
     rot_z_2d,
 )
 
-from .core.locomotion import Locomotion, synthesize_locomotion
+from .core.locomotion import Locomotion, _support_guard, synthesize_locomotion
 from .core.upper_body import (
     clear_free_wrist,
     reach_bounds_z,
@@ -1193,6 +1193,8 @@ def _plan_footsteps_O(
     base_move: BaseMoveSpec,
     prof: MorphologyProfile,
     nom: NominalPose,
+    *,
+    g1_plus_flow: bool = False,
 ) -> tuple[list[tuple[Side, np.ndarray, float]], float, float]:
     """Plan alternating footsteps in ``O`` and return ``(steps, path_len_m, abs_turn_rad)``."""
     if base_move.footsteps is not None:
@@ -1229,6 +1231,10 @@ def _plan_footsteps_O(
 
     widen = 0.015 if nom.half_stance_y < 0.095 else 0.0
     max_step_len = 0.22 * prof.height_m
+    if g1_plus_flow and abs(target_xy[1]) > abs(target_xy[0]):
+        max_step_len = 0.215  # lateral lead/trail pairs with a carried posture
+    elif g1_plus_flow and target_xy[0] < 0:
+        max_step_len = 0.19  # avoid a single long step when backing out of a crouch
     max_step_yaw = math.radians(26.0)
 
     # Pure turn in place
@@ -1590,6 +1596,7 @@ def _synthesize_motion_pass(
     *,
     stretch_explicit_durations: bool = False,
     enable_com_balance: bool = False,
+    g1_plus_flow: bool = False,
 ) -> tuple[
     np.ndarray,  # s5_pos_O (N, 6, 3)
     np.ndarray,  # s5_quat_O (N, 6, 4)
@@ -1618,6 +1625,15 @@ def _synthesize_motion_pass(
         # Pelvis XY exact from synthesize_locomotion (pos_raw[0, 0, :2] == start.sparse5_pos_O[0, :2])
         pel_pos = np.empty((n_frames, 3), dtype=np.float64)
         pel_pos[:, :2] = pos_raw[:, 0, :2]
+        if g1_plus_flow and cmd.base_move.footsteps is None:
+            # Ease excessive lateral weight transfer without disturbing the two endpoints.
+            dx, dy = pel_pos[-1, :2] - pel_pos[0, :2]
+            strength = min_jerk((abs(dy) - .4) / .4 if abs(dy) > abs(dx) else dx / .2)
+            if strength > 0:
+                ticks = np.arange(n_frames)
+                ramp = min_jerk(np.minimum(ticks, n_frames - 1 - ticks) / (.25 * fps))
+                pel_pos[:, 1] += .25 * strength * ramp * (pos_raw[:, 4:6, 1].mean(axis=1) - pel_pos[:, 1])
+                _support_guard(pel_pos[:, :2], pos_raw[:, 4:6, :2], np.column_stack((l_st, r_st)))
         pel_pos[0, :2] = start.sparse5_pos_O[0, :2]
 
         # Pelvis Z: smooth transition z_start -> z_target + zero-boundary knee-compliance drop
@@ -2084,6 +2100,7 @@ def compile_command(
     auto_slow: bool | None = None,
     waist_pitch_bounds_deg: tuple[float, float] | None = None,
     enable_com_balance: bool = False,
+    g1_plus_flow: bool = False,
 ) -> CompiledTrajectory:
     """Compile a high-level ``Sparse5Command`` from live ``OnlineStartState`` into a 50 Hz trajectory."""
     t_start = time.perf_counter()
@@ -2227,8 +2244,11 @@ def compile_command(
     base_chunk_nat = None
     base_nat_dur_s = 0.0
 
+    g1_plus_flow = g1_plus_flow and prof.name == "unitree_g1_plus"
     if cmd.base_move is not None:
-        steps, base_path_len_m, base_turn_rad = _plan_footsteps_O(start, cmd.base_move, prof, nom)
+        steps, base_path_len_m, base_turn_rad = _plan_footsteps_O(
+            start, cmd.base_move, prof, nom, g1_plus_flow=g1_plus_flow
+        )
         if steps:
             r_state = RobotState(
                 pelvis_xy=start.sparse5_pos_O[0, :2].copy(),
@@ -2307,6 +2327,7 @@ def compile_command(
             steps,
             base_chunk_nat,
             enable_com_balance=enable_com_balance,
+            g1_plus_flow=g1_plus_flow,
             stretch_explicit_durations=stretch_explicit_durations,
         )
         speeds, wrist_side_speeds, ankle_side_speeds = _measure_peak_speeds(s5_pos_O, s5_quat_O, cmd, fps)
@@ -2499,6 +2520,7 @@ class OnlineSparse5Compiler:
     auto_slow: bool = True
     waist_pitch_bounds_deg: tuple[float, float] | None = None
     enable_com_balance: bool = False
+    g1_plus_flow: bool = False
 
     def compile(
         self,
@@ -2528,6 +2550,7 @@ class OnlineSparse5Compiler:
             auto_slow=eff_auto,
             waist_pitch_bounds_deg=self.waist_pitch_bounds_deg,
             enable_com_balance=self.enable_com_balance,
+            g1_plus_flow=self.g1_plus_flow,
         )
 
 

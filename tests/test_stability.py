@@ -171,7 +171,7 @@ def test_invalid_gain_and_fixed_tapes_after_early_exit(monkeypatch):
     from s0_dev import stability_compare as sc
 
     header = dict(schema="test", manifest_sha256="same", split="dev", mode="fixed", neck="neutral_pd",
-                  feedback="b2", versions=[], limits=LIMITS, sources={}, onnx="policy")
+                  feedback="b2", versions=[], limits=LIMITS, sources={}, onnx="policy", reference="baseline")
     a = dict(case_id="a", case_sha256="x", family="walk_stop", seed=1, load=0, status="error", failed=["error"])
     b = dict(a, status="completed", failed=[], reference_sha256="whole")
     monkeypatch.setattr(sc, "read_run", lambda path: (header, [a if path == "parent" else b]))
@@ -183,3 +183,96 @@ def test_invalid_gain_and_fixed_tapes_after_early_exit(monkeypatch):
         sc.compare("parent", "candidate")
     a.update(reference_sha256="whole")
     assert sc.compare("parent", "candidate")["valid"]
+
+
+def test_flow_landing_uses_received_preview_and_reset_clears_corrections(session):
+    from s0_bridge.agent_api.motion_preview import G1PlusPreview
+
+    def probe():
+        controller = G1PlusPreview(session.model, session.bids, session.body.q, odometry=True)
+        joints = session.data.qpos[session.body.q].copy()
+        attitude = session.sparse5_meas[0, 3:].copy()
+        poses = np.repeat(session.sparse5_meas[None], 11, axis=0)
+        poses[:, 4, 2] = poses[0, 5, 2] + .06
+        poses[:, 4, 0] += np.linspace(0., .13, 11)
+        initial = poses.copy()
+        controller.begin({"base_move": {"target_xy": [.5, 0.]}})
+        controller.condition(poses, joints, attitude, idle=False)
+        hold = np.repeat(poses[:1], 11, axis=0)
+        for _ in range(25):
+            out = controller.condition(hold, joints, attitude, idle=True)
+        np.testing.assert_array_equal(poses, initial)
+        assert out[0, 4, 2] == pytest.approx(out[0, 5, 2])
+        assert poses[0, 4, 0] < out[0, 4, 0] <= poses[-1, 4, 0]
+        np.testing.assert_allclose(np.linalg.norm(out[..., 3:], axis=-1), 1., atol=1e-6)
+        suffix = controller.condition(poses, joints, attitude, idle=False)
+        np.testing.assert_allclose(suffix[0], out[0], atol=1.e-6)
+        controller.begin({"recover": True})
+        assert controller.landing is None
+        incoming = initial.copy()
+        incoming[:, :, 0] -= .03
+        controller.begin({"base_move": {"target_xy": [0., 0.], "turn_deg": 90}})
+        controller.condition(incoming, joints, attitude, idle=False)
+        np.testing.assert_array_equal(controller.start_xy, incoming[0, 0, :2])
+        controller.velocity[:] = [.2, -.1]
+        for _ in range(50):
+            controller.condition(hold, joints, attitude, idle=True)
+        assert np.linalg.norm(controller.velocity) < .0002
+        controller.reset()
+        assert controller.previous is None and controller.odom.previous is None
+        assert not controller.velocity.any() and controller.height == 0.
+    session._call(probe)
+
+
+def test_pause_just_before_liftoff_and_short_repeated_interrupts():
+    from s0_bridge.agent_api.motion_preview import G1PlusPreview
+
+    preview = G1PlusPreview(None, None, None, odometry=False)
+    window = np.zeros((11, 6, 7))
+    window[:, :, 3] = 1.
+    window[:, 4, 0] = np.linspace(0, .25, 11)
+    window[:, 4, 2] = np.linspace(0, .06, 11)
+    window[1:, 4, 3:] = [np.cos(.14), 0., np.sin(.14), 0.]
+    window[2::2, 4, 3:] *= -1
+    hold = np.repeat(window[:1], 11, axis=0)
+    preview.condition(window, None, None, idle=False)
+    preview.condition(hold, None, None, idle=True)
+    first = preview.landing
+    assert first[-1, 4, 2] == 0 and abs(first[-1, 4, 3]) == pytest.approx(1.)
+    resumed = preview.condition(window, None, None, idle=False)
+    assert resumed[0, 4, 0] < .08
+    assert np.isfinite(resumed).all()
+    preview.condition(hold, None, None, idle=True)
+    assert preview.landing is not first
+    for _ in range(14):
+        out = preview.condition(hold, None, None, idle=True)
+    np.testing.assert_allclose(out[0, 4, 2], 0., atol=1.e-6)
+    preview.begin({"wait_s": .5})
+    assert preview.landing is None
+
+
+def test_flow_replay_and_governor_without_world_position(tmp_path, monkeypatch):
+    yaml = ROOT / "outputs/deploy/unitree_g1_plus_s2_v1/policy_s2.yaml"
+    if not yaml.is_file():
+        pytest.skip("Needs the G1+ deployment bundle")
+    case = next(c for c in build_manifest("smoke") if c["family"] == "interrupt" and c["load"] == 0)
+    options = dict(policy_yaml=yaml, robot="unitree_g1_plus", neck_mode="neutral_pd")
+    with _session(dict(**options, reference_mode="flow_odom")) as s:
+        step = s.governor.step
+        calls = []
+
+        def check(xy, *, now_s):
+            calls.append(xy)
+            win = step(xy, now_s=now_s)
+            assert np.linalg.norm(np.diff(win[:, :, :3], axis=0), axis=-1).max() < .05001
+            return win
+
+        monkeypatch.setattr(s.governor, "step", check)
+        original = s._call(lambda: _episode(s, case, tmp_path, None))
+        assert original["status"] == "completed"
+        assert s.compiler.g1_plus_flow and len(calls) == original["ticks"] + 25
+        assert all(x is None for x in calls)
+    with _session(options) as baseline:
+        assert not baseline.compiler.g1_plus_flow and baseline.preview is None
+        replay = baseline._call(lambda: _episode(baseline, case, None, tmp_path))
+        assert replay == original

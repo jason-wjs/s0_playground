@@ -1,0 +1,206 @@
+"""Opt-in G1+ reference conditioning for a 50 Hz, 10-tick Sparse5 preview on level ground."""
+
+from __future__ import annotations
+
+import mujoco as mj
+import numpy as np
+
+from s0_bridge.runtime.math_utils import quat_to_mat
+
+
+def _sole_points(model, foot):
+    """Sole contact primitives in the ankle frame, including Full40 spheres."""
+    shape = model.geom_type
+    collides = (model.geom_contype != 0) | (model.geom_conaffinity != 0)
+    supported = (shape == mj.mjtGeom.mjGEOM_CAPSULE) | (shape == mj.mjtGeom.mjGEOM_SPHERE)
+    ids = np.flatnonzero((model.geom_bodyid == foot) & collides & supported)
+    if not len(ids):
+        raise ValueError("G1+ odometry requires capsule or sphere soles")
+    capsules = ids[shape[ids] == mj.mjtGeom.mjGEOM_CAPSULE]
+    spheres = ids[shape[ids] == mj.mjtGeom.mjGEOM_SPHERE]
+    axis = np.empty((len(capsules), 3))
+    for v, quat in zip(axis, model.geom_quat[capsules]):
+        mj.mju_rotVecQuat(v, [0., 0., 1.], quat)
+    delta = axis * model.geom_size[capsules, 1:2]
+    centers = model.geom_pos[capsules]
+    points = np.vstack((centers + delta, centers - delta, model.geom_pos[spheres]))
+    return points, model.geom_size[np.concatenate((capsules, capsules, spheres)), 0]
+
+
+class _StanceOdometry:
+    """Short-horizon sole odometry from encoders and the tracker's pelvis attitude.
+
+    Uses the support-point geometry of G1Odometry (harness branch 6a1cc4d).
+    This cannot observe common-mode foot slip. Never use it to score travel.
+    """
+
+    def __init__(self, model, bodies, encoders):
+        self.model = model
+        self.fk = mj.MjData(model)
+        self.encoders = np.asarray(encoders)
+        self.feet = np.array(bodies[-2:])
+        root = model.body_rootid[bodies[0]]
+        self.free = model.jnt_qposadr[model.body_jntadr[root]]
+        soles, radii = zip(*(_sole_points(model, foot) for foot in self.feet))
+        self.soles = np.stack(soles)
+        self.radii = np.stack(radii)
+        self.reset()
+
+    def reset(self):
+        self.position = np.zeros(3)
+        self.previous = None
+
+    def update(self, joints, attitude):
+        fk = self.fk
+        fk.qpos[self.free:self.free + 3] = 0
+        fk.qpos[self.free + 3:self.free + 7] = attitude
+        fk.qpos[self.encoders] = joints
+        mj.mj_kinematics(self.model, fk)
+        rotations = fk.xmat[self.feet].reshape(2, 3, 3)
+        centers = fk.xpos[self.feet, None] + self.soles @ rotations.transpose(0, 2, 1)
+        heights = centers[:, :, 2] - self.radii
+        self.position[2] = -heights.min()
+        gap = heights + self.position[2]
+        if self.previous is not None:
+            prev, prev_gap, up = self.previous
+            # Weight points near the ground in both samples. Remove toe roll.
+            separation = np.maximum(gap, prev_gap)
+            weights = np.exp((separation.min() - separation) / .00025)
+            roll = (rotations @ up[:, :, None])[:, None, :2, 0]
+            delta = centers[:, :, :2] - prev[:, :, :2] - self.radii[:, :, None] * roll
+            self.position[:2] -= np.einsum("ij,ijk->k", weights, delta) / weights.sum()
+        self.previous = centers, gap, rotations[:, 2, :]
+        return self.position
+
+
+def _blend(previous, current, weight):
+    """Interpolate overlapping poses with hemisphere-aligned unit quaternions."""
+    current[..., :3] = previous[..., :3] + weight * (current[..., :3] - previous[..., :3])
+    q, a = current[..., 3:], previous[..., 3:]
+    sign = np.where((a * q).sum(axis=-1, keepdims=True) < 0, -1., 1.)
+    q[:] = a + (q * sign - a) * weight
+    q /= np.linalg.norm(q, axis=-1, keepdims=True)
+
+
+class G1PlusPreview:
+    """Causal command handoff and optional drift correction upstream of the safety governor."""
+
+    def __init__(self, model, bodies, encoders, *, odometry):
+        self.odom = _StanceOdometry(model, bodies, encoders) if odometry else None
+        self.weights = np.linspace(.08, 1., 11)[:-1, None, None]
+        self.future_s = np.arange(1, 11)[:, None, None] / 50
+        self.reset()
+
+    def reset(self):
+        if self.odom is not None:
+            self.odom.reset()
+        self.previous = self.landing = None
+        self.velocity = np.zeros(2)
+        self.height = 0.
+        self.begin({})
+
+    def begin(self, command):
+        self.landing = None
+        self.start_xy = None
+        self.move = command.get("base_move") or {}
+        z = command.get("pelvis_z")
+        self.low = z is not None and z < .70
+
+
+    def _pause(self, window):
+        if self.landing is not None and self.resume_step:
+            self.landing = None  # A second interruption needs a fresh plan.
+        if self.landing is None:
+            if self.previous is None or np.max(np.abs(self.previous[0, :, :3] - self.previous[-1, :, :3])) <= 1.e-4:
+                return window
+            # Only the already received 200 ms preview is available. Lower the
+            # swinging foot over 180 ms and arrive with a level sole.
+            plan = self.previous[:10].copy()
+            floor = plan[-1, 4:, 2].min()
+            moving = plan[:, 4:, 2].max(axis=0) > floor + .008
+            ramp = np.linspace(0., 1., len(plan)) ** 2
+            plan[:, 4:, 2] -= ramp[:, None] * (plan[-1, 4:, 2] - floor)
+            for foot in (4, 5):
+                if not moving[foot - 4]:
+                    continue
+                rot = quat_to_mat(plan[-1, foot, 3:])
+                half_yaw = .5 * np.arctan2(rot[1, 0], rot[0, 0])
+                level = np.array([np.cos(half_yaw), 0., 0., np.sin(half_yaw)])
+                q = plan[:, foot, 3:]
+                sign = np.where(q @ level < 0., -1., 1.)
+                q += (sign[:, None] * level - q) * ramp[:, None]
+                q /= np.linalg.norm(q, axis=1, keepdims=True)
+            self.landing = plan
+            self.idle_step = self.resume_step = 0
+        self.idle_step += 1
+        return self.landing[np.minimum(self.idle_step + np.arange(11), 9)]
+
+    def _splice(self, window, idle):
+        if idle:
+            window = self._pause(window)
+        elif self.landing is not None:
+            # Resume the same stream. A new command calls begin() and discards
+            # the landing instead. Do not step back through the consumed preview.
+            elapsed = min(self.idle_step, len(self.landing) - 1)
+            t = self.resume_step + np.arange(11)
+            fade = max(1., 2. * elapsed / 3.)
+            # A short suffix can reach a padded endpoint within the preview.
+            # Never substitute a landing for that endpoint.
+            changed = np.any(window[1:] != window[:-1], axis=(1, 2))
+            if not changed[-1]:
+                endpoint = int(np.flatnonzero(changed)[-1] + 1) if changed.any() else 0
+                fade = min(fade, (self.resume_step + endpoint) * .5)
+            if fade > 0:
+                a = np.clip(t / fade - 1., 0., 1.)
+                window = window.copy()
+                _blend(self.landing[elapsed], window, (a * a * (3 - 2 * a))[:, None, None])
+            self.resume_step += 1
+            if self.resume_step >= 2. * fade:
+                self.landing = None
+        if self.previous is not None:
+            prev = self.previous[1:]
+            if not np.array_equal(prev, window[:-1]):
+                window = window.copy()
+                _blend(prev, window[:-1], self.weights)
+        self.previous = window.copy()
+        return window
+
+    def condition(self, window, joints, attitude, *, idle):
+        if self.odom is None:
+            return self._splice(window, idle)
+        position = self.odom.update(joints, attitude)
+        if self.start_xy is None:
+            # The local origin belongs to the incoming command, before smoothing.
+            self.start_xy = window[0, 0, :2].copy()
+            self.start_odometry = position[:2].copy()
+        window = self._splice(window, idle)
+
+        velocity = np.zeros(2)
+        if self.move and not idle:
+            xy = self.move.get("target_xy")
+            x, y = (0., 0.) if xy is None else xy
+            gain = 3.
+            if x > .08 and x > 2 * abs(y):
+                gain = .6
+            elif x < -.08 and -x > 2 * abs(y):
+                gain = 5.
+            elif abs(y) > 2 * abs(x):
+                gain = 3.5
+            travel = window[0, 0, :2] - self.start_xy
+            if max(abs(x), abs(y)) > .08:
+                progress = np.linalg.norm(travel) / max(.3, np.hypot(x, y))
+                gain += 3. * np.clip((progress - .55) / .40, 0., 1.)
+            error = travel - (position[:2] - self.start_odometry)
+            velocity = np.clip(gain * error, -.22, .22)
+        self.velocity += .14 * (velocity - self.velocity)
+        # Correct only the future horizontal samples. Keep the unadjusted
+        # preview for splicing so a closed-loop correction never feeds itself.
+        result = window.copy()
+        result[1:, :, :2] += self.future_s * self.velocity
+        target = np.clip(2.5 * (window[0, 0, 2] - position[2]), -.045, .045) if self.low else 0.
+        self.height += np.clip(.14 * (target - self.height), -.0024, .0024)
+        z = window[:, 0, 2]
+        dz = np.clip(self.height, min(0., .542 - z.min()), max(0., .838 - z.max()))
+        result[:, :2, 2] += dz
+        result[:, 2:4, 2] += .45 * dz
+        return result

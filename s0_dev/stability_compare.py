@@ -17,6 +17,8 @@ EVALUATOR_FAULTS = {"error", "missing_reference"}
 
 def read_run(path):
     header = json.loads((path / "manifest.json").read_text())
+    if header.get("schema") != "s0.stability.v4" or header.get("reference") not in {"baseline", "flow", "flow_odom"}:
+        raise ValueError(f"Unsupported run schema or reference mode: {path}")
     cases = header.pop("cases")
     result = json.loads((path / "result.json").read_text())
     if any(result.get(k) != v for k, v in header.items()) or header["manifest_sha256"] != digest(cases):
@@ -110,7 +112,7 @@ def compare(parent, candidate):
     gain = meaningful(base["smcr"], change["delta"], change["ci95"][0])
     gain["supported"] &= valid
     return dict(parent=base, candidate=test, paired=change, valid=valid, split=left["split"], mode=left["mode"],
-                gain=gain,
+                gain=gain, references=[left["reference"], right["reference"]],
                 manifest_sha256=left["manifest_sha256"], policies=[left["onnx"], right["onnx"]])
 
 

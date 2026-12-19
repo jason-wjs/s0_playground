@@ -327,11 +327,14 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--neck", choices=("neutral_pd", "sweep"), default="neutral_pd")
+    parser.add_argument("--reference", choices=("baseline", "flow", "flow_odom"), default="baseline")
     parser.add_argument("--traces", action="store_true")
     parser.add_argument("--fixed", type=Path, help="Directory of recorded post-governor NPZ windows")
     parser.add_argument("--limits", type=Path, help="Frozen event thresholds, required for final/transfer")
     parser.add_argument("--mass", type=float, choices=(.5, 1., 1.5), default=.5)
     args = parser.parse_args()
+    if args.fixed and args.reference != "baseline":
+        parser.error("Fixed replay bypasses reference generation")
     if args.split in ("final", "transfer") and (not args.limits or args.mass != .5 or args.fixed):
         parser.error("Final/transfer require limits and standard closed-loop conditions")
     limits = load_limits(args.limits) if args.limits else None
@@ -344,19 +347,21 @@ def main():
     traces = out/"traces" if args.traces else None
     if traces:
         traces.mkdir()
-    options = dict(policy_yaml=args.policy.resolve(strict=True), robot="unitree_g1_plus", neck_mode=args.neck)
+    options = dict(policy_yaml=args.policy.resolve(strict=True), robot="unitree_g1_plus", neck_mode=args.neck,
+                   reference_mode=args.reference)
     root = Path(__file__).resolve().parents[1]
     paths = ["s0_dev/stability*.py", "s0_dev/precision_v2.py", "s0_dev/hold_metrics.py",
              "s0_data/agent_synth/online.py", "s0_data/agent_synth/core/*.py", "web/session.py",
-             "web/composer.py", "s0_bridge/agent_api/governor.py", "s0_bridge/runtime/sparse5_policy.py",
+             "web/composer.py", "s0_bridge/agent_api/governor.py", "s0_bridge/agent_api/motion_preview.py",
+             "s0_bridge/runtime/sparse5_policy.py", "s0_bridge/runtime/math_utils.py",
              "s0_data/agent_synth/dsl.py", "s0_assets/hands.py", "web/hand_adapter.py",
              "s0_assets/hands/dex3_1/**/*.yaml", "s0_assets/hands/dex3_1/**/*.xml",
              "s0_bridge/sim2sim/control.py", "s0_bridge/sim2sim/runner.py", "s0_bridge/sim2sim/suite_dex_baseline.py",
              "harness/task_suites.py", "harness/env_adapter.py", "s0_assets/unitree_g1_plus/*.yaml", "s0_assets/unitree_g1_plus/mjcf/*.xml"]
     source = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
               for pattern in paths for p in root.glob(pattern)}
-    header = dict(schema="s0.stability.v3", split=args.split, manifest_sha256=digest(cases),
-                  mode="fixed" if args.fixed else "end_to_end", neck=args.neck, feedback="b2",
+    header = dict(schema="s0.stability.v4", split=args.split, manifest_sha256=digest(cases),
+                  mode="fixed" if args.fixed else "end_to_end", neck=args.neck, feedback="b2", reference=args.reference,
                   policy=str(args.policy), versions=[platform.python_version(), mj.__version__, ort.__version__,
                                                      np.__version__], sources=source, limits=limits)
     _save(out/"manifest.json", {**header, "cases": cases})

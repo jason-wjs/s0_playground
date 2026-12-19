@@ -15,6 +15,20 @@ python -m s0_dev.stability_compare "$out/parent" "$out/test" --out "$out/compari
 
 For tracker isolation run both policies with `--fixed "$out/parent/traces"` and fresh output directories. The tape includes the 25 settle ticks, post-governor preview windows, stage boundaries and original endpoints. Rejections, interrupted simulation and missing references count as failures. Missing inputs and evaluator exceptions invalidate a comparison. Keep operator-side traces private from the controller.
 
+## Reference generation
+
+For a paired end-to-end experiment, run the same command and policy in different directories with each of these settings.
+
+| CLI flag | G1+ behavior |
+|---|---|
+| `--reference baseline` | Current compiler without additional conditioning (default) |
+| `--reference flow` | Bound stride length, ease lateral sway, blend command transitions and land the swing foot on a stream interruption |
+| `--reference flow_odom` | Add short-horizon position feedback using joint encoders, the tracker’s pelvis attitude and sole geometry |
+
+The two experimental modes are also available via `WebSimSession(reference_mode=...)`. Both run before the safety governor and use its B2 path. They preserve 29 actions, the 10-tick preview, the original DSL goal and the clock. An interrupted stream can use only the preview already received. The odometry estimate assumes a level floor, accurate attitude and at least one stance foot. It cannot measure simultaneous slip of both feet. Use measured simulation poses for scoring.
+
+Fixed playback consumes the recorded governor output verbatim. Omit `--reference` for both playback runs, even when recording from `flow_odom`. Check the paired reference hashes and the source run before attributing a difference to the tracker. The `governor_delta_mm` diagnostic includes any conditioning between compiler and governor output.
+
 ## Protocol
 
 - [Dojo motion mapping](dojo_motion.csv) covers the motion semantics and lists omitted interactions. S1–S8 denote reach, walk/stop, crouch, turn, bimanual, height change, interruption and chain. S7 adds an unannounced stream pause to a carry motion. Transfer uses six named LocoManiLab sequences in `s0_dev/stability_cases.py`. No task object or reward enters the simulator.
