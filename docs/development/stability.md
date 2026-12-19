@@ -58,6 +58,18 @@ python scripts/eval_b_hold.py --policy-yaml "$policy" --robot unitree_g1_plus --
 
 Fixed playback consumes the recorded governor output verbatim. Omit `--reference` for both playback runs, even when recording from `flow_odom`. Check the paired reference hashes and the source run before attributing a difference to the tracker. The `governor_delta_mm` diagnostic includes any conditioning between compiler and governor output.
 
+## Reproducing a policy average
+
+Use two or more training replicas with different seeds, the same initial checkpoint, recipe and training step. Verify the original training arguments and parent file hash before mixing. Export the averaged `pi` once for single-policy inference. The script checks the shared initialization path, policy settings and frozen tensors (including normalization and the keypoint mapping). It records the source hashes and coefficients in the output. The resulting file has no critic, world model or optimizer and cannot resume training.
+
+```bash
+python scripts/average_g1_plus_policy.py "$seed0/last.pt" "$seed101/last.pt" --out "$out/mean.pt"
+python -m s0_bridge.export_onnx --ckpt "$out/mean.pt" --out "$out/policy_s2.onnx" \
+  --robot unitree_g1_plus --interface sparse5
+```
+
+Weights default to equal shares. For a three-seed mean with half the mass on the parent seed, append `--weights .5 .25 .25` after the three paths. Evaluate the exported bundle under the full regression suite before selection.
+
 ## Stationary training references
 
 For a paired crouch with both hands reaching at table height, generate a separate training manifest on a compute host.
