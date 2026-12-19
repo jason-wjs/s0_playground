@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from s0_dev.stability_cases import build_manifest, digest
-from s0_dev.stability_metrics import LIMITS, failures
+from s0_dev.stability_metrics import check_limits, failures
 
 EVALUATOR_FAULTS = {"error", "missing_reference"}
 TASK_FAILURES = {"base", "reach", "torso", "timeout", "wrist_peak_mm"}
@@ -27,8 +27,7 @@ def read_run(path):
     if header["split"] in {"transfer", "final"} and cases != build_manifest(header["split"]):
         raise ValueError("Changed acceptance cases")
     limits = header["limits"]
-    if not limits or set(limits) != LIMITS:
-        raise ValueError("Cannot certify an uncalibrated run")
+    check_limits(limits, header["split"])
     rows = [json.loads(line) for line in (path / "episodes.jsonl").read_text().splitlines()]
     if len(rows) != len(cases) or len(rows) != result["n"]:
         raise ValueError("Incomplete evaluation")
@@ -39,14 +38,17 @@ def read_run(path):
                 or any(row[k] != result[k] for k in ("onnx", "yaml"))):
             raise ValueError("Invalid row identity")
         if row["status"] == "completed":
+            if not row.get("initial_sha256") or not row.get("reference_sha256"):
+                raise ValueError("Missing reset or reference identity")
             if [s["kind"] for s in row["stages"]] != [s["kind"] for s in case["stages"]]:
                 raise ValueError("Incomplete stages")
             if any(not np.isfinite(row[k]) for k in limits):
                 raise ValueError("Missing dynamics")
         if row["failed"] != failures(row, limits):
             raise ValueError("Inconsistent verdict")
-    if result["passed"] != sum(not r["failed"] for r in rows):
-        raise ValueError("Inconsistent pass count")
+    if (result["passed"] != sum(not r["failed"] for r in rows)
+            or result["completed"] != sum(r["status"] == "completed" for r in rows)):
+        raise ValueError("Inconsistent pass or completion count")
     return result, rows
 
 

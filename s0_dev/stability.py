@@ -356,7 +356,7 @@ def main():
         parser.error("Fixed replay bypasses reference generation")
     if args.split in ("final", "transfer") and (not args.limits or args.mass != .5 or args.fixed):
         parser.error("Final/transfer require limits and standard closed-loop conditions")
-    limits = load_limits(args.limits) if args.limits else None
+    limits = load_limits(args.limits, split=args.split) if args.limits else None
     cases = build_manifest(args.split)
     if args.mass != .5:
         for case in cases:

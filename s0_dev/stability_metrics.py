@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import numpy as np
 from scipy.signal import butter, sosfiltfilt, welch
@@ -21,11 +22,20 @@ LIMITS = ({f"{key}_{group}" for key in ("hf200", "hf1s", "mid1s", "jump")
              "stance_end_rad_s", "move_end_rad_s", "pause_end_rad_s", "pause_drift_mm"})
 
 
-def load_limits(path):
-    data = json.loads(path.read_text())
-    limits = data["thresholds"]
-    if set(limits) != LIMITS or not all(type(v) in {float, int} and np.isfinite(v) and v > 0 for v in limits.values()):
+def check_limits(limits, split):
+    if not limits or set(limits) != LIMITS or not all(
+        type(v) in {float, int} and np.isfinite(v) and v > 0 for v in limits.values()
+    ):
         raise ValueError("Expected the complete frozen G1+ event thresholds")
+    if split in {"final", "transfer"}:
+        frozen = Path(__file__).resolve().parents[1] / "docs/development/stability_limits.json"
+        if limits != json.loads(frozen.read_text())["thresholds"]:
+            raise ValueError("Changed acceptance thresholds")
+
+
+def load_limits(path, *, split=None):
+    limits = json.loads(path.read_text())["thresholds"]
+    check_limits(limits, split)
     return limits
 
 

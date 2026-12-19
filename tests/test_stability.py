@@ -77,6 +77,12 @@ def test_duration_progress_and_invalid_thresholds(tmp_path):
         path.write_text(json.dumps({"thresholds":limits}))
         with pytest.raises(ValueError):
             load_limits(path)
+    # Matching limits on both sides alone cannot certify a relaxed final comparison.
+    path.write_text(json.dumps({"thresholds": {**LIMITS, "wrist_peak_mm": 250}}))
+    assert load_limits(path, split="dev")["wrist_peak_mm"] == 250
+    for split in ("final", "transfer"):
+        with pytest.raises(ValueError, match="Changed acceptance thresholds"):
+            load_limits(path, split=split)
 
 
 def test_local_spike_sustained_oscillation_and_hold():
