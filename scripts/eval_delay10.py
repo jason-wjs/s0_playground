@@ -32,8 +32,8 @@ if str(ROOT) not in sys.path:
 
 from s0_dev import stability as st
 from s0_dev.stability_cases import SPLITS, build_manifest, digest
-from s0_dev.stability_compare import summarize, summarize_op
-from s0_dev.stability_metrics import failures, load_limits
+from s0_dev.stability_compare import OP_REACH_KINDS, op_passed, paired, summarize, summarize_op
+from s0_dev.stability_metrics import check_limits, failures, load_limits
 
 _DELAY_SUBSTEPS = 5
 
@@ -105,6 +105,50 @@ def _start_delayed(options, delay_substeps):
     st._start(options)
 
 
+def read_delay_run(path: Path):
+    """Validate provenance, identities, and verdicts of a delayed stability run."""
+    header = json.loads((path / "manifest.json").read_text())
+    if header.get("schema") != "s0.stability.delay.v1" or header.get("mode") != "end_to_end_delayed":
+        raise ValueError(f"Unsupported delayed run schema: {path}")
+    cases = header.pop("cases")
+    result = json.loads((path / "result.json").read_text())
+    if any(result.get(k) != v for k, v in header.items()) or header["manifest_sha256"] != digest(cases):
+        raise ValueError(f"Invalid delayed run provenance: {path}")
+    limits = header["limits"]
+    check_limits(limits, header["split"])
+    rows = [json.loads(line) for line in (path / "episodes.jsonl").read_text().splitlines()]
+    if len(rows) != len(cases) or len(rows) != result["n"]:
+        raise ValueError("Incomplete delayed evaluation")
+    if result["episodes_sha256"] != digest(rows):
+        raise ValueError("Delayed episode log changed after evaluation")
+    if len({(r["yaml"], r["onnx"]) for r in rows}) != 1:
+        raise ValueError("Mixed policy identities in delayed run")
+    for row, case in zip(rows, cases, strict=True):
+        if (row["case_sha256"] != digest(case) or any(row[k] != v for k, v in case.items() if k != "stages")
+                or any(row[k] != result[k] for k in ("onnx", "yaml"))):
+            raise ValueError("Invalid delayed row identity")
+        if row["failed"] != failures(row, limits):
+            raise ValueError("Inconsistent delayed verdict")
+    return result, rows, cases
+
+
+def compare_delay_runs(parent: Path, candidate: Path) -> dict:
+    left, a, cases = read_delay_run(parent)
+    right, b, _ = read_delay_run(candidate)
+    for key in ("schema", "delay_ms", "manifest_sha256", "split", "mode", "neck", "feedback", "versions", "limits", "sources"):
+        if left[key] != right[key]:
+            raise ValueError(f"Different delayed evaluation conditions: {key}")
+    return dict(
+        delay_ms=left["delay_ms"], split=left["split"],
+        references=[left["reference"], right["reference"]],
+        policies=[left["onnx"], right["onnx"]],
+        parent=summarize(a), candidate=summarize(b),
+        parent_op=summarize_op(a, cases), candidate_op=summarize_op(b, cases),
+        smcr_paired=paired(a, b),
+        op_smcr15_paired=paired(a, b, predicate=lambda r: op_passed(r, kinds=OP_REACH_KINDS, sustained=True)),
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", type=Path, required=True)
@@ -129,15 +173,7 @@ def main():
         neck_mode=args.neck,
         reference_mode=args.reference,
     )
-    src_patterns = (
-        "scripts/eval_delay10.py", "s0_dev/stability*.py",
-        "s0_bridge/agent_api/motion_preview.py", "s0_bridge/agent_api/governor.py",
-        "web/session.py",
-    )
-    sources = {
-        str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
-        for pat in src_patterns for p in sorted(ROOT.glob(pat))
-    }
+    sources = st.source_hashes(ROOT, extra_patterns=("scripts/eval_delay10.py",))
     header = dict(
         schema="s0.stability.delay.v1",
         delay_ms=args.delay_ms,
@@ -171,6 +207,8 @@ def main():
                 rows.append(row)
                 if len(rows) % 16 == 0:
                     print(f"{len(rows)}/{len(cases)} in {time.monotonic()-start:.1f}s", flush=True)
+    if len({(r["yaml"], r["onnx"]) for r in rows}) != 1:
+        raise ValueError("Mixed policy identities")
     s = summarize(rows)
     op = summarize_op(rows, cases)
     summary = dict(

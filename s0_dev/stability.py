@@ -172,11 +172,13 @@ def _score_stage(s, stage, meta):
     elif abs(dz) >= .08:
         progress = (measured[0, 2]-origin[2]) / dz
     palm_wait_mm, palm_wait_deg = None, None
-    if active:
-        win_lo = max(start, deadline - HZ // 5)
+    wait_ticks = round(HZ * float(cmd.get("wait_s", 0.0)))
+    if active and wait_ticks > 0:
+        win_lo = max(start, deadline - min(HZ // 5, wait_ticks))
         wait_scores = [_arrival(goal, _measured(s, t), active) for t in range(win_lo, deadline)]
-        palm_wait_mm = max(ws["world_palm_err_mm"] for ws in wait_scores)
-        palm_wait_deg = max(ws["world_palm_ori_deg"] for ws in wait_scores)
+        if wait_scores:
+            palm_wait_mm = max(ws["world_palm_err_mm"] for ws in wait_scores)
+            palm_wait_deg = max(ws["world_palm_ori_deg"] for ws in wait_scores)
     out = dict(
         kind=stage["kind"], start=start, end=end, scored_at=deadline,
         requested_ticks=requested, duration_ratio=(end-start-idle)/requested, progress=float(progress),
@@ -364,6 +366,28 @@ def _save(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2)+"\n")
 
 
+SOURCE_PATTERNS = (
+    "s0_dev/stability*.py", "s0_dev/precision_v2.py", "s0_dev/hold_metrics.py",
+    "s0_data/agent_synth/online.py", "s0_data/agent_synth/core/*.py", "web/session.py",
+    "web/composer.py", "s0_bridge/agent_api/governor.py", "s0_bridge/agent_api/motion_preview.py",
+    "s0_bridge/runtime/sparse5_policy.py", "s0_bridge/runtime/math_utils.py",
+    "s0_data/agent_synth/dsl.py", "s0_assets/unitree_g1/motion_prior.json",
+    "s0_assets/hands.py", "s0_assets/registry.py", "web/hand_adapter.py",
+    "s0_assets/hands/dex3_1/**/*.yaml", "s0_assets/hands/dex3_1/**/*.xml",
+    "s0_bridge/sim2sim/control.py", "s0_bridge/sim2sim/runner.py", "s0_bridge/sim2sim/suite_dex_baseline.py",
+    "harness/task_suites.py", "harness/env_adapter.py", "s0_assets/unitree_g1_plus/*.yaml", "s0_assets/unitree_g1_plus/mjcf/*.xml",
+)
+
+
+def source_hashes(root: Path | None = None, extra_patterns: tuple[str, ...] = ()) -> dict[str, str]:
+    base = Path(__file__).resolve().parents[1] if root is None else Path(root)
+    return {
+        str(p.relative_to(base)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for pattern in (*SOURCE_PATTERNS, *extra_patterns)
+        for p in sorted(base.glob(pattern))
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", type=Path, required=True)
@@ -393,18 +417,7 @@ def main():
         traces.mkdir()
     options = dict(policy_yaml=args.policy.resolve(strict=True), robot="unitree_g1_plus", neck_mode=args.neck,
                    reference_mode=args.reference)
-    root = Path(__file__).resolve().parents[1]
-    paths = ["s0_dev/stability*.py", "s0_dev/precision_v2.py", "s0_dev/hold_metrics.py",
-             "s0_data/agent_synth/online.py", "s0_data/agent_synth/core/*.py", "web/session.py",
-             "web/composer.py", "s0_bridge/agent_api/governor.py", "s0_bridge/agent_api/motion_preview.py",
-             "s0_bridge/runtime/sparse5_policy.py", "s0_bridge/runtime/math_utils.py",
-             "s0_data/agent_synth/dsl.py", "s0_assets/unitree_g1/motion_prior.json",
-             "s0_assets/hands.py", "s0_assets/registry.py", "web/hand_adapter.py",
-             "s0_assets/hands/dex3_1/**/*.yaml", "s0_assets/hands/dex3_1/**/*.xml",
-             "s0_bridge/sim2sim/control.py", "s0_bridge/sim2sim/runner.py", "s0_bridge/sim2sim/suite_dex_baseline.py",
-             "harness/task_suites.py", "harness/env_adapter.py", "s0_assets/unitree_g1_plus/*.yaml", "s0_assets/unitree_g1_plus/mjcf/*.xml"]
-    source = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
-              for pattern in paths for p in root.glob(pattern)}
+    source = source_hashes()
     header = dict(schema="s0.stability.v5", split=args.split, manifest_sha256=digest(cases),
                   mode="fixed" if args.fixed else "end_to_end", neck=args.neck, feedback="b2", reference=args.reference,
                   policy=str(args.policy), versions=[platform.python_version(), mj.__version__, ort.__version__,

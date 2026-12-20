@@ -18,13 +18,22 @@ TASK_FAILURES = {"base", "reach", "torso", "timeout", "wrist_peak_mm"}
 OP_REACH_KINDS = frozenset({"desk", "high", "low"})
 
 
+def _finite_num(val):
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and bool(np.isfinite(val))
+
+
 def _op_stage_ok(stage, *, mm=15.0, deg=8.0, sustained=False):
     if not stage.get("has_palm_target"):
         return True
+    if not (_finite_num(stage.get("palm_mm")) and _finite_num(stage.get("palm_deg"))):
+        return False
     if stage["palm_mm"] > mm or stage["palm_deg"] > deg:
         return False
-    if sustained and stage.get("palm_wait_max_mm") is not None:
-        if stage["palm_wait_max_mm"] > mm or stage["palm_wait_max_deg"] > deg:
+    if sustained:
+        wmm, wdeg = stage.get("palm_wait_max_mm"), stage.get("palm_wait_max_deg")
+        if not (_finite_num(wmm) and _finite_num(wdeg)):
+            return False
+        if wmm > mm or wdeg > deg:
             return False
     return True
 
@@ -45,6 +54,7 @@ def low_stage_failed(stage):
         or stage["base_mm"] > 50
         or stage["yaw_deg"] > 15
         or stage["torso_deg"] > 15
+        or stage.get("duration_ratio", 0.0) > 1.10
         or not _op_stage_ok(stage, mm=15.0, deg=8.0, sustained=True)
     )
 
@@ -149,32 +159,47 @@ def summarize_op(rows, cases=None):
         frac = sum(Fraction(sum(v), len(v)) for v in by_fam.values()) / len(by_fam)
         return float(frac), sum(sum(v) for v in by_fam.values())
 
+    sustained_stages = [
+        s for r in rows if r["status"] == "completed"
+        for s in r.get("stages", ())
+        if s["kind"] in OP_REACH_KINDS and s.get("has_palm_target")
+    ]
+    sustained_available = all(
+        _finite_num(s.get("palm_wait_max_mm")) and _finite_num(s.get("palm_wait_max_deg"))
+        for s in sustained_stages
+    )
     op15_rate, op15_n = family_rate(lambda r: op_passed(r, kinds=OP_REACH_KINDS, sustained=True))
     op15_dl_rate, op15_dl_n = family_rate(lambda r: op_passed(r, kinds=OP_REACH_KINDS, sustained=False))
     all15_rate, all15_n = family_rate(lambda r: op_passed(r, kinds=None, sustained=False))
     low_total, low_fails = 0, 0
-    use_cases = cases is not None and len(cases) == len(rows)
-    for idx, r in enumerate(rows):
-        if r["status"] == "completed":
-            lows = [s for s in r.get("stages", ()) if s["kind"] == "low"]
-            low_total += len(lows)
-            low_fails += sum(low_stage_failed(s) for s in lows)
-        elif use_cases:
-            n_low = sum(1 for s in cases[idx]["stages"] if s["kind"] == "low")
-            low_total += n_low
-            low_fails += n_low
-    b_jumps = [
-        p["jump_rad"]
-        for r in rows
-        for p in r.get("boundary_peaks", ())
-        if "shoulder" in p.get("jump_joint", "") or "elbow" in p.get("jump_joint", "") or "wrist" in p.get("jump_joint", "")
-    ]
+    has_incomplete = any(r["status"] != "completed" for r in rows)
+    low_complete = not has_incomplete or (cases is not None and len(cases) == len(rows))
+    if low_complete:
+        for idx, r in enumerate(rows):
+            if r["status"] == "completed":
+                lows = [s for s in r.get("stages", ()) if s["kind"] == "low"]
+                low_total += len(lows)
+                low_fails += sum(low_stage_failed(s) for s in lows)
+            else:
+                n_low = sum(1 for s in cases[idx]["stages"] if s["kind"] == "low")
+                low_total += n_low
+                low_fails += n_low
+    else:
+        low_total, low_fails = None, None
+    b_jumps = []
+    for r in rows:
+        for p in r.get("boundary_peaks", ()):
+            if "arm_jump_rad" in p:
+                b_jumps.append(p["arm_jump_rad"])
+            elif any(k in p.get("jump_joint", "") for k in ("shoulder", "elbow", "wrist")):
+                b_jumps.append(p["jump_rad"])
     return dict(
+        sustained_available=sustained_available,
         op_smcr15=op15_rate, op_smcr15_passed=op15_n,
         op_smcr15_deadline=op15_dl_rate, op_smcr15_deadline_passed=op15_dl_n,
         all_strict15=all15_rate, all_strict15_passed=all15_n,
         low_stages=low_total, low_failed=low_fails,
-        low_fail_rate=(low_fails / low_total) if low_total else None,
+        low_fail_rate=(low_fails / low_total) if (low_total is not None and low_total > 0) else None,
         boundary_arm_jump_max=max(b_jumps) if b_jumps else 0.0,
     )
 
@@ -207,7 +232,11 @@ def compare(parent, candidate):
         all_strict15_paired=all15_paired,
         op_smcr15_gain=dict(
             required_gain=0.30 * (1.0 - op_a["op_smcr15"]),
-            supported=bool(valid and op_paired["ci95"][0] > 0 and op_paired["delta"] + 1e-12 >= 0.30 * (1.0 - op_a["op_smcr15"])),
+            supported=bool(
+                valid and op_a["sustained_available"] and op_b["sustained_available"]
+                and op_paired["ci95"][0] > 0
+                and op_paired["delta"] + 1e-12 >= 0.30 * (1.0 - op_a["op_smcr15"])
+            ),
         ),
     )
     return dict(parent=base, candidate=test, paired=change, valid=valid, split=left["split"], mode=left["mode"],

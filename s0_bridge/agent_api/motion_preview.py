@@ -142,6 +142,9 @@ class G1PlusPreview:
         self.palm_active = np.zeros(2, dtype=bool)
         self.palm_still = np.zeros(2, dtype=int)
         self.deep_low = False
+        self.z_floor = .542
+        self.wrist_z_follow = np.full(2, .45)
+        self.was_idle = False
         self.height = 0.
         self.height_int = 0.
         self.reach_pitch = 0.
@@ -151,6 +154,7 @@ class G1PlusPreview:
     def begin(self, command, *, retreat_rise=0., carry_release=None, side_carry=False, yaw=0.):
         self.landing = None
         self.start_xy = None
+        self.was_idle = False
         self.move = command.get("base_move") or {}
         z = command.get("pelvis_z")
         step = command.get("base_move") is not None or command.get("ankles") is not None
@@ -195,22 +199,28 @@ class G1PlusPreview:
                 self.stationary and z is not None and z < .74 and len(hands) == 2
                 and all(_inward_reach(h) for h in hands.values())
             )
-            self.palm_active = np.array([
-                isinstance(hands.get(side), dict)
-                and hands[side].get("frame", "O") == "O"
-                and bool(hands[side].get("waypoints"))
-                for side in ("left", "right")
-            ], dtype=bool)
-            self.deep_low = bool(
-                self.stationary and not self.paired_reach and z is not None and z < .65
-                and any(
-                    self.palm_active[idx]
-                    and isinstance(hands[side]["waypoints"][-1], dict)
-                    and "pos" in hands[side]["waypoints"][-1]
-                    and hands[side]["waypoints"][-1]["pos"][2] < z + .02
-                    for idx, side in enumerate(("left", "right"))
+            if self.palm_feedback:
+                self.palm_active = np.array([
+                    isinstance(hands.get(side), dict)
+                    and hands[side].get("frame", "O") == "O"
+                    and bool(hands[side].get("waypoints"))
+                    for side in ("left", "right")
+                ], dtype=bool)
+                zf = None if z is None else float(z)
+                self.deep_low = bool(
+                    self.stationary and not self.paired_reach and zf is not None and zf < .65
+                    and any(
+                        self.palm_active[idx]
+                        and isinstance(hands[side]["waypoints"][-1], dict)
+                        and isinstance(hands[side]["waypoints"][-1].get("pos"), (list, tuple, np.ndarray))
+                        and len(hands[side]["waypoints"][-1]["pos"]) >= 3
+                        and float(hands[side]["waypoints"][-1]["pos"][2]) < zf + .02
+                        for idx, side in enumerate(("left", "right"))
+                    )
                 )
-            )
+            else:
+                self.palm_active.fill(False)
+                self.deep_low = False
         self.low = None if z is None else z < .70
         self.retreat_rise = retreat_rise
         self.side = None
@@ -376,6 +386,8 @@ class G1PlusPreview:
                 self.balance_goal = goal * (.015 / max(.015, np.linalg.norm(goal)))
         # _splice may consume a one-frame suffix and clear landing immediately.
         resuming = not idle and self.landing is not None and self.resume_step == 0
+        palm_resuming = (not idle) and (resuming or self.was_idle)
+        raw_window = window
         window = self._splice(window, idle)
 
         # Only condition the copy. The next splice must never feed back a
@@ -470,22 +482,38 @@ class G1PlusPreview:
             result[:, 2:4, 3:] = quat_mul(result[:, 2:4, 3:], [np.cos(half), 0., np.sin(half), 0.])
         result[:, 4:, :2] += self.stance
         z = window[:, 0, 2]
-        z_floor = .505 if (self.palm_feedback and self.deep_low and not self.paired_reach) else .542
+        if self.palm_feedback:
+            if not palm_resuming:
+                target_floor = .505 if (self.deep_low and not self.paired_reach) else .542
+                self.z_floor += float(np.clip(target_floor - self.z_floor, -.0024, .0024))
+                for idx in (0, 1):
+                    b = 2 + idx
+                    low_active = (
+                        not self.paired_reach
+                        and self.palm_active[idx]
+                        and raw_window[0, b, 2] < raw_window[0, 0, 2] + .02
+                    )
+                    target_follow = 0. if low_active else .45
+                    self.wrist_z_follow[idx] += float(np.clip(target_follow - self.wrist_z_follow[idx], -.03, .03))
+            z_floor = self.z_floor
+        else:
+            z_floor = .542
         dz = np.clip(self.height, min(0., z_floor - z.min()), max(0., .838 - z.max()))
         result[:, :2, 2] += dz
         if self.palm_feedback and self.palm_offsets is not None and not self.paired_reach:
             for idx in (0, 1):
-                b = 2 + idx
-                if not (self.palm_active[idx] and window[0, b, 2] < window[0, 0, 2] + .02):
-                    result[:, b, 2] += .45 * dz
-            if not (first or idle or resuming) and self.palm_active.any():
-                est_pelvis = np.array([
-                    self.start_xy[0] + position[0] - self.start_odometry[0],
-                    self.start_xy[1] + position[1] - self.start_odometry[1],
+                result[:, 2 + idx, 2] += self.wrist_z_follow[idx] * dz
+            if not (first or idle or palm_resuming) and self.palm_active.any():
+                # Compute palm residual strictly in the command-relative frame
+                # (unblended raw_window minus start_xy vs odometry delta) so
+                # cross-command simulator XY reanchoring cannot leak into feedback.
+                rel_pelvis = np.array([
+                    position[0] - self.start_odometry[0],
+                    position[1] - self.start_odometry[1],
                     position[2],
                 ])
                 if self.move:
-                    base_speed = float(np.linalg.norm(window[-1, 0, :2] - window[0, 0, :2])) / .20
+                    base_speed = float(np.linalg.norm(raw_window[-1, 0, :2] - raw_window[0, 0, :2])) / .20
                     u_b = float(np.clip((.30 - base_speed) / .22, 0., 1.))
                     g_base = u_b * u_b * (3. - 2. * u_b)
                 else:
@@ -494,7 +522,7 @@ class G1PlusPreview:
                     if not self.palm_active[idx]:
                         continue
                     b = 2 + idx
-                    hand_speed = float(np.linalg.norm(window[-1, b, :3] - window[0, b, :3])) / .20
+                    hand_speed = float(np.linalg.norm(raw_window[-1, b, :3] - raw_window[0, b, :3])) / .20
                     if self.move:
                         self.palm_still[idx] = 0
                         u_h = float(np.clip((.38 - hand_speed) / .30, 0., 1.))
@@ -518,8 +546,10 @@ class G1PlusPreview:
                             kp_rot, max_step_r = .13, .0045
                     bid = int(self.wrists[idx])
                     p_off = self.palm_offsets[idx]
-                    est_palm = est_pelvis + self.odom.fk.xpos[bid] + self.odom.fk.xmat[bid].reshape(3, 3) @ p_off
-                    ref_palm = window[0, b, :3] + quat_to_mat(window[0, b, 3:]) @ p_off
+                    est_palm = rel_pelvis + self.odom.fk.xpos[bid] + self.odom.fk.xmat[bid].reshape(3, 3) @ p_off
+                    ref_wrist_rel = raw_window[0, b, :3].copy()
+                    ref_wrist_rel[:2] -= self.start_xy
+                    ref_palm = ref_wrist_rel + quat_to_mat(raw_window[0, b, 3:]) @ p_off
                     err = ref_palm - est_palm
                     norm = float(np.linalg.norm(err))
                     eff = err * ((norm - .0020) / norm) if norm > .0020 else np.zeros(3)
@@ -533,7 +563,7 @@ class G1PlusPreview:
                         cand *= .036 / cand_norm
                     self.palm_corr[idx] = cand
                     # Bounded SO(3) palm orientation residual, applied around the palm center.
-                    q_err = quat_mul(window[0, b, 3:], quat_conj(self.odom.fk.xquat[bid]))
+                    q_err = quat_mul(raw_window[0, b, 3:], quat_conj(self.odom.fk.xquat[bid]))
                     rv = _quat_to_rotvec(q_err)
                     rn = float(np.linalg.norm(rv))
                     eff_r = rv * ((rn - .026) / rn) if rn > .026 else np.zeros(3)
@@ -556,6 +586,10 @@ class G1PlusPreview:
                     result[:, b, :3] += pivot
                     result[:, b, 3:] = new_q
                 result[:, b, :3] += self.palm_corr[idx]
+        elif self.palm_feedback:
+            for idx in (0, 1):
+                result[:, 2 + idx, 2] += self.wrist_z_follow[idx] * dz
         else:
             result[:, 2:4, 2] += .45 * dz
+        self.was_idle = bool(idle)
         return result

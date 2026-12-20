@@ -113,8 +113,11 @@ def dynamics(actions, qvel, saturated, joints, *, stages=()):
         lo, hi = t-HZ//10, min(len(actions), t+HZ//10)
         jump = np.abs(delta[max(0, lo-1):hi-1])
         acc = np.abs(acceleration[max(0, lo*substeps-1):hi*substeps-1])
+        arm_jump = jump[:, GROUPS["arm"]]
+        arm_joints = joints[GROUPS["arm"]]
         result["boundary_peaks"].append(dict(
             tick=t, jump_rad=float(jump.max()), jump_joint=joints[jump.argmax() % jump.shape[1]],
+            arm_jump_rad=float(arm_jump.max()), arm_jump_joint=arm_joints[arm_jump.argmax() % arm_jump.shape[1]],
             acc_rad_s2=float(acc.max()), acc_joint=joints[acc.argmax() % acc.shape[1]],
         ))
     for group, region in GROUPS.items():

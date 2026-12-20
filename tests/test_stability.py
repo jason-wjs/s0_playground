@@ -1080,7 +1080,179 @@ def test_op_smcr15_sustained_window_and_failed_low_denominator():
         {"family": "low_reach", "status": "fell", "failed": ["fell"], "stages": []},
     ]
     op = summarize_op(rows, cases)
+    assert op["sustained_available"] is True
     assert op["op_smcr15_deadline_passed"] == 2
     assert op["op_smcr15_passed"] == 1
     assert op["low_stages"] == 3 and op["low_failed"] == 2
+
+    # P1-2: Missing wait fields must NEVER pass sustained Op-SMCR@15.
+    legacy_row = {
+        "family": "low_reach", "status": "completed", "failed": [],
+        "stages": [{
+            "kind": "low", "has_palm_target": True, "progress": 0.99,
+            "base_mm": 10.0, "yaw_deg": 1.0, "torso_deg": 2.0,
+            "palm_mm": 8.0, "palm_deg": 2.0, "duration_ratio": 1.0,
+        }],
+    }
+    leg_op = summarize_op([legacy_row], [{"stages": [{"kind": "low"}]}])
+    assert leg_op["sustained_available"] is False
+    assert leg_op["op_smcr15_deadline_passed"] == 1
+    assert leg_op["op_smcr15_passed"] == 0
+
+    # P2-5: Low stage exceeding duration_ratio > 1.10 counts as low failure, and incomplete rows require cases.
+    slow_row = {
+        "family": "low_reach", "status": "completed", "failed": ["timeout"],
+        "stages": [{
+            "kind": "low", "has_palm_target": True, "progress": 0.99,
+            "base_mm": 8.0, "yaw_deg": 1.0, "torso_deg": 1.0,
+            "palm_mm": 8.0, "palm_deg": 2.0,
+            "palm_wait_max_mm": 9.0, "palm_wait_max_deg": 2.0,
+            "duration_ratio": 1.21,
+        }],
+    }
+    assert summarize_op([slow_row], [{"stages": [{"kind": "low"}]}])["low_failed"] == 1
+    incomp_op = summarize_op([rows[2]], None)
+    assert incomp_op["low_stages"] is None and incomp_op["low_failed"] is None and incomp_op["low_fail_rate"] is None
+
+    # P2-4: Simultaneous larger hip jump must not hide arm boundary jump.
+    arm_row = {
+        "family": "low_reach", "status": "completed", "failed": [],
+        "stages": [],
+        "boundary_peaks": [{"tick": 50, "jump_rad": 0.15, "jump_joint": "left_hip_pitch_joint",
+                            "arm_jump_rad": 0.14, "arm_jump_joint": "left_shoulder_pitch_joint"}],
+    }
+    assert summarize_op([arm_row])["boundary_arm_jump_max"] == pytest.approx(0.14)
+
+
+def _standalone_g1_plus_preview(palm_feedback=True):
+    from s0_assets.registry import get_robot_spec
+    from s0_bridge.agent_api.motion_preview import G1PlusPreview
+
+    spec = get_robot_spec("unitree_g1_plus")
+    mjcf = (spec.root_dir / spec.mjcf_source).resolve()
+    model = mj.MjModel.from_xml_path(str(mjcf))
+    data = mj.MjData(model)
+    q_idx = np.array([model.jnt_qposadr[model.joint(n).id] for n in spec.joint_names], dtype=int)
+    data.qpos[:3] = spec.init_pos
+    data.qpos[3:7] = [1., 0., 0., 0.]
+    data.qpos[q_idx] = spec.default_joint_pos_list()
+    mj.mj_forward(model, data)
+    bids = np.array([model.body(n).id for n in spec.sparse5_bodies], dtype=int)
+    poses = np.column_stack((data.xpos[bids], data.xquat[bids]))
+    offsets = [(np.array([0.115, 0.047, 0.0]), np.array([1., 0., 0., 0.])),
+               (np.array([0.115, -0.047, 0.0]), np.array([1., 0., 0., 0.]))]
+    p = G1PlusPreview(model, bids, q_idx, odometry=True, palm_feedback=palm_feedback, palm_offsets=offsets)
+    return p, np.repeat(poses[None], 11, axis=0), data.qpos[q_idx].copy(), poses[0, 3:].copy()
+
+
+def test_palm_feedback_translation_invariance_handoff_resume_and_so3():
+    from s0_bridge.runtime.math_utils import quat_mul, quat_to_mat
+    from s0_data.agent_synth.online import quat_from_euler_xyz
+
+    # P1-1: Cross-command 50 mm world-XY translation must NOT leak into palm feedback.
+    p1, poses, joints, att = _standalone_g1_plus_preview(palm_feedback=True)
+    p2, _, _, _ = _standalone_g1_plus_preview(palm_feedback=True)
+    cmd = {"hands": {"left": {"frame": "O", "waypoints": [{"pos": [0.35, 0.20, 0.85]}]}}}
+    for p, shift in ((p1, 0.0), (p2, 0.05)):
+        p.begin(cmd)
+        p.condition(poses, joints, att, idle=False)
+        p.condition(poses, joints, att, idle=False)
+        shifted = poses.copy()
+        shifted[:, :, 0] += shift
+        p.begin(cmd)
+        p.condition(shifted, joints, att, idle=False)
+        p.condition(shifted, joints, att, idle=False)
+    np.testing.assert_allclose(p1.palm_corr, p2.palm_corr, atol=1e-12)
+    np.testing.assert_allclose(p1.palm_rot_corr, p2.palm_rot_corr, atol=1e-12)
+
+    # P1-3: deep_low -> recovery handoff must smoothly slew wrist height (no 24.7 mm jump).
+    p, poses, joints, att = _standalone_g1_plus_preview(palm_feedback=True)
+    low_poses = poses.copy()
+    low_poses[:, :2, 2] -= 0.18
+    low_poses[:, 2, 2] = low_poses[:, 0, 2] - 0.10
+    p.begin({"pelvis_z": 0.58, "hands": {"left": {"frame": "O", "waypoints": [{"pos": [0.28, 0.20, 0.48]}]}}})
+    assert p.deep_low is True
+    for _ in range(30):
+        out_low = p.condition(low_poses, joints, att, idle=False)
+    p.height = -0.055
+    p.z_floor = 0.505
+    p.wrist_z_follow[0] = 0.0
+    out_prev = p.condition(low_poses, joints, att, idle=False)
+    p.begin({"pelvis_z": 0.76, "recover": True})
+    out_rec = p.condition(low_poses, joints, att, idle=False)
+    assert abs(out_rec[0, 2, 2] - out_prev[0, 2, 2]) < 0.005
+
+    # P2-6: Stationary pause (no landing plan) must still freeze palm feedback on first resumed tick.
+    p, poses, joints, att = _standalone_g1_plus_preview(palm_feedback=True)
+    shifted = poses.copy()
+    shifted[:, 2, 0] += 0.03
+    p.begin(cmd)
+    for _ in range(15):
+        p.condition(shifted, joints, att, idle=False)
+    p.condition(shifted, joints, att, idle=True)
+    assert p.landing is None and p.was_idle is True
+    frozen_pos, frozen_rot = p.palm_corr.copy(), p.palm_rot_corr.copy()
+    p.condition(shifted, joints, att, idle=False)
+    np.testing.assert_allclose(p.palm_corr, frozen_pos, atol=1e-12)
+    np.testing.assert_allclose(p.palm_rot_corr, frozen_rot, atol=1e-12)
+
+    # P3-10: Non-commuting SO(3) orientation error updates palm_rot_corr and pivots around palm center.
+    p, poses, joints, att = _standalone_g1_plus_preview(palm_feedback=True)
+    rot_err = quat_from_euler_xyz([0.12, -0.18, 0.09])
+    rot_poses = poses.copy()
+    rot_poses[:, 2, 3:] = quat_mul(rot_err[None], poses[:, 2, 3:])
+    p.begin(cmd)
+    for _ in range(40):
+        out = p.condition(rot_poses, joints, att, idle=False)
+    rn = float(np.linalg.norm(p.palm_rot_corr[0]))
+    assert 0.02 < rn <= 0.14 + 1e-9
+    # Verify palm position is invariant under pure rotation pivot (modulo palm_corr translation).
+    p_off = p.palm_offsets[0]
+    palm_before = rot_poses[0, 2, :3] + quat_to_mat(rot_poses[0, 2, 3:]) @ p_off
+    palm_after = out[0, 2, :3] - p.palm_corr[0] + quat_to_mat(out[0, 2, 3:]) @ p_off
+    np.testing.assert_allclose(palm_after, palm_before, atol=1e-6)
+
+    # P3-9: Legacy flow_odom ignores numeric-string waypoints cleanly without raising.
+    p_legacy, _, _, _ = _standalone_g1_plus_preview(palm_feedback=False)
+    p_legacy.begin({"pelvis_z": 0.58, "hands": {"left": {"frame": "O", "waypoints": [{"pos": ["0.3", "0.2", "0.45"]}]}}})
+    assert p_legacy.deep_low is False and not p_legacy.palm_active.any()
+
+
+def test_v14_manip_sampling_deterministic_and_delay_transport():
+    import importlib.util
+    from scripts.build_g1_hold_dataset import FAMILY_SETS, SEED_BASES, sample_commands
+
+    assert "v14_g1plus_manip" in FAMILY_SETS and len(set(SEED_BASES.values())) == len(SEED_BASES)
+    for fam in FAMILY_SETS["v14_g1plus_manip"]:
+        c1 = sample_commands(fam, np.random.default_rng(12345))
+        c2 = sample_commands(fam, np.random.default_rng(12345))
+        assert c1 == c2 and len(c1) >= 1
+
+    # Verify FixedDelayRecorder 5-substep (10 ms) transport delay schedule without running full MuJoCo.
+    spec = importlib.util.spec_from_file_location("eval_delay10", ROOT / "scripts/eval_delay10.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    applied_targets = []
+
+    class DummyRec(mod.FixedDelayRecorder):
+        def __init__(self):
+            self._direct = self._fake_direct
+            self._control = self._deliver
+            self._last = np.zeros(29)
+            self._chosen = -1
+            self._transit = []
+            self._applied = []
+            self._issued_count = 0
+
+        def _fake_direct(self, data, buf, grip, *, on_substep):
+            for _ in range(10):
+                applied_targets.append(float(buf[0]))
+                on_substep(None)
+
+    rec = DummyRec()
+    rec._deliver(None, np.full(29, 1.0), None, on_substep=lambda d: None)
+    rec._deliver(None, np.full(29, 2.0), None, on_substep=lambda d: None)
+    assert applied_targets == [0.0] * 5 + [1.0] * 10 + [2.0] * 5
+    assert rec._applied == [-1] * 5 + [0] * 10 + [1] * 5
+
 
