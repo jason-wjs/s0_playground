@@ -1335,6 +1335,72 @@ def _g1_plus_sole_spacing(half_turn: float) -> float:
     return 2 * (0.040 + 0.142 * abs(math.sin(half_turn)))
 
 
+def _retreat_rise(start: OnlineStartState, cmd: Sparse5Command, carrying: bool) -> float:
+    """How much of a short backward step coincides with straightening the torso."""
+    move = cmd.base_move
+    if (
+        move is None
+        or move.footsteps is not None
+        or move.target_xy is None
+        or abs(move.turn_deg) > 10.0
+        or cmd.duration_s is None
+        or cmd.torso_rpy_deg is None
+        or any(hand.frame == "O" for hand in cmd.hands.values())
+    ):
+        return 0.0
+    x, y = move.target_xy
+    if x >= -0.08 or abs(y) > 0.06 or math.hypot(x, y) > 0.24:
+        return 0.0
+    w, qx, qy, qz = start.sparse5_quat_O[1]
+    # Difference in sin(pitch) is independent of the initial heading.
+    pitch = 2.0 * (w * qy - qx * qz)
+    rise = pitch - max(0.0, math.sin(math.radians(cmd.torso_rpy_deg[1])))
+    lean = (
+        min_jerk((pitch - 0.09) / 0.12)
+        * min_jerk((rise - 0.04) / 0.22)
+        * min_jerk((1.35 - cmd.duration_s) / 0.55)
+        * min_jerk(-x / 0.12)
+    )
+    if not carrying:
+        return float(lean)
+    dz = cmd.pelvis_z - start.sparse5_pos_O[0, 2]
+    depth = (
+        min_jerk((dz - 0.05) / 0.04)
+        * min_jerk((-x - 0.11) / 0.05)
+        * min_jerk((1.35 - cmd.duration_s) / 0.20)
+        * min_jerk((rise - 0.01) / 0.05)
+    )
+    return float(max(lean, 0.75 * depth))
+
+
+def _high_carry_crouch(start: OnlineStartState, cmd: Sparse5Command) -> bool:
+    """A two-hand descent with no intermediate targets or explicit waypoint timing."""
+    if (
+        cmd.base_move is not None
+        or cmd.ankles is not None
+        or cmd.recover
+        or cmd.arm_mode == "recover"
+        or cmd.pelvis_z is None
+        or cmd.pelvis_z >= min(0.70, start.sparse5_pos_O[0, 2] - 0.04)
+        or cmd.wait_s >= 0.40
+        or len(cmd.hands) != 2
+    ):
+        return False
+    for hand in cmd.hands.values():
+        if hand.frame != "O" or len(hand.waypoints) != 1:
+            return False
+        wp = hand.waypoints[0]
+        if (
+            wp.t_frac is not None
+            or wp.duration_s is not None
+            or wp.pos[2] <= cmd.pelvis_z + 0.04
+            or not isinstance(wp.orientation, str)
+            or wp.orientation != "inward"
+        ):
+            return False
+    return True
+
+
 def _plan_footsteps_O(
     start: OnlineStartState,
     base_move: BaseMoveSpec,
@@ -1342,6 +1408,10 @@ def _plan_footsteps_O(
     nom: NominalPose,
     *,
     g1_plus_motion: bool = False,
+    g1_plus_flow: bool = False,
+    retreat_rise: float = 0.0,
+    side_time_s: float | None = None,
+    forward_time_s: float = 0.0,
 ) -> tuple[list[tuple[Side, np.ndarray, float]], float, float]:
     """Plan alternating footsteps in ``O`` and return ``(steps, path_len_m, abs_turn_rad)``."""
     if base_move.footsteps is not None:
@@ -1378,6 +1448,11 @@ def _plan_footsteps_O(
 
     widen = 0.015 if nom.half_stance_y < 0.095 else 0.0
     max_step_len = 0.22 * prof.height_m
+    if g1_plus_flow and abs(target_xy[1]) > abs(target_xy[0]):
+        max_step_len = 0.215  # lateral lead/trail pairs with a carried posture
+    elif g1_plus_flow and target_xy[0] < 0:
+        # Avoid compressing a third swing into a rapid rise and retreat.
+        max_step_len = 0.19 + 0.05 * min(1.0, 2.0 * retreat_rise)
     max_step_yaw = math.radians(26.0)
     n_strides = max(1, int(math.ceil(dist / max_step_len)), int(math.ceil(abs(turn_rad) / max_step_yaw)))
     start_xy = start.sparse5_pos_O[0, :2].copy()
@@ -1395,10 +1470,11 @@ def _plan_footsteps_O(
         return span[1] > 0 and width > _g1_plus_sole_spacing(half_turn) + margin
 
     lateral = abs(target_xy[1]) > 0.08 and abs(target_xy[1]) >= 0.5 * abs(target_xy[0])
+    g1_plus_safety = g1_plus_motion or g1_plus_flow
     loaded: Side | None = None
     unloaded: Side | None = None
     straight = abs(target_xy[1]) <= 0.04 and abs(turn_rad) <= 0.12
-    if g1_plus_motion and not lateral:
+    if g1_plus_safety and not lateral:
         # A mid-step stop can leave the pelvis directly over one foot.
         # Lifting it first forces a discontinuous shift across the bisector.
         left, right = start.sparse5_pos_O[4:, :2]
@@ -1419,10 +1495,10 @@ def _plan_footsteps_O(
         steps = []
         for k in range(1, n_pairs + 1):
             y_k = turn_rad * (k / n_pairs)
-            pivot_xy = start_xy + target_xy * (k / n_pairs) if g1_plus_motion else start_xy
+            pivot_xy = start_xy + target_xy * (k / n_pairs) if g1_plus_safety else start_xy
             steps.append((first_side, _nominal_foot_xy_from_pelvis(pivot_xy, y_k, nom, first_side, widen=widen), y_k))
             steps.append((second_side, _nominal_foot_xy_from_pelvis(pivot_xy, y_k, nom, second_side, widen=widen), y_k))
-        return steps, dist if g1_plus_motion else 0.0, abs(turn_rad)
+        return steps, dist if g1_plus_safety else 0.0, abs(turn_rad)
 
     # General translation (+ optional turn)
     # Choose lead foot so legs never cross (lateral motion leads with outer foot)
@@ -1432,19 +1508,75 @@ def _plan_footsteps_O(
         lead_side = "left" if float(target_xy[1]) > 0.0 else "right"
     elif abs(turn_rad) > 0.12:
         lead_side = "left" if turn_rad > 0.0 else "right"
+    elif g1_plus_flow and retreat_rise > 0.05 and dist > 0.14:
+        lead_side = "left" if start.sparse5_pos_O[4, 0] >= start.sparse5_pos_O[5, 0] - 0.02 else "right"
     else:
         motion_dir = target_xy / max(dist, 1e-9)
         proj_l = float(np.dot(start.sparse5_pos_O[4, :2], motion_dir))
         proj_r = float(np.dot(start.sparse5_pos_O[5, :2], motion_dir))
         lead_side = "left" if proj_l <= proj_r else "right"
-        if g1_plus_motion and abs(proj_l - proj_r) < 0.005:
+        if g1_plus_motion and not g1_plus_flow and abs(proj_l - proj_r) < 0.005:
             # Settling and encoder noise can flip a straight walk's first
             # swing, changing the torso pose at a mid-step camera exposure.
             lead_side = "right" if motion_dir[0] > 0 else "left"
+    if (
+        g1_plus_flow
+        and forward_time_s >= 2.0
+        and n_strides == 2
+        and abs(turn_rad) < max_step_yaw
+        and abs(target_xy[1]) < 0.30 * target_xy[0]
+    ):
+        trailing: Side = "right" if lead_side == "left" else "left"
+        foot = start.sparse5_pos_O[5 if trailing == "right" else 4, :2]
+        goal = _nominal_foot_xy_from_pelvis(start_xy + target_xy, turn_rad, nom, trailing, widen=widen)
+        leg = nom.z0 - np.mean(nom.pos[4:, 2])
+        lead = start.sparse5_pos_O[4 if lead_side == "left" else 5, :2]
+        outside = turn_rad > 0.0 if trailing == "right" else turn_rad < 0.0
+        limit = 0.70
+        if (outside or forward_time_s >= 2.4) and dist > 0.60 * leg and foot[0] < lead[0] + 0.035:
+            limit = max(0.63, limit - 0.22 * abs(turn_rad))
+        if np.linalg.norm(goal - foot) > limit * leg:
+            n_strides = 3
+            stride_yaw = turn_rad / n_strides
+    if (
+        g1_plus_flow
+        and unloaded is None
+        and loaded != "left"
+        and forward_time_s
+        and n_strides >= 3
+        and abs(turn_rad) < max_step_yaw
+    ):
+        x, y = target_xy
+        feet = start.sparse5_pos_O[4:6, :2] - start.sparse5_pos_O[0, :2]
+        if (
+            abs(y) <= 0.05 * n_strides
+            and abs(y) < 0.30 * x
+            and abs(feet[0, 0] - feet[1, 0]) <= 0.04
+            and abs(feet[:, 0].mean()) < 0.04
+            and feet[0, 1] > 0.06
+            and feet[1, 1] < -0.06
+        ):
+            lead_side = "left"
     trail_side: Side = "right" if lead_side == "left" else "left"
 
     steps = []
-    check_spacing = g1_plus_motion and n_strides > 1
+    if g1_plus_flow and lateral and side_time_s is not None:
+        pairs = math.floor(side_time_s / 0.75 + (0.0 if dist <= 0.56 else 0.5))
+        n_strides = max(2, math.ceil(dist / 0.35), min(pairs, math.floor(dist / 0.14 + 0.30)))
+        extra = 0.0
+        if n_strides >= 3:
+            capacity = min(0.35 * n_strides, 0.42 * side_time_s)
+            extra = max(0.0, min(0.30 / (n_strides - 1), capacity / dist - 1.0))
+        for k in range(1, n_strides + 1):
+            frac = k / n_strides
+            if k < n_strides:
+                frac *= 1.0 + extra
+            c_k = start_xy + frac * target_xy
+            y_k = frac * turn_rad
+            steps.append((lead_side, _nominal_foot_xy_from_pelvis(c_k, y_k, nom, lead_side, widen=widen), y_k))
+            steps.append((trail_side, _nominal_foot_xy_from_pelvis(c_k, y_k, nom, trail_side, widen=widen), y_k))
+        return steps, dist, abs(turn_rad)
+    check_spacing = g1_plus_safety and n_strides > 1
     if check_spacing:
         # A translation along O.x can become a sidestep partway through a turn.
         # Keep 15 mm beyond the projected sole spacing for tracking error.
@@ -1850,6 +1982,8 @@ def _synthesize_motion_pass(
     stretch_explicit_durations: bool = False,
     enable_com_balance: bool = False,
     g1_plus_motion: bool = False,
+    g1_plus_flow: bool = False,
+    advance_crouch: bool = False,
 ) -> tuple[
     np.ndarray,  # s5_pos_O (N, 6, 3)
     np.ndarray,  # s5_quat_O (N, 6, 4)
@@ -1862,6 +1996,9 @@ def _synthesize_motion_pass(
     n_frames = max(2, int(round(motion_dur_s * fps)) + 1)
     times = np.linspace(0.0, motion_dur_s, n_frames)
     u = times / max(motion_dur_s, 1e-9)
+    if advance_crouch:
+        u = u + 0.30 * min_jerk((0.40 - cmd.wait_s) / 0.20) * u * (1.0 - u)
+        times = u * motion_dur_s
     s_u = min_jerk(u)
 
     # A round trip between two control samples would measure zero speed.
@@ -1883,6 +2020,7 @@ def _synthesize_motion_pass(
 
     z_start = float(start.sparse5_pos_O[0, 2])
     z_target = float(cmd.pelvis_z) if cmd.pelvis_z is not None else z_start
+    recover = cmd.recover or cmd.arm_mode == "recover"
 
     # --- 1. Pelvis & Ankles (Locomotion vs Stationary / Direct Ankle Override) ---
     base_active = base_chunk_nat is not None and len(steps) > 0
@@ -1891,7 +2029,7 @@ def _synthesize_motion_pass(
         # the phase, not the clock. Explicit steps and flat walks keep their
         # timing, and the usual speed checks still apply to every sample.
         rise = 0.0
-        if g1_plus_motion and len(steps) == 2 and cmd.base_move.footsteps is None:
+        if g1_plus_motion and not g1_plus_flow and len(steps) == 2 and cmd.base_move.footsteps is None:
             path = base_chunk_nat.sparse5_pos[:, 0, :2]
             dx, dy = path[-1] - path[0]
             if dx < -abs(dy):
@@ -1909,9 +2047,25 @@ def _synthesize_motion_pass(
         # Pelvis XY exact from synthesize_locomotion (pos_raw[0, 0, :2] == start.sparse5_pos_O[0, :2])
         pel_pos = np.empty((n_frames, 3), dtype=np.float64)
         pel_pos[:, :2] = pos_raw[:, 0, :2]
+        heading_raw = _yaw_from_quat_batch(quat_raw[:, 0])
+        if g1_plus_flow and cmd.base_move.footsteps is None:
+            dx, dy = pel_pos[-1, :2] - pel_pos[0, :2]
+            forward = min_jerk(abs(dx) / max(0.001, abs(dy)))
+            gain = 0.35 if dx > 0 else 0.25
+            strength = (
+                0.25 * min_jerk((abs(dy) - 0.4) / 0.4) * (1.0 - forward)
+                + gain * min_jerk(abs(dx) / 0.2) * forward
+            )
+            if strength > 0.0:
+                ticks = np.arange(n_frames)
+                ramp = min_jerk(np.minimum(ticks, n_frames - 1 - ticks) / (0.25 * fps))
+                lateral_vec = np.column_stack((-np.sin(heading_raw), np.cos(heading_raw)))
+                offset = pos_raw[:, 4:6, :2].mean(axis=1) - pel_pos[:, :2]
+                pel_pos[:, :2] += (strength * ramp * (lateral_vec * offset).sum(axis=1))[:, None] * lateral_vec
+                _support_guard(pel_pos[:, :2], pos_raw[:, 4:6, :2], np.column_stack((l_st, r_st)))
         pel_pos[0, :2] = start.sparse5_pos_O[0, :2]
 
-        if g1_plus_motion:
+        if g1_plus_motion and not g1_plus_flow:
             # Reduce excess G1 sway on forward walks and long sidesteps.
             # Preserve the full weight transfer for retreats and short shuffles.
             # Blend before composing hand paths so explicit O targets stay fixed.
@@ -1979,8 +2133,26 @@ def _synthesize_motion_pass(
         pel_pos[:, :2] = start.sparse5_pos_O[0, :2][None, :]
         pel_pos[:, 2] = z_start + s_u * (z_target - z_start)
         pel_pos[0] = start.sparse5_pos_O[0]
-        if cmd.pelvis_z is not None or cmd.torso_rpy_deg is not None:
-            pel_quat = quat_slerp_wxyz(start.sparse5_quat_O[0], nom.quat[0], s_u)
+        flow_stance = g1_plus_flow and cmd.base_move is None and cmd.ankles is None
+        if cmd.pelvis_z is not None or cmd.torso_rpy_deg is not None or (flow_stance and recover):
+            pelvis_goal = nom.quat[0]
+            if (
+                flow_stance
+                and cmd.pelvis_z is not None
+                and z_target < 0.63
+                and cmd.torso_rpy_deg is not None
+                and cmd.torso_rpy_deg[1] > 0
+                and len(cmd.hands) == 1
+            ):
+                side_k, hand_k = next(iter(cmd.hands.items()))
+                other_k = 3 if side_k == "left" else 2
+                offset_k = start.sparse5_pos_O[other_k] - start.sparse5_pos_O[0]
+                resting_k = np.linalg.norm(offset_k - (nom.pos[other_k] - nom.pos[0])) <= 0.20
+                if resting_k and hand_k.frame == "O" and hand_k.waypoints:
+                    depth_k = min_jerk((0.63 - z_target) / 0.06)
+                    pitch_k = depth_k * min(12.0, 0.5 * cmd.torso_rpy_deg[1])
+                    pelvis_goal = quat_mul_wxyz(quat_from_euler_xyz([0.0, math.radians(pitch_k), 0.0]), pelvis_goal)
+            pel_quat = quat_slerp_wxyz(start.sparse5_quat_O[0], pelvis_goal, s_u)
         else:
             pel_quat = np.broadcast_to(start.sparse5_quat_O[0], (n_frames, 4)).copy()
         pel_quat[0] = start.sparse5_quat_O[0]
@@ -1990,6 +2162,13 @@ def _synthesize_motion_pass(
         rf_pos = np.broadcast_to(start.sparse5_pos_O[5], (n_frames, 3)).copy()
         lf_quat = np.broadcast_to(start.sparse5_quat_O[4], (n_frames, 4)).copy()
         rf_quat = np.broadcast_to(start.sparse5_quat_O[5], (n_frames, 4)).copy()
+
+        if flow_stance and any(hand.home for hand in cmd.hands.values()):
+            for i_f, q_f in enumerate((lf_quat, rf_quat), 4):
+                if abs(start.sparse5_pos_O[i_f, 2] - nom.pos[i_f, 2]) > 0.03:
+                    continue
+                level_f = quat_from_yaw(yaw_from_quat_wxyz(q_f[0]))
+                q_f[:] = quat_slerp_wxyz(q_f[0], level_f, s_u)
 
         if cmd.ankles is not None:
             for side, wps in cmd.ankles.items():
@@ -2024,7 +2203,6 @@ def _synthesize_motion_pass(
                 else:
                     rf_pos, rf_quat = ap, aq
 
-    recover = cmd.recover or cmd.arm_mode == "recover"
     intents = {
         side: resolve_arm_intent(
             cmd.arm_mode,
@@ -2415,6 +2593,7 @@ def compile_command(
     enable_com_balance: bool = False,
     g1_plus_motion: bool = False,
     waypoint_release: bool = False,
+    g1_plus_flow: bool = False,
 ) -> CompiledTrajectory:
     """Compile a high-level ``Sparse5Command`` from live ``OnlineStartState`` into a 50 Hz trajectory."""
     t_start = time.perf_counter()
@@ -2436,12 +2615,13 @@ def compile_command(
     prof = start.profile
     nom = start.nominal_pose
     g1_plus_motion = g1_plus_motion and prof.name == "unitree_g1_plus"
+    g1_plus_flow = bool(g1_plus_flow) and prof.name in ("unitree_g1", "unitree_g1_plus")
 
     # Reuse home interpolation, speed checks and duration estimation for implicit recovery.
     if cmd.recover or cmd.arm_mode == "recover":
         homes = {side: HandCommand(home=True) for side in ("left", "right")}
         cmd = replace(cmd, hands={**homes, **cmd.hands})
-    elif g1_plus_motion and cmd.pelvis_z is not None and cmd.arm_mode == "auto":
+    elif (g1_plus_motion or g1_plus_flow) and cmd.pelvis_z is not None and cmd.arm_mode == "auto":
         # Explicitly repeat the grip in the moving frame to stand up with
         # a load. Omitted hands keep the existing contact-height convention.
         # Use a regular waypoint so reach, speed and grip timing still apply.
@@ -2567,10 +2747,55 @@ def compile_command(
     base_turn_rad = 0.0
     base_chunk_nat = None
     base_nat_dur_s = 0.0
+    retreat_rise = 0.0
+    carrying = False
+    side_rate = 0.0
+    forward_time_s = 0.0
+    carry_release: float | None = None
 
     if cmd.base_move is not None:
+        if g1_plus_flow:
+            z0_f = start.sparse5_pos_O[0, 2]
+            carrying = (
+                use_auto_slow
+                and max_ankle_speed_mps >= 3.2
+                and max_base_speed_mps >= 1.4
+                and cmd.pelvis_z is not None
+                and cmd.pelvis_z > z0_f + 0.035
+                and not cmd.hands
+                and not cmd.recover
+                and cmd.arm_mode == "auto"
+                and start.sparse5_pos_O[2:4, 2].min() > z0_f + 0.025
+            )
+            retreat_rise = _retreat_rise(start, cmd, carrying)
+            move_f = cmd.base_move
+            if (
+                use_auto_slow
+                and cmd.duration_s is not None
+                and move_f.footsteps is None
+                and move_f.target_xy is not None
+                and not any(h.frame == "O" and h.waypoints for h in cmd.hands.values())
+            ):
+                x_f, y_f = move_f.target_xy
+                rate_f = math.hypot(x_f, y_f) / cmd.duration_s
+                if x_f > 0 and rate_f <= min(0.30 * max_base_speed_mps, 0.15 * max_ankle_speed_mps):
+                    forward_time_s = cmd.duration_s * min(1.0, max_base_speed_mps / 1.4, max_ankle_speed_mps / 3.2)
+                if (
+                    abs(move_f.turn_deg) < 8.0
+                    and abs(y_f) > max(0.34, 4.0 * abs(x_f))
+                    and rate_f <= min(0.30 * max_base_speed_mps, 0.20 * max_ankle_speed_mps)
+                ):
+                    side_rate = min(1.0, max_base_speed_mps / 1.4, max_ankle_speed_mps / 3.2)
         steps, base_path_len_m, base_turn_rad = _plan_footsteps_O(
-            start, cmd.base_move, prof, nom, g1_plus_motion=g1_plus_motion
+            start,
+            cmd.base_move,
+            prof,
+            nom,
+            g1_plus_motion=g1_plus_motion,
+            g1_plus_flow=g1_plus_flow,
+            retreat_rise=retreat_rise,
+            side_time_s=cmd.duration_s * side_rate if side_rate else None,
+            forward_time_s=forward_time_s,
         )
         if steps:
             r_state = RobotState(
@@ -2582,10 +2807,29 @@ def compile_command(
                 rfoot_xy=start.sparse5_pos_O[5, :2].copy(),
                 rfoot_yaw=yaw_from_quat_wxyz(start.sparse5_quat_O[5]),
             )
-            base_chunk_nat = synthesize_locomotion(
-                r_state, prof, nom, fps, steps, duration_s=cmd.duration_s,
-                retreat_transfer=g1_plus_motion and cmd.base_move.footsteps is None and len(steps) == 2,
-            )
+
+            def _flow_gait(duration_val: float | None, rise_val: float):
+                rel_val = float(min_jerk((1.0 - duration_val) / 0.2)) if carrying and rise_val and duration_val is not None else None
+                return synthesize_locomotion(
+                    r_state,
+                    prof,
+                    nom,
+                    fps,
+                    steps,
+                    duration_s=duration_val,
+                    swing_pitch_scale=0.75 if cmd.base_move.footsteps is None else 1.0,
+                    retreat_rise=rise_val,
+                    carry_release=rel_val,
+                    side_step=bool(side_rate),
+                ), rel_val
+
+            if g1_plus_flow:
+                base_chunk_nat, carry_release = _flow_gait(cmd.duration_s, retreat_rise)
+            else:
+                base_chunk_nat = synthesize_locomotion(
+                    r_state, prof, nom, fps, steps, duration_s=cmd.duration_s,
+                    retreat_transfer=g1_plus_motion and cmd.base_move.footsteps is None and len(steps) == 2,
+                )
             base_nat_dur_s = (len(base_chunk_nat.sparse5_pos) - 1) / fps
 
     max_motion_dur = max_duration_s - cmd.wait_s
@@ -2635,14 +2879,42 @@ def compile_command(
 
     # Slow shuffles need time for balance transfer even when both feet
     # travel too little to hit the linear velocity cap.
-    minimum_s = base_chunk_nat.min_duration_s if base_chunk_nat is not None else 0.
+    minimum_s = base_chunk_nat.min_duration_s if base_chunk_nat is not None else 0.0
+    side_carry = (
+        g1_plus_flow
+        and side_rate > 0.0
+        and len(cmd.hands) == 2
+        and not cmd.recover
+        and cmd.arm_mode in ("auto", "carry")
+        and all(
+            h.frame == "pelvis"
+            and len(h.waypoints) == 1
+            and h.waypoints[0].t_frac is None
+            and h.waypoints[0].duration_s is None
+            for h in cmd.hands.values()
+        )
+    )
+    if side_carry:
+        transfer_s = base_path_len_m / 0.40
+        if transfer_s <= max_motion_dur:
+            minimum_s = max(minimum_s, transfer_s)
     # Synthesize & verify true sampled peak speeds (up to 3 auto_slow stretch iterations; NEVER accept unsafe)
     stretched = False
     stretched_duration_s: float | None = None
     stretch_explicit_durations = False
-    max_stretch_iters = 3
+    advance_crouch = g1_plus_flow and use_auto_slow and _high_carry_crouch(start, cmd)
+    max_stretch_iters = 3 + int(advance_crouch)
 
     for _iter in range(max_stretch_iters + 1):
+        if g1_plus_flow and stretched and (retreat_rise or side_rate) and cmd.base_move is not None and steps:
+            if side_rate:
+                steps, _, _ = _plan_footsteps_O(
+                    start, cmd.base_move, prof, nom, g1_plus_flow=True, side_time_s=motion_dur_s * side_rate
+                )
+            else:
+                retreat_rise = _retreat_rise(start, replace(cmd, duration_s=motion_dur_s), carrying)
+            base_chunk_nat, carry_release = _flow_gait(motion_dur_s, retreat_rise)
+            minimum_s = base_chunk_nat.min_duration_s
         (
             s5_pos_O, s5_quat_O, palm_pos_O, palm_quat_O, cmd_wrist_wps, arm_intents, sampling_min_s,
         ) = _synthesize_motion_pass(
@@ -2656,19 +2928,29 @@ def compile_command(
             base_chunk_nat,
             enable_com_balance=enable_com_balance,
             g1_plus_motion=g1_plus_motion,
+            g1_plus_flow=g1_plus_flow,
+            advance_crouch=advance_crouch,
             stretch_explicit_durations=stretch_explicit_durations,
         )
         speeds, wrist_side_speeds, ankle_side_speeds = _measure_peak_speeds(s5_pos_O, s5_quat_O, cmd, fps)
-        ratio = max(
+        gait_ratio = max(
             minimum_s / motion_dur_s,
-            speeds["max_wrist_speed_mps"] / max(max_wrist_speed_mps, 1e-6),
-            speeds["max_wrist_ang_speed_radps"] / max(max_wrist_ang_speed_radps, 1e-6),
             speeds["max_base_speed_mps"] / max(max_base_speed_mps, 1e-6),
             speeds["max_base_yaw_speed_radps"] / max(max_base_yaw_speed_radps, 1e-6),
             speeds["max_ankle_speed_mps"] / max(max_ankle_speed_mps, 1e-6),
         )
+        ratio = max(
+            gait_ratio,
+            speeds["max_wrist_speed_mps"] / max(max_wrist_speed_mps, 1e-6),
+            speeds["max_wrist_ang_speed_radps"] / max(max_wrist_ang_speed_radps, 1e-6),
+        )
         if ratio <= 1.0 + 1e-3 and not sampling_min_s:
             break
+        if advance_crouch:
+            advance_crouch = False
+            continue
+        if g1_plus_flow and gait_ratio > 1.0 + 1e-3:
+            side_rate = 0.0
 
         # Compute minimum duration needed for the next pass
         if stretch_explicit_durations:
@@ -2839,6 +3121,13 @@ def compile_command(
         "t0_pos_err_m": t0_pos_err,
         "t0_ori_err_deg": t0_ori_err_deg,
     }
+    if g1_plus_flow:
+        if side_carry:
+            notes["side_carry"] = True
+        if retreat_rise and base_chunk_nat is not None and base_chunk_nat.mode != "shuffle":
+            notes["retreat_rise"] = retreat_rise
+            if carry_release is not None:
+                notes["carry_release"] = carry_release
 
     return CompiledTrajectory(
         fps=fps,
@@ -2869,6 +3158,7 @@ class OnlineSparse5Compiler:
     enable_com_balance: bool = False
     g1_plus_motion: bool = False
     waypoint_release: bool = False
+    g1_plus_flow: bool = False
 
     def compile(
         self,
@@ -2899,6 +3189,7 @@ class OnlineSparse5Compiler:
             waist_pitch_bounds_deg=self.waist_pitch_bounds_deg,
             enable_com_balance=self.enable_com_balance,
             g1_plus_motion=self.g1_plus_motion,
+            g1_plus_flow=self.g1_plus_flow,
             waypoint_release=self.waypoint_release,
         )
 

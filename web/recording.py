@@ -63,6 +63,11 @@ def _snapshot(session):
         "sim_time_budget_s": getattr(session, "sim_time_budget_s", None),
         "waypoint_release": bool(session.compiler.waypoint_release),
         "release_mode": getattr(session, "release_mode", "legacy"),
+        "release_mode_variant": getattr(session, "release_mode_variant", None),
+        "reference_mode": getattr(session, "reference_mode", "baseline"),
+        "g1_plus_flow": bool(getattr(session, "g1_plus_flow", False)),
+        "manifest_format": "v7_adapter_provenance" if getattr(session, "adapter_manifest", None) is not None else None,
+        "adapter_manifest": getattr(session, "adapter_manifest", None),
         "runtime_meta": session.runtime_meta,
         "gaze_capability": session.gaze_capability,
         "neck_locked": session.body.neck_locked,
@@ -140,6 +145,9 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
         sim_time_budget_s=manifest.get("sim_time_budget_s"),
         waypoint_release=manifest.get("waypoint_release"),
         release_mode=manifest.get("release_mode", "legacy"),
+        release_mode_variant=manifest.get("release_mode_variant"),
+        reference_mode=manifest.get("reference_mode", "baseline"),
+        g1_plus_flow=manifest.get("g1_plus_flow"),
         gaze_capability=(
             "full" if manifest.get("neck_mode") in ("sweep", "step") and not manifest.get("neck_locked")
             else manifest.get("gaze_capability", "full")
@@ -156,6 +164,20 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
             "tracker_yaml_sha256", s.yaml_sha256
         ):
             raise ValueError("Tracker checksum mismatch")
+        requires_adapter_manifest = (
+            manifest.get("manifest_format") == "v7_adapter_provenance"
+            or "reference_mode" in manifest
+            or "g1_plus_flow" in manifest
+            or manifest.get("release_mode_variant") is not None
+            or "adapter_manifest" in manifest
+        )
+        if requires_adapter_manifest:
+            if manifest.get("manifest_format") == "v7_adapter_provenance" and manifest.get("tracker_yaml") is None:
+                raise ValueError("V7 provenance manifest is missing tracker_yaml")
+            if s.adapter_manifest is not None or manifest.get("adapter_manifest") is not None:
+                from s0_bridge.runtime.b2_s0_adapter import verify_adapter_manifest
+
+                verify_adapter_manifest(manifest.get("adapter_manifest"), s.adapter_manifest)
         if recorded.shape[1] != s.model.nq:
             raise ValueError("Recorded trajectory does not match the plant")
         first_step, initial = s._seq, s.snapshot
@@ -179,7 +201,13 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
                 continue
             s._call(partial(advance, entry["start_tick"]))
             if entry.get("operation") == "push":
-                s.apply_push(**entry["command"])
+                push_steps = entry.get("steps_executed")
+                if push_steps == 0:
+                    continue
+                push_cmd = dict(entry["command"])
+                if push_steps is not None:
+                    push_cmd["duration_s"] = push_steps * 0.02
+                s.apply_push(**push_cmd)
             else:
                 if "requested_command" in entry:
                     numeric, used = resolve_measured_waypoints(

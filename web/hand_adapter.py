@@ -246,15 +246,19 @@ class HandController:
         legacy_dex3=False,
         joint_prefix="",
         release_mode: str = "legacy",
+        release_mode_variant: str | None = None,
     ):
+        from s0_bridge.runtime.b2_s0_adapter import RELEASE_PROFILES, resolve_release_variant
+
         if attach_meta["hand_id"] != hand_id:
             raise ValueError("Attachment metadata does not match the requested hand")
-        if release_mode not in _DEX3_V6_RELEASE_MODES:
-            raise ValueError(f"Unknown release_mode {release_mode!r}; expected {_DEX3_V6_RELEASE_MODES}")
+        resolved_mode, resolved_variant = resolve_release_variant(release_mode, release_mode_variant)
         self.model = model
         self.hand = load_hand_manifest(hand_id)
         self.smooth_grip = hand_id == "dex3_1" and not legacy_dex3
-        self.release_mode = release_mode
+        self.release_mode = resolved_mode
+        self.release_mode_variant = resolved_variant
+        self._release_profile = RELEASE_PROFILES[resolved_variant]
         if self.smooth_grip:
             from harness.env_adapter import DEX3_JOINT_SUFFIXES, DEX3_PRESETS
 
@@ -298,17 +302,21 @@ class HandController:
         self._modes: dict[str, str] = {}
         self._ramps: dict[str, _GripRamp] = {}
         self._base_open = {side: self._targets[side]["open"].copy() for side in _SIDES}
-        self.set_release_mode(release_mode)
+        self.set_release_mode(resolved_mode, variant=resolved_variant)
 
-    def set_release_mode(self, mode: str) -> None:
-        if mode not in _DEX3_V6_RELEASE_MODES:
-            raise ValueError(f"Unknown release_mode {mode!r}; expected {_DEX3_V6_RELEASE_MODES}")
-        self.release_mode = mode
+    def set_release_mode(self, mode: str, *, variant: str | None = None) -> None:
+        from s0_bridge.runtime.b2_s0_adapter import RELEASE_PROFILES, resolve_release_variant
+
+        resolved_mode, resolved_variant = resolve_release_variant(mode, variant)
+        profile = RELEASE_PROFILES[resolved_variant]
+        self.release_mode = resolved_mode
+        self.release_mode_variant = resolved_variant
+        self._release_profile = profile
         for side in _SIDES:
             open_target = self._base_open[side].copy()
-            if self.smooth_grip and mode == "v6":
+            if self.smooth_grip and resolved_mode == "v6":
                 # Index 1 is {side}_hand_thumb_1_joint (+ opens right, - opens left).
-                open_target[1] = _DEX3_V6_OPEN_THUMB1_RAD if side == "right" else -_DEX3_V6_OPEN_THUMB1_RAD
+                open_target[1] = profile.thumb1_open_rad if side == "right" else -profile.thumb1_open_rad
             self._targets[side]["open"] = open_target
         self.reset()
 
@@ -409,15 +417,17 @@ class HandController:
                         alpha = float(_min_jerk(dt / 0.06))
                         self._target[sl] = initial + (ramp.release_pose - initial) * alpha
                         continue
-                    # Phase 2 (60..300 ms): post-unload symmetric monotonic wide-open extension.
-                    dt_open = dt - 0.06
-                    dur_open = duration - 0.06
+                    # Phase 2 (60..300 ms): post-unload monotonic wide-open extension.
+                    dt_open = dt - self._release_profile.unload_s
+                    dur_open = self._release_profile.total_s - self._release_profile.unload_s
                     v6_target = self._monotonic_open_target(side, ramp.release_pose)
                     if dt_open >= dur_open - 1e-12:
                         self._target[sl] = v6_target
                         del self._ramps[side]
                     else:
-                        u = _min_jerk((dt_open - _DEX3_V6_OPEN_START_S) / _DEX3_V6_OPEN_SPAN_S)
+                        start_s = np.asarray(self._release_profile.open_start_s_xml, dtype=np.float64)
+                        span_s = np.asarray(self._release_profile.open_span_s_xml, dtype=np.float64)
+                        u = _min_jerk((dt_open - start_s) / span_s)
                         self._target[sl] = ramp.release_pose + (v6_target - ramp.release_pose) * u
                     continue
                 # Unload the PD error against a blocked finger before extending it.

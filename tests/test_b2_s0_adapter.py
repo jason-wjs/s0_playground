@@ -1,0 +1,1476 @@
+"""Strict contract, B2-compliance, idle-transition, and cold-replay tests for B2+S0 adapter."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import types
+from unittest.mock import patch
+
+import mujoco as mj
+import numpy as np
+import pytest
+
+from s0_bridge.runtime.b2_s0_adapter import (
+    ADAPTER_ID,
+    ENV_ADAPTER_SPEC,
+    REFERENCE_MODES,
+    RELEASE_MODE_VARIANTS,
+    RELEASE_PROFILES,
+    B2S0AdapterConfig,
+    activate_hrd_b2_s0_adapter,
+    build_g1_plus_preview,
+    compute_s0_fingerprint,
+    eval_v6_open_ramp,
+    get_hrd_adapter_stats,
+    get_session_adapter_manifest,
+    is_pure_grip_command,
+    load_and_lock_hrd_replay_config,
+    monotonic_open_target_public,
+    reset_hrd_adapter_stats,
+    resolve_release_variant,
+    run_hrd_cold_replay_verified,
+    smooth_pure_grip_trajectory,
+    verify_adapter_manifest,
+    verify_import_provenance,
+)
+from s0_bridge.agent_api.motion_preview import _StanceOdometry
+from s0_data.agent_synth.online import (
+    CommandRejectedError,
+    OnlineSparse5Compiler,
+    OnlineStartState,
+    se2_from_pelvis,
+)
+from s0_dev.b2_audit import audit_exposure_fk, audit_hrd_iter8_b2, decompose_supersonic_errors
+from web.composer import compose_world
+from web.recording import replay_episode_headless
+from web.registry import discover_trackers
+from web.session import WebSimSession
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _default_t9_yaml() -> Path:
+    env_t9 = os.environ.get("T9", "").strip()
+    if env_t9 and Path(env_t9).is_file():
+        return Path(env_t9).resolve()
+    default_p = REPO_ROOT / "outputs/deploy/unitree_g1_plus_s2_v1/policy_s2.yaml"
+    if default_p.is_file():
+        return default_p.resolve()
+    trackers = discover_trackers("unitree_g1_plus")
+    if trackers:
+        return Path(trackers[0]["yaml_path"]).resolve()
+    if os.environ.get("S0_GATE_A_STRICT", "0") == "1" or os.environ.get("S0_V6_REQUIRE_STRICT", "0") == "1":
+        pytest.fail("T9 G1+ policy required in strict mode (set T9=/path/to/policy_s2.yaml)")
+    pytest.skip("T9 G1+ policy unavailable")
+
+
+def _optional_m2_yaml() -> Path | None:
+    env_p = os.environ.get("S0_TEST_M2_YAML", "").strip()
+    candidates = [
+        Path(env_p) if env_p else None,
+        Path("/tmp/s0v7_bai_1221/weights/M2_MB4_50/M2_MB4_50.yaml"),
+        Path("/home/bai/projects/s0_harness_workspace/v7_results/weights/M2_MB4_50/M2_MB4_50.yaml"),
+    ]
+    for cand in candidates:
+        if cand is not None and cand.is_file():
+            return cand.resolve()
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 1. Config, variant resolution, and cryptographic fingerprinting
+# ---------------------------------------------------------------------------
+
+
+def test_release_variant_resolution_and_conflicts():
+    assert resolve_release_variant(None, None, strict_b2_contract=False) == ("legacy", "legacy")
+    assert resolve_release_variant(None, None, strict_b2_contract=True) == ("v6", "v6.2")
+    assert resolve_release_variant("v6", None) == ("v6", "v6.2")
+    assert resolve_release_variant("legacy", None) == ("legacy", "legacy")
+    for var in RELEASE_MODE_VARIANTS:
+        mode, out_var = resolve_release_variant(None, var)
+        assert out_var == var
+        assert mode == ("legacy" if var == "legacy" else "v6")
+
+    with pytest.raises(ValueError, match="Conflicting"):
+        resolve_release_variant("legacy", "v6.2")
+    with pytest.raises(ValueError, match="Conflicting"):
+        resolve_release_variant("v6", "legacy")
+    with pytest.raises(ValueError, match="Unknown release_mode_variant"):
+        resolve_release_variant(None, "v99")
+
+
+def test_adapter_config_serialization_and_fingerprint(tmp_path):
+    t9 = _default_t9_yaml()
+    cfg_a = B2S0AdapterConfig(
+        release_mode_variant="v6.2",
+        reference_mode="flow_palm",
+        policy_yaml=str(t9),
+    )
+    assert cfg_a.resolved_g1_plus_flow is True
+    assert cfg_a.release_mode == "v6"
+    rt = B2S0AdapterConfig.from_json(cfg_a.to_json())
+    assert rt == cfg_a
+
+    spec_file = tmp_path / "adapter.json"
+    spec_file.write_text(cfg_a.to_json(), encoding="utf-8")
+    with patch.dict(os.environ, {ENV_ADAPTER_SPEC: f"@{spec_file}"}):
+        assert B2S0AdapterConfig.from_env() == cfg_a
+
+    # Distinct fingerprints across variant, reference_mode, g1_plus_flow, and tracker
+    m_v62_fp = cfg_a.manifest_metadata()
+    m_v61_fp = compute_s0_fingerprint(policy_yaml=t9, release_mode_variant="v6.1", reference_mode="flow_palm")
+    m_v62_base = compute_s0_fingerprint(policy_yaml=t9, release_mode_variant="v6.2", reference_mode="baseline")
+    m_v62_odom = compute_s0_fingerprint(policy_yaml=t9, release_mode_variant="v6.2", reference_mode="flow_odom")
+
+    for meta in (m_v62_fp, m_v61_fp, m_v62_base, m_v62_odom):
+        assert meta["adapter_id"] == ADAPTER_ID
+        assert len(meta["policy_yaml_sha256"]) == 64
+        assert len(meta["policy_onnx_sha256"]) == 64
+        assert len(meta["preview_code_sha256"]) == 64
+        assert len(meta["adapter_code_sha256"]) == 64
+        assert len(meta["compiler_code_sha256"]) == 64
+        assert len(meta["locomotion_code_sha256"]) == 64
+        assert len(meta["s0_fingerprint"]) == 64
+
+    # expected_s0_fingerprint enforcement (pass + fail-closed mismatch)
+    cfg_checked = B2S0AdapterConfig(
+        release_mode_variant="v6.2",
+        reference_mode="flow_palm",
+        policy_yaml=str(t9),
+        expected_s0_fingerprint=m_v62_fp["s0_fingerprint"],
+    )
+    assert cfg_checked.manifest_metadata()["s0_fingerprint"] == m_v62_fp["s0_fingerprint"]
+    cfg_bad_fp = B2S0AdapterConfig(
+        release_mode_variant="v6.2",
+        reference_mode="flow_palm",
+        policy_yaml=str(t9),
+        expected_s0_fingerprint="f" * 64,
+    )
+    with pytest.raises(ValueError, match="Expected s0_fingerprint mismatch"):
+        cfg_bad_fp.manifest_metadata()
+
+    fps = {m["s0_fingerprint"] for m in (m_v62_fp, m_v61_fp, m_v62_base, m_v62_odom)}
+    assert len(fps) == 4
+
+    # Fail closed on policy_yaml lock mismatch
+    other_yaml = tmp_path / "other.yaml"
+    other_yaml.write_text("dummy: true\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="policy_yaml lock mismatch"):
+        cfg_a.manifest_metadata(policy_yaml_override=other_yaml)
+
+    m2 = _optional_m2_yaml()
+    if m2 is not None:
+        m_m2 = compute_s0_fingerprint(policy_yaml=m2, release_mode_variant="v6.2", reference_mode="flow_palm")
+        assert m_m2["policy_onnx_sha256"] != m_v62_fp["policy_onnx_sha256"]
+        assert m_m2["s0_fingerprint"] != m_v62_fp["s0_fingerprint"]
+
+
+# ---------------------------------------------------------------------------
+# 2. Compiler g1_plus_flow gating across both "unitree_g1" (HRD) and "unitree_g1_plus"
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("robot_name", ["unitree_g1", "unitree_g1_plus"])
+def test_compiler_g1_plus_flow_supports_hrd_and_web_robot_names(robot_name):
+    start = OnlineStartState.from_nominal(robot_name)
+    c_base = OnlineSparse5Compiler(g1_plus_flow=False)
+    c_flow = OnlineSparse5Compiler(g1_plus_flow=True)
+
+    # Lateral carry move triggers side_carry note under g1_plus_flow=True only
+    cmd_side = {
+        "base_move": {"target_xy": [0.0, 0.45]},
+        "hands": {
+            "left": {"frame": "pelvis", "waypoints": [{"pos": [0.28, 0.16, 0.05]}]},
+            "right": {"frame": "pelvis", "waypoints": [{"pos": [0.28, -0.16, 0.05]}]},
+        },
+        "duration_s": 2.4,
+    }
+    t_base = c_base.compile(start, cmd_side)
+    t_flow = c_flow.compile(start, cmd_side)
+    assert "side_carry" not in t_base.notes
+    assert t_flow.notes.get("side_carry") is True
+    assert np.all(np.isfinite(t_flow.sparse5_pos_W))
+    assert np.all(np.isfinite(t_flow.sparse5_quat_W))
+
+    # Explicit O-frame target preservation: final palm target matches commanded target
+    target_pos = [0.35, -0.18, 0.88]
+    cmd_reach = {
+        "hands": {"right": {"frame": "O", "waypoints": [{"pos": target_pos, "orientation": "inward"}]}},
+        "duration_s": 1.0,
+    }
+    tr = c_flow.compile(start, cmd_reach)
+    final_palm = tr.palm_target_pos_W["right"][-1]
+    assert float(np.linalg.norm(final_palm - np.array(target_pos))) < 1e-3
+
+    # P0 #3 regression: fine translations during turns MUST be preserved under g1_plus_flow=True
+    for xy, turn in (([0.036, 0.0], 25.0), ([-0.03, 0.02], -40.0), ([0.0, 0.001], 75.0)):
+        cmd_short_turn = {"base_move": {"target_xy": xy, "turn_deg": turn}, "duration_s": 1.4}
+        tr_turn = c_flow.compile(start, cmd_short_turn)
+        delta_pelvis_xy = tr_turn.sparse5_pos_O[-1, 0, :2] - tr_turn.sparse5_pos_O[0, 0, :2]
+        np.testing.assert_allclose(delta_pelvis_xy, xy, atol=1e-5)
+
+    # P0 #3 regression: loaded-foot restart & sole-spacing guards remain active under g1_plus_flow=True
+    for direction in (1, -1):
+        st_restart = OnlineStartState.from_nominal(robot_name)
+        moving, stance = (4, 5) if direction == 1 else (5, 4)
+        for pose in (st_restart.sparse5_pos_O, st_restart.sparse5_pos_W):
+            pose[moving, 1] = 0.25 * direction
+            pose[stance, 1] = -0.09 * direction
+        tr_r = c_flow.compile(
+            st_restart, {"base_move": {"turn_deg": -20.0 * direction}, "duration_s": 1.4, "auto_slow": False}
+        )
+        pos_r = tr_r.sparse5_pos_O
+        assert pos_r[:30, moving, 2].max() > 0.05
+        np.testing.assert_allclose(pos_r[:30, stance, 2], pos_r[0, stance, 2], atol=1e-6)
+
+        st_walk = OnlineStartState.from_nominal(robot_name)
+        target_w = [0.84, 0.03 * direction]
+        turn_w = -69.0 * direction
+        tr_w = c_flow.compile(
+            st_walk, {"duration_s": 3.6, "auto_slow": False, "base_move": {"target_xy": target_w, "turn_deg": turn_w}}
+        )
+        assert np.linalg.norm(tr_w.sparse5_pos_O[:, 4, :2] - tr_w.sparse5_pos_O[:, 5, :2], axis=1).min() > 0.18
+        np.testing.assert_allclose(tr_w.sparse5_pos_O[-1, 0, :2], target_w, atol=1e-5)
+
+    # P0-B regression: forward-flow heuristic MUST NOT override loaded-foot restart guard with auto_slow=True
+    for direction in (1, -1):
+        st_asym = OnlineStartState.from_nominal(robot_name)
+        loaded_idx, unloaded_idx = (4, 5) if direction == 1 else (5, 4)
+        for pose in (st_asym.sparse5_pos_O, st_asym.sparse5_pos_W):
+            pose[loaded_idx, 0] = 0.0
+            pose[loaded_idx, 1] = 0.07 * direction
+            pose[unloaded_idx, 0] = 0.0
+            pose[unloaded_idx, 1] = -0.20 * direction
+        tr_asym = c_flow.compile(
+            st_asym,
+            {"duration_s": 3.0, "auto_slow": True, "base_move": {"target_xy": [0.80, 0.0]}},
+        )
+        feet_z = tr_asym.sparse5_pos_O[:, 4:, 2]
+        first_lift = int(np.flatnonzero((feet_z > feet_z[0] + 0.01).any(axis=1))[0])
+        assert feet_z[first_lift, unloaded_idx - 4] > feet_z[first_lift, loaded_idx - 4] + 0.005
+
+    # P0-A regression: explicit pelvis-frame grip rises with pelvis under g1_plus_flow=True
+    crouch = c_flow.compile(
+        start,
+        {
+            "duration_s": 1.5,
+            "pelvis_z": 0.62,
+            "hands": {
+                side: {"frame": "pelvis", "waypoints": [{"pos": [0.30, y, 0.10], "orientation": "inward"}]}
+                for side, y in (("left", 0.16), ("right", -0.16))
+            },
+        },
+    )
+    st_crouch = OnlineStartState.from_world(robot_name, crouch.sparse5_pos_W[-1], crouch.sparse5_quat_W[-1])
+    hands_carry = {"left": {"frame": "pelvis", "grip": "power"}, "right": {"grip": "pinch"}}
+    cmd_carry = {"duration_s": 1.4, "pelvis_z": 0.75, "hands": hands_carry}
+    tr_carry_orig = c_base.compile(st_crouch, cmd_carry)
+    tr_carry_flow = c_flow.compile(st_crouch, cmd_carry)
+    left_off = st_crouch.palm_pose_O("left")[0] - st_crouch.sparse5_pos_O[0]
+    explicit_carry = {**hands_carry, "left": {**hands_carry["left"], "waypoints": [{"pos": left_off.tolist()}]}}
+    tr_carry_ref = c_flow.compile(st_crouch, {**cmd_carry, "hands": explicit_carry})
+    np.testing.assert_array_equal(tr_carry_flow.sparse5_pos_W, tr_carry_ref.sparse5_pos_W)
+    np.testing.assert_array_equal(tr_carry_flow.sparse5_quat_W, tr_carry_ref.sparse5_quat_W)
+    assert tr_carry_flow.finger_schedule == tr_carry_orig.finger_schedule == tr_carry_ref.finger_schedule
+    assert tr_carry_flow.palm_target_pos_W["left"][-1, 2] - tr_carry_orig.palm_target_pos_W["left"][-1, 2] == pytest.approx(0.13)
+    np.testing.assert_array_equal(tr_carry_flow.palm_target_pos_W["right"], tr_carry_orig.palm_target_pos_W["right"])
+
+
+def test_compiler_positional_constructor_compatibility():
+    """Appending g1_plus_flow after waypoint_release preserves positional constructor semantics."""
+    c_pos = OnlineSparse5Compiler(50.0, 1.2, 4.0, 1.4, 2.0, 3.2, 10.0, True, None, False, False, True)
+    assert c_pos.waypoint_release is True
+    assert c_pos.g1_plus_flow is False
+
+
+def test_stance_odometry_mounted_lml_hierarchy_parity():
+    """P0 #1 regression: mounted free-joint root (e.g. LML mobilebase0_support pos='0 0 0.793') must
+    yield identical pelvis height, odometry, and relative foot/wrist FK to an unmounted model."""
+    from web.registry import robot_spec
+    from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig
+    from scipy.spatial.transform import Rotation
+
+    t9 = _default_t9_yaml()
+    cfg_policy = Sparse5PolicyConfig.from_yaml(t9)
+    spec = robot_spec("unitree_g1_plus")
+
+    # Unmounted G1+ model
+    m_base = mj.MjModel.from_xml_path(str(spec.mjcf_path))
+    bids_base = [m_base.body(name).id for name in cfg_policy.sparse5_bodies]
+    q_base = np.array([m_base.jnt_qposadr[m_base.joint(name).id] for name in cfg_policy.joint_names], dtype=int)
+
+    # Mounted LML-like model: freejoint root -> mobilebase0_support(pos="0 0 0.793") -> physical pelvis
+    parent_spec = mj.MjSpec()
+    root_b = parent_spec.worldbody.add_body(name="robot0_pelvis", pos=[0.0, 0.0, 0.0])
+    root_b.add_freejoint(name="robot0_floating_base_joint")
+    support_b = root_b.add_body(name="mobilebase0_support", pos=[0.0, 0.0, 0.793])
+    child_spec = mj.MjSpec.from_file(str(spec.mjcf_path))
+    # Remove child's floor plane, freejoint & keyframes so robot0_floating_base_joint is the sole free root
+    for g in list(child_spec.worldbody.geoms):
+        child_spec.delete(g)
+    child_pelvis = child_spec.body("pelvis")
+    for j in list(child_pelvis.joints):
+        child_spec.delete(j)
+    for k in list(child_spec.keys):
+        child_spec.delete(k)
+    child_pelvis.name = "manipulator_mount"
+    child_pelvis.pos = [0.0, 0.0, 0.0]
+    parent_spec.attach(child_spec, prefix="robot0_", frame=support_b.add_frame())
+    m_mount = parent_spec.compile()
+    phys_pelvis_id = int(m_mount.body("robot0_waist_yaw_link").parentid[0])
+    bids_mount = [phys_pelvis_id] + [m_mount.body("robot0_" + name).id for name in cfg_policy.sparse5_bodies[1:]]
+    q_mount = np.array([m_mount.jnt_qposadr[m_mount.joint("robot0_" + name).id] for name in cfg_policy.joint_names], dtype=int)
+
+    odom_base = _StanceOdometry(m_base, bids_base, q_base)
+    odom_mount = _StanceOdometry(m_mount, bids_mount, q_mount)
+
+    # Nonzero roll/pitch/yaw tilt + bent knees/arms across 2 sequential steps
+    q0 = np.asarray(cfg_policy.default_joint_pos, dtype=np.float64).copy()
+    q1 = q0.copy()
+    q1[0] -= 0.15  # hip pitch
+    q1[3] += 0.30  # knee bend
+    q1[15] += 0.25  # left shoulder pitch
+    q1[22] += 0.20  # right shoulder pitch
+    att0 = Rotation.from_euler("xyz", [10.0, 15.0, 35.0], degrees=True).as_quat(scalar_first=True)
+    att1 = Rotation.from_euler("xyz", [12.0, 18.0, 40.0], degrees=True).as_quat(scalar_first=True)
+
+    for q_cur, att_cur in ((q0, att0), (q1, att1)):
+        p_base = odom_base.update(q_cur, att_cur).copy()
+        p_mount = odom_mount.update(q_cur, att_cur).copy()
+        assert 0.55 < p_mount[2] < 0.90, f"Mounted height broken: {p_mount[2]}"
+        np.testing.assert_allclose(p_mount, p_base, atol=1e-10)
+        np.testing.assert_allclose(odom_mount.fk.xpos[bids_mount[0]], np.zeros(3), atol=1e-12)
+        np.testing.assert_allclose(odom_mount.fk.xpos[bids_mount], odom_base.fk.xpos[bids_base], atol=1e-10)
+        np.testing.assert_allclose(odom_mount.fk.xquat[bids_mount], odom_base.fk.xquat[bids_base], atol=1e-10)
+
+
+# ---------------------------------------------------------------------------
+# 3. WebSimSession strict B2 compliance, idle/gaze/timeout transitions & cold replay
+# ---------------------------------------------------------------------------
+
+
+def _run_b2_sequence_and_audit(tmp_path: Path, *, policy_yaml: Path, adapter_cfg: B2S0AdapterConfig):
+    ep_dir = tmp_path / f"ep_{adapter_cfg.release_mode_variant}_{adapter_cfg.reference_mode}"
+    turns: list[dict] = []
+    with WebSimSession(
+        robot="unitree_g1_plus",
+        hand_id="dex3_1",
+        scene="empty_sandbox",
+        seed=0,
+        policy_yaml=policy_yaml,
+        feedback_mode="b2",
+        strict_b2_contract=True,
+        b2_s0_adapter=adapter_cfg,
+        paused=True,
+    ) as sess:
+        # Public runtime_meta stays strictly frozen B2 4-key contract
+        assert sess.runtime_meta == {
+            "obs_audit_mode": "B2",
+            "governor_drift_feedback": False,
+            "neck_world_stabilize": False,
+            "privileged_receipt_fields_stripped": True,
+        }
+        # Private adapter_manifest stays separate from public observations
+        am = get_session_adapter_manifest(sess)
+        assert am is not None
+        assert am["adapter_id"] == ADAPTER_ID
+        assert am["release_mode_variant"] == adapter_cfg.release_mode_variant
+        assert am["reference_mode"] == adapter_cfg.reference_mode
+        assert am["g1_plus_flow"] is adapter_cfg.resolved_g1_plus_flow
+        assert len(am["s0_fingerprint"]) == 64
+
+        obs0 = sess.observe()
+        assert "adapter_manifest" not in obs0
+        assert "s0_fingerprint" not in obs0
+        turns.append(
+            {
+                "op": "observe",
+                "request": {},
+                "response": {"status": "ok", **{k: v for k, v in obs0.items() if k != "rgb"}},
+            }
+        )
+
+        # 1. Stationary reach + grasp close (tests flow_palm active + v6.1 vs v6.2 pure close)
+        cmd1 = {
+            "hands": {
+                "right": {
+                    "frame": "O",
+                    "waypoints": [{"pos": [0.34, -0.16, 0.88], "orientation": "inward"}],
+                }
+            },
+            "duration_s": 0.8,
+        }
+        r1 = sess.execute(cmd1, obs0["observation_id"], source="agent")
+        assert r1["status"] == "ok"
+        turns.append(
+            {
+                "op": "execute",
+                "request": {"command": cmd1, "observation_id": obs0["observation_id"]},
+                "response": {k: v for k, v in r1.items() if k != "observation"}
+                | {"observation": {k: v for k, v in r1["observation"].items() if k != "rgb"}},
+            }
+        )
+
+        # 2. Simulate unpaused idle hold ticks (10 ticks = 200 ms) between commands
+        for _ in range(10):
+            sess._call(sess._idle)
+        obs_after_idle = sess.observe()
+        turns.append(
+            {
+                "op": "observe",
+                "request": {},
+                "response": {"status": "ok", **{k: v for k, v in obs_after_idle.items() if k != "rgb"}},
+            }
+        )
+
+        # 3. Pure gaze rotation-only command after idle
+        cmd_gaze = {"gaze": {"target_O": [0.45, 0.0, 0.85], "stabilize": True}, "duration_s": 0.4}
+        r_gaze = sess.execute(cmd_gaze, obs_after_idle["observation_id"], source="agent")
+        assert r_gaze["status"] == "ok"
+        turns.append(
+            {
+                "op": "execute",
+                "request": {"command": cmd_gaze, "observation_id": obs_after_idle["observation_id"]},
+                "response": {k: v for k, v in r_gaze.items() if k != "observation"}
+                | {"observation": {k: v for k, v in r_gaze["observation"].items() if k != "rgb"}},
+            }
+        )
+
+        # 4. Pure close (grip="power")
+        cmd_close = {"hands": {"right": {"grip": "power"}}, "duration_s": 0.6}
+        r_close = sess.execute(cmd_close, r_gaze["observation"]["observation_id"], source="agent")
+        assert r_close["status"] == "ok"
+        turns.append(
+            {
+                "op": "execute",
+                "request": {"command": cmd_close, "observation_id": r_gaze["observation"]["observation_id"]},
+                "response": {k: v for k, v in r_close.items() if k != "observation"}
+                | {"observation": {k: v for k, v in r_close["observation"].items() if k != "rgb"}},
+            }
+        )
+
+        # 5. Another idle pause (5 ticks = 100 ms) + pure open release
+        for _ in range(5):
+            sess._call(sess._idle)
+        obs_pre_open = sess.observe()
+        turns.append(
+            {
+                "op": "observe",
+                "request": {},
+                "response": {"status": "ok", **{k: v for k, v in obs_pre_open.items() if k != "rgb"}},
+            }
+        )
+        cmd_open = {"hands": {"right": {"grip": "open"}}, "duration_s": 0.6}
+        r_open = sess.execute(cmd_open, obs_pre_open["observation_id"], source="agent")
+        assert r_open["status"] == "ok"
+        assert r_open["fell"] is False
+        turns.append(
+            {
+                "op": "execute",
+                "request": {"command": cmd_open, "observation_id": obs_pre_open["observation_id"]},
+                "response": {k: v for k, v in r_open.items() if k != "observation"}
+                | {"observation": {k: v for k, v in r_open["observation"].items() if k != "rgb"}},
+            }
+        )
+
+        saved = sess.save_episode(ep_dir)
+        runtime_meta = dict(sess.runtime_meta)
+
+    # Audit frozen HRD B2 contract + exposure FK + supersonic decomposition
+    b2_res = audit_hrd_iter8_b2(turns, runtime_meta)
+    assert b2_res["passed"], f"HRD B2 audit failed: {b2_res}"
+    fk_res = audit_exposure_fk(turns, saved)
+    assert fk_res["passed"], f"Exposure FK audit failed: {fk_res}"
+    sup = decompose_supersonic_errors(saved)
+    assert sup["commands_analyzed"] >= 1
+
+    # Bit-exact 0.0 cold replay
+    rep = replay_episode_headless(saved)
+    assert rep["max_qpos_diff"] == 0.0, f"Expected bit-exact 0.0 cold replay, got {rep['max_qpos_diff']}"
+    return saved, rep
+
+
+def test_websim_strict_b2_flow_palm_and_cold_replay_t9(tmp_path):
+    t9 = _default_t9_yaml()
+    cfg = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm", policy_yaml=str(t9))
+    saved, _ = _run_b2_sequence_and_audit(tmp_path, policy_yaml=t9, adapter_cfg=cfg)
+
+    # Tampered s0_fingerprint must fail closed on cold replay
+    mpath = saved / "manifest.json"
+    orig_manifest = json.loads(mpath.read_text(encoding="utf-8"))
+
+    # 1. Tampered s0_fingerprint
+    m_bad_fp = json.loads(json.dumps(orig_manifest))
+    m_bad_fp["adapter_manifest"]["s0_fingerprint"] = "0" * 64
+    mpath.write_text(json.dumps(m_bad_fp), encoding="utf-8")
+    with pytest.raises(ValueError, match="does not match payload digest|s0_fingerprint mismatch"):
+        replay_episode_headless(saved)
+
+    # 2. Tampered nested provenance field while preserving s0_fingerprint
+    m_bad_nested = json.loads(json.dumps(orig_manifest))
+    m_bad_nested["adapter_manifest"]["policy_onnx_sha256"] = "1" * 64
+    mpath.write_text(json.dumps(m_bad_nested), encoding="utf-8")
+    with pytest.raises(ValueError, match="does not match payload digest"):
+        replay_episode_headless(saved)
+
+    # 3. Deleted or nulled adapter_manifest must fail closed (never fail open)
+    m_null = json.loads(json.dumps(orig_manifest))
+    m_null["adapter_manifest"] = None
+    mpath.write_text(json.dumps(m_null), encoding="utf-8")
+    with pytest.raises(ValueError, match="Missing adapter_manifest"):
+        replay_episode_headless(saved)
+
+    m_del = json.loads(json.dumps(orig_manifest))
+    del m_del["adapter_manifest"]
+    mpath.write_text(json.dumps(m_del), encoding="utf-8")
+    with pytest.raises(ValueError, match="Missing adapter_manifest"):
+        replay_episode_headless(saved)
+
+    # Restore valid manifest
+    mpath.write_text(json.dumps(orig_manifest), encoding="utf-8")
+    assert replay_episode_headless(saved)["max_qpos_diff"] == 0.0
+
+
+def test_websim_strict_b2_flow_palm_and_cold_replay_m2_mb4_50(tmp_path):
+    m2 = _optional_m2_yaml()
+    if m2 is None:
+        pytest.skip("M2_MB4_50 weights not present on this host")
+    cfg = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm", policy_yaml=str(m2))
+    saved, _ = _run_b2_sequence_and_audit(tmp_path, policy_yaml=m2, adapter_cfg=cfg)
+
+    # Cross-tracker replay mismatch (trying to replay M2 episode with T9) must fail closed
+    t9 = _default_t9_yaml()
+    with pytest.raises(ValueError, match="Tracker checksum mismatch"):
+        replay_episode_headless(saved, policy_yaml=t9)
+
+
+def test_websim_v61_vs_v62_pure_close_smoothing_distinction():
+    t9 = _default_t9_yaml()
+    smooth_flags: dict[str, tuple[bool, bool]] = {}
+    for var in ("legacy", "v6.1", "v6.2"):
+        cfg = B2S0AdapterConfig(release_mode_variant=var, reference_mode="flow_palm", policy_yaml=str(t9))
+        with WebSimSession(
+            robot="unitree_g1_plus",
+            hand_id="dex3_1",
+            scene="empty_sandbox",
+            seed=0,
+            policy_yaml=t9,
+            feedback_mode="b2",
+            strict_b2_contract=True,
+            b2_s0_adapter=cfg,
+            paused=True,
+        ) as sess:
+            obs = sess.observe()
+            # Compile pure close vs pure open
+            _, traj_close, _ = sess._call(
+                lambda: sess._compile({"hands": {"right": {"grip": "power"}}, "duration_s": 0.6}, obs["observation_id"], agent=True)
+            )
+            _, traj_open, _ = sess._call(
+                lambda: sess._compile({"hands": {"right": {"grip": "open"}}, "duration_s": 0.6}, obs["observation_id"], agent=True)
+            )
+            smooth_flags[var] = (
+                bool(traj_close.notes.get("pure_grip_smooth", False)),
+                bool(traj_open.notes.get("pure_grip_smooth", False)),
+            )
+    assert smooth_flags["legacy"] == (False, False)
+    assert smooth_flags["v6.1"] == (True, True)
+    assert smooth_flags["v6.2"] == (False, True)
+
+
+def test_websim_flow_palm_origin_shift_pure_open_and_budget_timeout():
+    """Verify non-zero origin_shift reconciliation during pure-open smoothing and clean budget exhaustion."""
+    t9 = _default_t9_yaml()
+    cfg = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm", policy_yaml=str(t9))
+    with WebSimSession(
+        robot="unitree_g1_plus",
+        hand_id="dex3_1",
+        scene="empty_sandbox",
+        seed=0,
+        policy_yaml=t9,
+        feedback_mode="b2",
+        strict_b2_contract=True,
+        sim_time_budget_s=1.2,
+        b2_s0_adapter=cfg,
+        paused=True,
+    ) as sess:
+        obs = sess.observe()
+        # Inject synthetic accumulated origin_shift (e.g. 25 cm after long walk) into preview & governor
+        def _check_reconcile():
+            assert sess.preview is not None and sess.preview.palm_feedback
+            shift = np.array([0.25, -0.18], dtype=np.float64)
+            sess.preview.origin_shift[:] = shift
+            shifted_frame = sess.governor._last_safe_frame.copy()
+            shifted_frame[:, :2] += shift
+            sess.governor._last_safe_frame = shifted_frame
+            # Must NOT reject with SPEED_LIMIT or shift compiled trajectory by 25 cm!
+            _, traj, _ = sess._compile(
+                {"hands": {"right": {"grip": "open"}}, "duration_s": 0.6},
+                obs["observation_id"],
+                agent=True,
+            )
+            assert traj.notes.get("pure_grip_smooth") is True
+            delta_xy = np.linalg.norm(traj.sparse5_pos_W[-1, 0, :2] - traj.sparse5_pos_W[0, 0, :2])
+            assert delta_xy < 0.05, f"Unreconciled origin_shift leaked into pure-open delta_xy={delta_xy:.4f} m"
+            # Restore clean shift before stepping budget test
+            sess.preview.origin_shift[:] = 0.0
+            sess.governor._last_safe_frame[:, :2] -= shift
+
+        sess._call(_check_reconcile)
+
+        # Exhaust finite sim_time_budget_s cleanly without errors
+        r1 = sess.execute(
+            {"hands": {"right": {"grip": "power"}}, "duration_s": 0.8},
+            obs["observation_id"],
+            source="agent",
+        )
+        assert r1["status"] == "ok"
+        r2 = sess.execute(
+            {"hands": {"right": {"grip": "open"}}, "duration_s": 0.8},
+            r1["observation"]["observation_id"],
+            source="agent",
+        )
+        assert r2["status"] in ("ok", "stopped")
+        r3 = sess.execute(
+            {"hands": {"right": {"grip": "open"}}, "duration_s": 0.6},
+            r2["observation"]["observation_id"],
+            source="agent",
+        )
+        assert r3["status"] == "stopped"
+        assert r3["stop_reason"] == "step_budget_exhausted"
+
+
+def test_websim_default_t9_path_bit_exact_and_non_b2_rejection(tmp_path):
+    """Default WebSimSession (without adapter args) is bit-exact identical to explicit baseline v6.2,
+    and passing b2_s0_adapter rejects non-B2 / non-strict sessions fail-closed."""
+    t9 = _default_t9_yaml()
+    cfg_base = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="baseline", policy_yaml=str(t9))
+
+    # P1-8 & P1-D: explicit b2_s0_adapter AND direct flow/preview args fail closed outside strict B2
+    for bad_kwargs in (
+        dict(feedback_mode="b0", strict_b2_contract=False, b2_s0_adapter=cfg_base),
+        dict(feedback_mode="b0", strict_b2_contract=False, reference_mode="flow_palm"),
+        dict(feedback_mode="b2", strict_b2_contract=False, reference_mode="flow_palm"),
+        dict(feedback_mode="b2", strict_b2_contract=False, g1_plus_flow=True),
+    ):
+        with pytest.raises(ValueError, match="strict_b2_contract"):
+            WebSimSession(
+                robot="unitree_g1_plus",
+                hand_id="dex3_1",
+                scene="empty_sandbox",
+                seed=0,
+                policy_yaml=t9,
+                paused=True,
+                **bad_kwargs,
+            )
+
+    def _rollout(use_adapter: bool):
+        with WebSimSession(
+            robot="unitree_g1_plus",
+            hand_id="dex3_1",
+            scene="empty_sandbox",
+            seed=7,
+            policy_yaml=t9,
+            feedback_mode="b2",
+            strict_b2_contract=True,
+            b2_s0_adapter=cfg_base if use_adapter else None,
+            paused=True,
+        ) as sess:
+            assert sess.reference_mode == "baseline"
+            assert sess.g1_plus_flow is False
+            assert sess.preview is None
+            assert sess.release_mode == "v6"
+            assert sess.release_mode_variant == "v6.2"
+            obs0 = sess.observe()
+            r1 = sess.execute(
+                {"hands": {"right": {"frame": "O", "waypoints": [{"pos": [0.33, -0.17, 0.86], "orientation": "inward"}]}}, "duration_s": 0.6},
+                obs0["observation_id"],
+                source="agent",
+            )
+            r2 = sess.execute(
+                {"hands": {"right": {"grip": "power"}}, "duration_s": 0.5},
+                r1["observation"]["observation_id"],
+                source="agent",
+            )
+            r3 = sess.execute(
+                {"hands": {"right": {"grip": "open"}}, "duration_s": 0.5},
+                r2["observation"]["observation_id"],
+                source="agent",
+            )
+            assert r3["status"] == "ok"
+            return np.array([f["qpos"] for f in sess.frames]), np.array([f["ctrl"] for f in sess.frames])
+
+    q_def, c_def = _rollout(False)
+    q_adp, c_adp = _rollout(True)
+    assert np.array_equal(q_def, q_adp)
+    assert np.array_equal(c_def, c_adp)
+    # NB-2: Verify bit-exact equivalence against pinned cf79dca golden rollout when using frozen T9
+    t9_onnx_sha = compute_s0_fingerprint(policy_yaml=t9, release_mode_variant="v6.2", reference_mode="baseline")[
+        "policy_onnx_sha256"
+    ]
+    if t9_onnx_sha == "422c0f346b82425ec5ca5de5639d36b0633ddfa1cb15e02e658a1af88407185f":
+        q_sha = hashlib.sha256(np.ascontiguousarray(q_def, dtype=np.float64).tobytes()).hexdigest()
+        c_sha = hashlib.sha256(np.ascontiguousarray(c_def, dtype=np.float64).tobytes()).hexdigest()
+        assert q_sha == "d572603e450a1d4063f19e68b6cc47aa74f7fab8c0f994558efc706b85b06408"
+        assert c_sha == "8c87ad0ec69b779a137981cdfeab85aff6438a16ca32499563531b4b519efbc0"
+
+
+def test_websim_v7_manifest_tamper_with_null_tracker_yaml_and_override(tmp_path):
+    """P1-A regression: nulling tracker_yaml + deleting adapter_manifest with a valid policy_yaml
+    override MUST still fail closed on V7 recordings."""
+    t9 = _default_t9_yaml()
+    cfg = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm", policy_yaml=str(t9))
+    with WebSimSession(
+        robot="unitree_g1_plus",
+        hand_id="dex3_1",
+        scene="empty_sandbox",
+        seed=5,
+        policy_yaml=t9,
+        feedback_mode="b2",
+        strict_b2_contract=True,
+        b2_s0_adapter=cfg,
+        paused=True,
+    ) as sess:
+        obs0 = sess.observe()
+        r1 = sess.execute({"hands": {"right": {"grip": "power"}}, "duration_s": 0.5}, obs0["observation_id"], source="agent")
+        assert r1["status"] == "ok"
+        ep_dir = sess.save_episode(tmp_path / "ep_p1a")
+
+    mpath = ep_dir / "manifest.json"
+    orig_manifest = json.loads(mpath.read_text(encoding="utf-8"))
+
+    # Case 1: null tracker_yaml + delete adapter_manifest + keep manifest_format + pass valid policy_yaml override
+    m1 = dict(orig_manifest)
+    m1["tracker_yaml"] = None
+    m1.pop("adapter_manifest", None)
+    mpath.write_text(json.dumps(m1, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing tracker_yaml|Missing recorded adapter_manifest"):
+        replay_episode_headless(ep_dir, policy_yaml=t9)
+
+    # Case 2: also strip manifest_format while reference_mode stays flow_palm + valid policy_yaml override
+    m2 = dict(orig_manifest)
+    m2["tracker_yaml"] = None
+    m2.pop("manifest_format", None)
+    m2.pop("adapter_manifest", None)
+    mpath.write_text(json.dumps(m2, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="Missing adapter_manifest"):
+        replay_episode_headless(ep_dir, policy_yaml=t9)
+
+    # Case 3 (Round 3 P1-A): baseline V7 recording stripping manifest_format, adapter_manifest,
+    # and release_mode_variant MUST STILL fail closed (both g1_plus_flow=False and True)
+    cfg_base = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="baseline", policy_yaml=str(t9))
+    with WebSimSession(
+        robot="unitree_g1_plus",
+        hand_id="dex3_1",
+        scene="empty_sandbox",
+        seed=6,
+        policy_yaml=t9,
+        feedback_mode="b2",
+        strict_b2_contract=True,
+        b2_s0_adapter=cfg_base,
+        paused=True,
+    ) as sess_b:
+        obs0 = sess_b.observe()
+        rb = sess_b.execute({"hands": {"right": {"grip": "power"}}, "duration_s": 0.5}, obs0["observation_id"], source="agent")
+        assert rb["status"] == "ok"
+        ep_base = sess_b.save_episode(tmp_path / "ep_p1a_base")
+
+    mb_path = ep_base / "manifest.json"
+    orig_base = json.loads(mb_path.read_text(encoding="utf-8"))
+    for flow_val in (False, True):
+        m3 = dict(orig_base)
+        m3.pop("manifest_format", None)
+        m3.pop("adapter_manifest", None)
+        m3.pop("release_mode_variant", None)
+        m3["g1_plus_flow"] = flow_val
+        mb_path.write_text(json.dumps(m3, indent=2), encoding="utf-8")
+        with pytest.raises(ValueError, match="Missing adapter_manifest"):
+            replay_episode_headless(ep_base)
+
+
+def test_websim_baseline_recovery_anchor_preserved_on_zero_tick_cancel(tmp_path):
+    """P1-C regression: zero-tick cancellation must not discard an active baseline recovery anchor."""
+    t9 = _default_t9_yaml()
+    with WebSimSession(
+        robot="unitree_g1_plus",
+        hand_id="dex3_1",
+        scene="empty_sandbox",
+        seed=4,
+        policy_yaml=t9,
+        feedback_mode="b2",
+        strict_b2_contract=True,
+        paused=True,
+    ) as sess:
+        obs0 = sess.observe()
+        # Crouch with both open hands extended forward so a rising step triggers recover_open (trim != None)
+        r0 = sess.execute(
+            {
+                "pelvis_z": 0.64,
+                "hands": {
+                    "left": {"frame": "O", "waypoints": [{"pos": [0.34, 0.16, 0.76], "orientation": "inward"}]},
+                    "right": {"frame": "O", "waypoints": [{"pos": [0.34, -0.16, 0.76], "orientation": "inward"}]},
+                },
+                "duration_s": 0.8,
+            },
+            obs0["observation_id"],
+            source="agent",
+        )
+        assert r0["status"] == "ok"
+        r1 = sess.execute(
+            {"pelvis_z": 0.76, "base_move": {"target_xy": [-0.15, 0.0]}, "duration_s": 1.2},
+            r0["observation"]["observation_id"],
+            source="agent",
+        )
+        assert r1["status"] == "ok"
+        assert sess._anchor is not None and sess._anchor.trim is not None
+        anchor_before = sess._anchor
+        sess.cancel()
+        rc = sess.execute(
+            {"hands": {"right": {"grip": "power"}}, "duration_s": 0.5},
+            r1["observation"]["observation_id"],
+            source="agent",
+        )
+        assert rc["status"] == "cancelled" and rc["steps_executed"] == 0
+        assert sess._anchor is anchor_before
+        sess.clear_cancel()
+        sess._call(lambda: [sess._idle() for _ in range(5)])
+        ep_dir = sess.save_episode(tmp_path / "ep_p1c")
+
+    rep = replay_episode_headless(ep_dir)
+    assert rep["max_qpos_diff"] == 0.0
+
+
+def test_websim_zero_tick_cancel_and_push_budget_cold_replay(tmp_path):
+    """P1-3 & P1-4 regressions: zero-tick cancellation does not mutate preview state,
+    and apply_push respects sim_time_budget_s with bit-exact 0.0 cold replay."""
+    t9 = _default_t9_yaml()
+    cfg = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm", policy_yaml=str(t9))
+    with WebSimSession(
+        robot="unitree_g1_plus",
+        hand_id="dex3_1",
+        scene="empty_sandbox",
+        seed=3,
+        policy_yaml=t9,
+        feedback_mode="b2",
+        strict_b2_contract=True,
+        sim_time_budget_s=1.0,
+        b2_s0_adapter=cfg,
+        paused=True,
+    ) as sess:
+        obs0 = sess.observe()
+        r1 = sess.execute(
+            {"hands": {"right": {"frame": "O", "waypoints": [{"pos": [0.34, -0.16, 0.87], "orientation": "inward"}]}}, "duration_s": 0.6},
+            obs0["observation_id"],
+            source="agent",
+        )
+        assert r1["status"] == "ok"
+        prev_palm_corr = sess.preview.palm_corr.copy()
+        prev_active = sess.preview.palm_active.copy()
+        # Trigger zero-tick cancel on next command
+        sess.cancel()
+        rc = sess.execute(
+            {"hands": {"right": {"grip": "open"}}, "duration_s": 0.5},
+            r1["observation"]["observation_id"],
+            source="agent",
+        )
+        assert rc["status"] == "cancelled" and rc["steps_executed"] == 0
+        np.testing.assert_array_equal(sess.preview.palm_corr, prev_palm_corr)
+        np.testing.assert_array_equal(sess.preview.palm_active, prev_active)
+        sess.clear_cancel()
+
+        # Apply push exceeding remaining budget (1.0 s budget, 0.6 s already spent -> 20 ticks left)
+        sess.apply_push([5.0, 0.0, 0.0], duration_s=1.0)
+        assert sess._call(sess._budget_exhausted) is True
+        # Second push after exhaustion must execute 0 ticks cleanly
+        frames_before = len(sess.frames)
+        sess.apply_push([5.0, 0.0, 0.0], duration_s=0.4)
+        assert len(sess.frames) == frames_before
+
+        ep_dir = sess.save_episode(tmp_path / "ep_cancel_push")
+
+    rep = replay_episode_headless(ep_dir)
+    assert rep["max_qpos_diff"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 4. HRD single-entry adapter parity test (synthetic HRD module + real G1+ MuJoCo model)
+# ---------------------------------------------------------------------------
+
+
+def test_activate_hrd_b2_s0_adapter_full_lifecycle_and_dojo_mro(monkeypatch, tmp_path):
+    """Verify activate_hrd_b2_s0_adapter handles LML + Dojo MRO (is_idle capture!), dry-run purity,
+    pure-gaze landing preservation, relaxed-hand deferral, B0 rejection, nested guard, and sidecar."""
+    t9 = _default_t9_yaml()
+    from s0_bridge.agent_api.governor import AgentCommandGovernor, GovernorConfig
+    from s0_bridge.agent_api.schema import Sparse5Frame
+    from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig
+
+    world = compose_world("unitree_g1_plus", "dex3_1", "empty_sandbox", 0, legacy_dex3=False)
+    model = world.model
+    data = mj.MjData(model)
+    mj.mj_forward(model, data)
+    cfg_policy = Sparse5PolicyConfig.from_yaml(t9)
+    bids = tuple(model.body(name).id for name in cfg_policy.sparse5_bodies)
+    q_adr = np.array([model.jnt_qposadr[model.joint(name).id] for name in cfg_policy.joint_names], dtype=int)
+
+    fake_hrd = types.ModuleType("hrd")
+    fake_hrd_g1 = types.ModuleType("hrd.g1plus")
+    fake_hrd_g1_sess = types.ModuleType("hrd.g1plus.session")
+    fake_hrd_verify = types.ModuleType("hrd.verify")
+    fake_hrd_iso = types.ModuleType("hrd.verify.isolation")
+
+    class FakeIsolationError(Exception):
+        pass
+
+    def fake_validate_public_command(cmd):
+        if not isinstance(cmd, dict) or not cmd:
+            raise FakeIsolationError("invalid")
+        return dict(cmd)
+
+    fake_hrd_iso.IsolationError = FakeIsolationError
+    fake_hrd_iso.validate_public_command = fake_validate_public_command
+
+    class FakeEnv:
+        def __init__(self):
+            self._model = model
+            self._data = data
+            self.sparse5_body_ids = bids
+            self.step_count = 0
+            self.neck_calls: list = []
+            self.neck = types.SimpleNamespace(command=lambda g, f: self.neck_calls.append(g))
+
+        def read_proprio(self):
+            return {
+                "q_29": data.qpos[q_adr].astype(np.float32).copy(),
+                "root_quat_wxyz": data.xquat[bids[0]].astype(np.float64).copy(),
+                "hand_left_q_7": np.zeros(7, dtype=np.float32),
+                "hand_right_q_7": np.array([0.0, 0.25, 0.0, -0.5, -0.5, -0.5, -0.5], dtype=np.float32),
+            }
+
+        def read_sparse5_world(self):
+            return data.xpos[list(bids)].copy(), data.xquat[list(bids)].copy()
+
+    class FakeGazeCompiler(OnlineSparse5Compiler):
+        def __init__(self, session):
+            super().__init__(fps=50.0, max_duration_s=10.0)
+            self.session = session
+            self.lookahead = None
+            self.tick = 0
+
+        def compile(self, start, command, **kwargs):
+            return super().compile(start, command, **kwargs)
+
+    class FakeG1PlusRuntime:
+        def _init_policy(self):
+            self.compiler = FakeGazeCompiler(self)
+            self._policy = types.SimpleNamespace(cfg=cfg_policy, W=10)
+            self._governor = AgentCommandGovernor(
+                GovernorConfig(enable_drift_feedback=False, window_steps=10)
+            )
+            return cfg_policy
+
+        def _initial_hold(self):
+            pos, quat = self._env.read_sparse5_world()
+            if not hasattr(self, "_heading"):
+                self._heading = se2_from_pelvis(np.zeros(3), quat[0])
+            pos = pos.copy()
+            pos[:, :2] -= pos[0, :2].copy()
+            pos, quat = self._heading.world_to_O_pose(pos, quat)
+            return np.concatenate([pos, quat], axis=-1).astype(np.float32)
+
+        def _prepare_motion(self, command_dict, observation_id, *, preview=False):
+            pos, quat = self._env.read_sparse5_world()
+            pos = pos.copy()
+            pos[:, :2] -= pos[0, :2].copy()
+            pos, quat = self._heading.world_to_O_pose(pos, quat)
+            pos[:, :2] += self._hold_kp_6x7[0, :2]
+            start = OnlineStartState.from_world("unitree_g1", pos, quat)
+            traj = self.compiler.compile(start, command_dict)
+            return start, traj
+
+        def _step_single_tick(self, ref_win, **kwargs):
+            # Mirror real hrd/g1plus/session.py:519-525 lookahead replacement
+            frames = getattr(self.compiler, "lookahead", None)
+            if frames is not None and not kwargs.get("is_idle"):
+                indices = np.minimum(self.compiler.tick + np.arange(len(ref_win)), len(frames) - 1)
+                ref_win = frames[indices]
+                self.compiler.tick += 1
+            return super()._step_single_tick(ref_win, **kwargs)
+
+        def _close_impl(self):
+            return {"closed": True}
+
+    class FakeDojoSparse5Session:
+        """Mirrors real HRD DojoSparse5Session._step_single_tick which overwrites is_idle=False."""
+
+        def _step_single_tick(self, ref_win, **kwargs):
+            return super()._step_single_tick(
+                ref_win, is_idle=False, record_telemetry=False, check_visibility=False
+            )
+
+    class FakeG1PlusControl:
+        def _step_single_tick(self, ref_win, *, is_idle, record_telemetry=True, check_visibility=False):
+            self._last_ref_win = ref_win.copy()
+            self._last_record_telemetry = record_telemetry
+            self._governor.ingest(
+                Sparse5Frame(keypoints=ref_win[0], future_keypoints=ref_win, timestamp_s=0.0, seq=1, hold=0.0),
+                now_s=0.0,
+            )
+            self._env.step_count += 1
+            return {"stepped": True}
+
+    fake_hrd_g1_sess._G1PlusRuntime = FakeG1PlusRuntime
+    fake_hrd_g1_sess._G1PlusControl = FakeG1PlusControl
+    fake_hrd_g1_sess._GazeCompiler = FakeGazeCompiler
+    fake_hrd.g1plus = fake_hrd_g1
+    fake_hrd_g1.session = fake_hrd_g1_sess
+    fake_hrd.verify = fake_hrd_verify
+    fake_hrd_verify.isolation = fake_hrd_iso
+
+    monkeypatch.setitem(sys.modules, "hrd", fake_hrd)
+    monkeypatch.setitem(sys.modules, "hrd.g1plus", fake_hrd_g1)
+    monkeypatch.setitem(sys.modules, "hrd.g1plus.session", fake_hrd_g1_sess)
+    monkeypatch.setitem(sys.modules, "hrd.verify", fake_hrd_verify)
+    monkeypatch.setitem(sys.modules, "hrd.verify.isolation", fake_hrd_iso)
+
+    from harness.session import HarnessSession
+
+    class FakeDojoSession(FakeG1PlusRuntime, FakeDojoSparse5Session, FakeG1PlusControl):
+        def __init__(self, policy_yaml, *, obs_audit_mode="B2", tool_profile="h3", record_dir=None):
+            self.policy_yaml = policy_yaml
+            self.obs_audit_mode = obs_audit_mode
+            self.tool_profile = tool_profile
+            self.record_dir = record_dir
+            self._env = FakeEnv()
+            self._grip_mode = {"left": "open", "right": "power"}
+            self._hand_posture = {"left": "open", "right": "closed"}
+            self._hand_ramps = {"left": None, "right": None}
+            self._hand_targets = {"left": np.zeros(7, dtype=np.float32), "right": np.ones(7, dtype=np.float32) * -0.4}
+            self._last_grip_change_step = 0
+
+        def _budget_exhausted(self):
+            return False
+
+        def _get_hand_target_7(self, side):
+            return self._hand_targets[side]
+
+        def _set_hand_target_7(self, side, q7):
+            self._hand_targets[side] = q7.copy()
+
+    orig_init = FakeG1PlusRuntime._init_policy
+    orig_apply = HarnessSession._apply_grip
+
+    cfg = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm", policy_yaml=str(t9))
+    reset_hrd_adapter_stats()
+
+    with activate_hrd_b2_s0_adapter(cfg):
+        # P2-2: nested activation must raise RuntimeError
+        with pytest.raises(RuntimeError, match="already active"):
+            with activate_hrd_b2_s0_adapter(cfg):
+                pass
+
+        # P1-8: B0 session must fail closed; NB-4: H2 session must also fail closed
+        sess_b0 = FakeDojoSession(t9, obs_audit_mode="B0")
+        with pytest.raises(ValueError, match="obs_audit_mode='B2'"):
+            sess_b0._init_policy()
+        sess_h2 = FakeDojoSession(t9, obs_audit_mode="B2", tool_profile="h2")
+        with pytest.raises(ValueError, match="tool_profile='h3'"):
+            sess_h2._init_policy()
+
+        rec_dir = tmp_path / "dojo_rec"
+        rec_dir.mkdir()
+        sess = FakeDojoSession(t9, obs_audit_mode="B2", record_dir=rec_dir)
+        sess._init_policy()
+        assert sess.compiler.g1_plus_flow is True
+        # P1-6: private adapter_manifest.json sidecar persisted in record_dir
+        sidecar = json.loads((rec_dir / "adapter_manifest.json").read_text(encoding="utf-8"))
+        verify_adapter_manifest(sidecar, get_session_adapter_manifest(sess))
+
+        # Call #1 pre-settle: preview must stay None during settle ticks
+        sess._hold_kp_6x7 = sess._initial_hold()
+        sess._governor.reset(sess._hold_kp_6x7, now_s=0.0)
+        assert sess._b2_s0_preview is None
+        win = np.repeat(sess._hold_kp_6x7[None], 11, axis=0)
+        sess._step_single_tick(win, is_idle=False)
+        assert get_hrd_adapter_stats()["preview_condition_ticks"] == 0
+
+        # Call #2 post-settle: preview initializes cleanly
+        sess._hold_kp_6x7 = sess._initial_hold()
+        assert sess._b2_s0_preview is not None
+
+        # P1-1: Dry-run preview=True with gaze + observe_at MUST be 100% side-effect free
+        sess._prepare_motion(
+            {
+                "hands": {"right": {"grip": "open"}},
+                "gaze": {"yaw_deg": 15.0},
+                "observe_at": [0.5],
+                "duration_s": 0.6,
+            },
+            None,
+            preview=True,
+        )
+        assert get_hrd_adapter_stats()["preview_begin_calls"] == 0
+        assert get_hrd_adapter_stats()["pure_grip_smooth_triggers"] == 0
+        assert sess._env.neck_calls == []
+        assert sess.compiler.lookahead is None
+        assert sess._b2_s0_last_compiled is None
+
+        # Real execution preview=False triggers pure-open smoothing + preview.begin()
+        _, traj_open = sess._prepare_motion(
+            {"hands": {"right": {"grip": "open"}}, "duration_s": 0.6}, None, preview=False
+        )
+        assert traj_open.notes.get("pure_grip_smooth") is True
+        assert get_hrd_adapter_stats()["preview_begin_calls"] == 1
+        assert get_hrd_adapter_stats()["pure_grip_smooth_triggers"] == 1
+
+        # P0 #2: Real Dojo MRO preserves is_idle=True for preview.condition AND preserves record_telemetry=False!
+        sess._step_single_tick(win, is_idle=False)
+        sess._step_single_tick(win, is_idle=True)
+        sess._step_single_tick(win, is_idle=True)
+        stats = get_hrd_adapter_stats()
+        assert stats["preview_condition_ticks"] == 3
+        assert stats["preview_idle_ticks"] == 2
+        assert sess._last_record_telemetry is False
+
+        # P1-2: Pure gaze after completed landing uses unshifted landed pose (not stale _hold_kp_6x7)
+        landed_pose = sess._hold_kp_6x7.copy()
+        landed_pose[:, 2] -= 0.04
+        sess._b2_s0_preview.landing = np.repeat(landed_pose[None], 11, axis=0)
+        sess._b2_s0_preview.previous = np.repeat(landed_pose[None], 11, axis=0)
+        sess._b2_s0_preview.origin_shift[:] = np.array([0.05, -0.03])
+        sess._b2_s0_preview.previous[:, :, :2] += sess._b2_s0_preview.origin_shift
+        _, traj_gaze = sess._prepare_motion({"gaze": {"yaw_deg": 10.0}, "duration_s": 0.4}, None, preview=False)
+        np.testing.assert_allclose(traj_gaze.sparse5_pos_W[0, :, 2], landed_pose[:, 2], atol=1e-5)
+        np.testing.assert_allclose(traj_gaze.sparse5_pos_W[0, :, :2], landed_pose[:, :2], atol=1e-5)
+
+        # Pure close under v6.2 must NOT trigger pure_grip_smooth
+        _, traj_close = sess._prepare_motion(
+            {"hands": {"right": {"grip": "power"}}, "duration_s": 0.6}, None, preview=False
+        )
+        assert not traj_close.notes.get("pure_grip_smooth", False)
+        assert get_hrd_adapter_stats()["pure_grip_smooth_triggers"] == 1
+
+        # P2-3: observe_at -> idle -> gaze sequence + rejected gaze leaves stats untouched
+        _, traj_obs = sess._prepare_motion(
+            {
+                "hands": {"right": {"frame": "O", "waypoints": [{"pos": [0.33, -0.17, 0.87], "orientation": "inward"}]}},
+                "observe_at": [0.5],
+                "duration_s": 0.6,
+            },
+            None,
+            preview=False,
+        )
+        assert sess.compiler.lookahead is not None
+        assert len(traj_obs.sparse5_pos_W) < len(sess.compiler.lookahead)
+        sess._step_single_tick(win, is_idle=False)
+        sess.compiler.lookahead = None
+        sess._step_single_tick(win, is_idle=True)
+        _, _ = sess._prepare_motion({"gaze": {"yaw_deg": 5.0}, "duration_s": 0.4}, None, preview=False)
+        before_rej = get_hrd_adapter_stats()
+        sess._env.neck.command = lambda g, f: (_ for _ in ()).throw(ValueError("bad gaze"))
+        with pytest.raises(CommandRejectedError, match="bad gaze"):
+            sess._prepare_motion(
+                {"hands": {"right": {"grip": "open"}}, "gaze": {"yaw_deg": 10.0}, "duration_s": 0.6},
+                None,
+                preview=False,
+            )
+        assert get_hrd_adapter_stats() == before_rej
+
+        # P1-7: Active 15-tick V6 release is NOT interrupted by automatic relaxed transition
+        HarnessSession._apply_grip(sess, "right", "open")
+        assert sess._hand_ramps["right"]["kind"] == "v6_open"
+        HarnessSession._ensure_hand_posture(sess, "right", "relaxed", ticks=12)
+        assert sess._hand_ramps["right"]["kind"] == "v6_open"
+        assert sess._hand_ramps["right"]["v6_target"][1] == pytest.approx(0.45, abs=1e-4)
+        for _ in range(15):
+            HarnessSession._advance_hand_ramps(sess)
+        assert sess._hand_ramps["right"] is None
+        assert sess._hand_targets["right"][1] == pytest.approx(0.45, abs=1e-4)
+
+        # Seal per-tick trajectory qpos/qvel digest sidecar on session close
+        sess._close_impl()
+        assert (rec_dir / "adapter_trajectory_digest.json").is_file()
+        recorded_ticks = int(sess._b2_s0_traj_ticks)
+        assert recorded_ticks == 6  # 1 settle + 3 dojo ticks + 2 observe_at/idle ticks
+
+    # Verify clean restore on context exit
+    assert FakeG1PlusRuntime._init_policy is orig_init
+    assert HarnessSession._apply_grip is orig_apply
+
+    # P1-B regression (Round 3): strict dispatch + full-trajectory per-tick equality verification
+    seen_calls: list[tuple[str, str]] = []
+    replay_perturb = {"delta": 0.0, "skip_close": False, "corrupt_return": False}
+
+    def _run_fake_replay_session(out_dir: Path | None, policy_yaml: str):
+        if out_dir is not None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        rs = FakeDojoSession(policy_yaml, obs_audit_mode="B2", tool_profile="h3", record_dir=out_dir)
+        rs._init_policy()
+        rs._hold_kp_6x7 = rs._initial_hold()
+        rs._governor.reset(rs._hold_kp_6x7, now_s=0.0)
+        w = np.repeat(rs._hold_kp_6x7[None], 11, axis=0)
+        # Step exact same 6 ticks (1 settle + 5 active/idle); optionally perturb tick 3 qpos
+        rs._step_single_tick(w, is_idle=False)
+        rs._hold_kp_6x7 = rs._initial_hold()
+        orig_q0 = float(rs._env._data.qpos[0])
+        try:
+            for k in range(5):
+                if k == 2 and replay_perturb["delta"] != 0.0:
+                    rs._env._data.qpos[0] = orig_q0 + replay_perturb["delta"]
+                else:
+                    rs._env._data.qpos[0] = orig_q0
+                rs._step_single_tick(w, is_idle=(k in (1, 2, 4)))
+            rs._env._data.qpos[0] = orig_q0
+        finally:
+            rs._env._data.qpos[0] = orig_q0
+        if not replay_perturb["skip_close"]:
+            rs._close_impl()
+        return rs
+
+    def fake_lml_cold_replay(*, replay_dir, policy_yaml, obs_audit_mode="B2", record_dir=None, task_id="T1"):
+        seen_calls.append(("lml", str(policy_yaml)))
+        rs = _run_fake_replay_session(Path(record_dir) if record_dir else None, str(policy_yaml))
+        out = {
+            "backend": "lml",
+            "policy_yaml": str(policy_yaml),
+            "task_id": task_id,
+            "final_qpos_sha256": "0" * 64 if replay_perturb["corrupt_return"] else rs._b2_s0_last_qpos_sha256,
+            "final_qvel_sha256": rs._b2_s0_last_qvel_sha256,
+        }
+        return out
+
+    def fake_dojo_play(*, args, binding, trial, path, source):
+        seen_calls.append(("dojo", str(args.policy_yaml)))
+        _run_fake_replay_session(Path(path), str(args.policy_yaml))
+        return {"backend": "dojo", "policy_yaml": str(args.policy_yaml), "source": str(source)}
+
+    fake_hrd_g1_sess.cold_replay = fake_lml_cold_replay
+    fake_hrd_dojo = types.ModuleType("hrd.dojo")
+    fake_hrd_dojo_runner = types.ModuleType("hrd.dojo.runner")
+    fake_hrd_dojo_runner._play = fake_dojo_play
+    fake_hrd_dojo.runner = fake_hrd_dojo_runner
+    monkeypatch.setitem(sys.modules, "hrd.dojo", fake_hrd_dojo)
+    monkeypatch.setitem(sys.modules, "hrd.dojo.runner", fake_hrd_dojo_runner)
+
+    good_dojo_args = types.SimpleNamespace(
+        condition="dojo_g1_plus", obs_audit_mode="B2", tool_profile="h3", policy_yaml=str(t9)
+    )
+
+    # Passing LML & Dojo replays with exact per-tick trajectory qpos/qvel digest match
+    res_lml = run_hrd_cold_replay_verified(
+        rec_dir, backend="lml", record_dir=tmp_path / "lml_out", task_id="lr_book_basket"
+    )
+    assert res_lml["backend"] == "lml"
+    res_dojo = run_hrd_cold_replay_verified(
+        rec_dir,
+        backend="dojo",
+        args=good_dojo_args,
+        binding=None,
+        trial=0,
+        path=tmp_path / "dojo_out",
+    )
+    assert res_dojo["backend"] == "dojo"
+    assert len(seen_calls) == 2
+
+    # Round 3 P1-B(a): Dojo/LML dispatch fails closed on conflicting/null source, non-g1plus, B0, H2, null policy
+    other_dir = tmp_path / "other_rec"
+    other_dir.mkdir()
+    with pytest.raises(ValueError, match="Dojo source conflict"):
+        run_hrd_cold_replay_verified(
+            rec_dir, backend="dojo", source=other_dir, args=good_dojo_args, binding=None, trial=0, path=tmp_path / "d1"
+        )
+    with pytest.raises(ValueError, match="Dojo source conflict"):
+        run_hrd_cold_replay_verified(
+            rec_dir, backend="dojo", source=None, args=good_dojo_args, binding=None, trial=0, path=tmp_path / "d2"
+        )
+    with pytest.raises(ValueError, match="args.condition='dojo_g1_plus'"):
+        run_hrd_cold_replay_verified(
+            rec_dir,
+            backend="dojo",
+            args=types.SimpleNamespace(condition="dojo_v3", obs_audit_mode="B2", tool_profile="h3", policy_yaml=str(t9)),
+            binding=None,
+            trial=0,
+            path=tmp_path / "d3",
+        )
+    with pytest.raises(ValueError, match="args.obs_audit_mode='B2'"):
+        run_hrd_cold_replay_verified(
+            rec_dir,
+            backend="dojo",
+            args=types.SimpleNamespace(condition="dojo_g1_plus", obs_audit_mode="B0", tool_profile="h3", policy_yaml=str(t9)),
+            binding=None,
+            trial=0,
+            path=tmp_path / "d4",
+        )
+    with pytest.raises(ValueError, match="args.tool_profile='h3'"):
+        run_hrd_cold_replay_verified(
+            rec_dir,
+            backend="dojo",
+            args=types.SimpleNamespace(condition="dojo_g1_plus", obs_audit_mode="B2", tool_profile="h2", policy_yaml=str(t9)),
+            binding=None,
+            trial=0,
+            path=tmp_path / "d5",
+        )
+    with pytest.raises(ValueError, match="args.policy_yaml mismatch"):
+        run_hrd_cold_replay_verified(
+            rec_dir,
+            backend="dojo",
+            args=types.SimpleNamespace(condition="dojo_g1_plus", obs_audit_mode="B2", tool_profile="h3", policy_yaml=None),
+            binding=None,
+            trial=0,
+            path=tmp_path / "d6",
+        )
+    with pytest.raises(ValueError, match="LML verified replay requires obs_audit_mode='B2'"):
+        run_hrd_cold_replay_verified(rec_dir, backend="lml", obs_audit_mode="B0", task_id="T1")
+    with pytest.raises(ValueError, match="LML policy_yaml conflict"):
+        run_hrd_cold_replay_verified(rec_dir, backend="lml", policy_yaml=None, task_id="T1")
+
+    # Round 3 P1-B(b): Negative trajectory divergence tests (mid-episode 1-bit delta, missing seal, corrupt return, missing digest)
+    replay_perturb["delta"] = 1e-9  # Mid-episode single-tick divergence while final qpos matches!
+    try:
+        with pytest.raises(ValueError, match="trajectory divergence on trajectory_qpos_sha256"):
+            run_hrd_cold_replay_verified(rec_dir, backend="lml", record_dir=tmp_path / "lml_div", task_id="T1")
+        with pytest.raises(ValueError, match="trajectory divergence on trajectory_qpos_sha256"):
+            run_hrd_cold_replay_verified(
+                rec_dir, backend="dojo", args=good_dojo_args, binding=None, trial=0, path=tmp_path / "dojo_div"
+            )
+    finally:
+        replay_perturb["delta"] = 0.0
+
+    replay_perturb["skip_close"] = True
+    try:
+        with pytest.raises(ValueError, match="without sealing a fresh in-memory trajectory digest"):
+            run_hrd_cold_replay_verified(rec_dir, backend="lml", record_dir=tmp_path / "lml_noclose", task_id="T1")
+        # Round 4 P1-B(b): pre-existing matching digest on disk MUST NOT satisfy missing-seal check
+        stale_dir = tmp_path / "stale_match_out"
+        stale_dir.mkdir()
+        (stale_dir / "adapter_trajectory_digest.json").write_text(
+            (rec_dir / "adapter_trajectory_digest.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="without sealing a fresh in-memory trajectory digest"):
+            run_hrd_cold_replay_verified(rec_dir, backend="lml", record_dir=stale_dir, task_id="T1")
+    finally:
+        replay_perturb["skip_close"] = False
+
+    # Round 4 P1-B(b): output directory cannot alias source replay_dir
+    with pytest.raises(ValueError, match="cannot alias source replay_dir"):
+        run_hrd_cold_replay_verified(rec_dir, backend="lml", record_dir=rec_dir, task_id="T1")
+    with pytest.raises(ValueError, match="cannot alias source replay_dir"):
+        run_hrd_cold_replay_verified(
+            rec_dir, backend="dojo", args=good_dojo_args, binding=None, trial=0, path=rec_dir
+        )
+
+    replay_perturb["corrupt_return"] = True
+    try:
+        with pytest.raises(ValueError, match="return digest divergence on final_qpos_sha256"):
+            run_hrd_cold_replay_verified(rec_dir, backend="lml", record_dir=tmp_path / "lml_retdiv", task_id="T1")
+    finally:
+        replay_perturb["corrupt_return"] = False
+
+    # Missing sidecar & missing trajectory digest & mismatched variant/reference_mode/tracker
+    empty_dir = tmp_path / "no_sidecar"
+    empty_dir.mkdir()
+    with pytest.raises(ValueError, match="Missing required HRD provenance sidecar"):
+        run_hrd_cold_replay_verified(empty_dir, backend="lml")
+
+    no_digest_dir = tmp_path / "no_digest"
+    no_digest_dir.mkdir()
+    (no_digest_dir / "adapter_manifest.json").write_text((rec_dir / "adapter_manifest.json").read_text(), encoding="utf-8")
+    with pytest.raises(ValueError, match="Missing required HRD trajectory digest sidecar"):
+        run_hrd_cold_replay_verified(no_digest_dir, backend="lml")
+
+    with pytest.raises(ValueError, match="release_mode_variant mismatch"):
+        run_hrd_cold_replay_verified(
+            rec_dir,
+            backend="lml",
+            expected_config=B2S0AdapterConfig(release_mode_variant="v6.1", reference_mode="flow_palm", policy_yaml=str(t9)),
+        )
+    with pytest.raises(ValueError, match="reference_mode mismatch"):
+        run_hrd_cold_replay_verified(
+            rec_dir,
+            backend="lml",
+            expected_config=B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="baseline", policy_yaml=str(t9)),
+        )
+    other_yaml = tmp_path / "wrong_tracker.yaml"
+    other_yaml.write_text("dummy: 1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="policy_yaml mismatch"):
+        run_hrd_cold_replay_verified(
+            rec_dir,
+            backend="lml",
+            expected_config=B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm", policy_yaml=str(other_yaml)),
+        )
+    with pytest.raises(ValueError, match="args.policy_yaml mismatch"):
+        run_hrd_cold_replay_verified(
+            rec_dir,
+            backend="dojo",
+            args=types.SimpleNamespace(
+                condition="dojo_g1_plus", obs_audit_mode="B2", tool_profile="h3", policy_yaml=str(other_yaml)
+            ),
+            binding=None,
+            trial=0,
+            path=tmp_path / "dojo_out2",
+        )
+
+
+def test_verify_import_provenance_detects_foreign_checkout(monkeypatch, tmp_path):
+    """NB-3 regression: verify_import_provenance fails closed if a module comes from another checkout."""
+    import s0_data.agent_synth.online as online_mod
+
+    verify_import_provenance()
+    fake_file = tmp_path / "foreign_online.py"
+    fake_file.write_text("# foreign\n", encoding="utf-8")
+    monkeypatch.setattr(online_mod, "__file__", str(fake_file))
+    with pytest.raises(RuntimeError, match="Import provenance mismatch"):
+        verify_import_provenance()
+
+
+def test_lazy_env_adapter_spec_fresh_subprocess(tmp_path):
+    """P2-3 regression: verify install_hrd_b2_s0_adapter_from_env installs a lazy meta_path
+    hook in a fresh process and patches hrd.g1plus.session upon subsequent import."""
+    import subprocess
+
+    t9 = _default_t9_yaml()
+    fake_root = tmp_path / "fake_hrd_pkg"
+    (fake_root / "hrd" / "g1plus").mkdir(parents=True)
+    (fake_root / "hrd" / "verify").mkdir(parents=True)
+    (fake_root / "hrd" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_root / "hrd" / "g1plus" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_root / "hrd" / "verify" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_root / "hrd" / "verify" / "isolation.py").write_text(
+        "class IsolationError(Exception): pass\ndef validate_public_command(c): return dict(c)\n",
+        encoding="utf-8",
+    )
+    (fake_root / "hrd" / "g1plus" / "session.py").write_text(
+        "class _G1PlusRuntime:\n"
+        "    def _init_policy(self): return 'orig'\n"
+        "    def _initial_hold(self): return None\n"
+        "    def _prepare_motion(self, *a, **k): return None\n"
+        "    def _step_single_tick(self, ref_win, **k): return super()._step_single_tick(ref_win, **k)\n"
+        "class _G1PlusControl:\n"
+        "    def _step_single_tick(self, ref_win, *, is_idle, record_telemetry=True, check_visibility=False): return {}\n"
+        "class _GazeCompiler:\n"
+        "    def compile(self, start, command, **k): return None\n",
+        encoding="utf-8",
+    )
+
+    cfg = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm", policy_yaml=str(t9))
+    env = dict(os.environ)
+    env[ENV_ADAPTER_SPEC] = cfg.to_json()
+    env["PYTHONPATH"] = f"{REPO_ROOT}:{fake_root}" + (f":{env['PYTHONPATH']}" if env.get("PYTHONPATH") else "")
+    code = (
+        "import sys\n"
+        "from s0_bridge.runtime.b2_s0_adapter import install_hrd_b2_s0_adapter_from_env, _ACTIVE_HRD_ADAPTER\n"
+        "cfg = install_hrd_b2_s0_adapter_from_env()\n"
+        "assert cfg is not None and 'hrd.g1plus.session' not in sys.modules\n"
+        "import hrd.g1plus.session as gs\n"
+        "import s0_bridge.runtime.b2_s0_adapter as mod\n"
+        "assert mod._ACTIVE_HRD_ADAPTER == cfg\n"
+        "assert gs._G1PlusRuntime._init_policy.__name__ == 'patched_init_policy'\n"
+        "assert gs._G1PlusControl._step_single_tick.__name__ == 'patched_step_single_tick'\n"
+        "print('LAZY_IMPORT_OK')\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+    assert "LAZY_IMPORT_OK" in proc.stdout

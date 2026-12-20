@@ -31,6 +31,13 @@ from s0_bridge.agent_api.gaze import (
 from s0_bridge.agent_api.governor import AgentCommandGovernor, GovernorConfig
 from s0_bridge.agent_api.odometry import G1Odometry
 from s0_bridge.agent_api.schema import Sparse5Frame
+from s0_bridge.runtime.b2_s0_adapter import (
+    REFERENCE_MODES,
+    RELEASE_PROFILES,
+    B2S0AdapterConfig,
+    build_g1_plus_preview,
+    resolve_release_variant,
+)
 from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig, Sparse5RuntimePolicy
 from s0_data.agent_synth.core.geometry import quat_continuity_wxyz, quat_from_yaw, quat_rotate_vec
 from s0_data.agent_synth.online import (
@@ -497,22 +504,63 @@ class WebSimSession:
         sim_time_budget_s: float | None = None,
         waypoint_release: bool | None = None,
         release_mode: str | None = None,
+        release_mode_variant: str | None = None,
+        reference_mode: str | None = None,
+        g1_plus_flow: bool | None = None,
+        b2_s0_adapter: B2S0AdapterConfig | None = None,
     ):
         if world is not None and neck_mode is not None and world.neck_mode != neck_mode:
             raise ValueError("Requested neck mode differs from the composed world")
-        if release_mode is not None and release_mode not in ("legacy", "v6"):
-            raise ValueError(f"Unknown release_mode {release_mode!r}; expected 'legacy' or 'v6'")
-        resolved_release = ("v6" if strict_b2_contract else "legacy") if release_mode is None else release_mode
+        if b2_s0_adapter is not None:
+            if not isinstance(b2_s0_adapter, B2S0AdapterConfig):
+                raise TypeError(f"Expected B2S0AdapterConfig, got {type(b2_s0_adapter).__name__}")
+            if feedback_mode != "b2" or not strict_b2_contract:
+                raise ValueError("b2_s0_adapter requires feedback_mode='b2' and strict_b2_contract=True")
+            if release_mode_variant is not None and release_mode_variant != b2_s0_adapter.release_mode_variant:
+                raise ValueError("Conflicting release_mode_variant and b2_s0_adapter")
+            if release_mode is not None and release_mode != b2_s0_adapter.release_mode:
+                raise ValueError("Conflicting release_mode and b2_s0_adapter")
+            if reference_mode is not None and reference_mode != b2_s0_adapter.reference_mode:
+                raise ValueError("Conflicting reference_mode and b2_s0_adapter")
+            if g1_plus_flow is not None and bool(g1_plus_flow) != b2_s0_adapter.resolved_g1_plus_flow:
+                raise ValueError("Conflicting g1_plus_flow and b2_s0_adapter")
+            if policy_yaml is not None and b2_s0_adapter.policy_yaml is not None:
+                if Path(policy_yaml).expanduser().resolve() != Path(b2_s0_adapter.policy_yaml).expanduser().resolve():
+                    raise ValueError("Conflicting policy_yaml and b2_s0_adapter.policy_yaml")
+            release_mode_variant = b2_s0_adapter.release_mode_variant
+            reference_mode = b2_s0_adapter.reference_mode
+            g1_plus_flow = b2_s0_adapter.resolved_g1_plus_flow
+            if policy_yaml is None and b2_s0_adapter.policy_yaml is not None:
+                policy_yaml = b2_s0_adapter.policy_yaml
+        resolved_release, resolved_variant = resolve_release_variant(
+            release_mode, release_mode_variant, strict_b2_contract=strict_b2_contract
+        )
+        resolved_ref_mode = "baseline" if reference_mode is None else str(reference_mode)
+        if resolved_ref_mode not in REFERENCE_MODES:
+            raise ValueError(f"Unknown reference_mode {resolved_ref_mode!r}; expected {REFERENCE_MODES}")
+        resolved_g1_plus_flow = (resolved_ref_mode != "baseline") if g1_plus_flow is None else bool(g1_plus_flow)
+        if (resolved_ref_mode != "baseline" or resolved_g1_plus_flow) and (
+            feedback_mode != "b2" or not strict_b2_contract
+        ):
+            raise ValueError(
+                "Experimental flow/preview modes (reference_mode != 'baseline' or g1_plus_flow=True) "
+                "require feedback_mode='b2' and strict_b2_contract=True"
+            )
         if gaze_capability is None:
             gaze_capability = "stabilize" if strict_b2_contract else "full"
         self.world = world or compose_world(
             robot, hand_id, scene, seed or 0, closed_chain,
             legacy_dex3=legacy_dex3, neck_mode=neck_mode or "neutral_pd",
             release_mode=resolved_release,
+            release_mode_variant=resolved_variant,
         )
         self.release_mode = resolved_release
+        self.release_mode_variant = resolved_variant
+        self._release_profile = RELEASE_PROFILES[resolved_variant]
+        self.reference_mode = resolved_ref_mode
+        self.g1_plus_flow = resolved_g1_plus_flow
         if world is not None and hasattr(self.world.hand_controller, "set_release_mode"):
-            self.world.hand_controller.set_release_mode(resolved_release)
+            self.world.hand_controller.set_release_mode(resolved_release, variant=resolved_variant)
         self.model = self.world.model
         self.spec = self.world.robot_spec
         self.robot = self.spec.name
@@ -619,9 +667,36 @@ class WebSimSession:
             if waypoint_release is None
             else bool(waypoint_release)
         )
+        self.preview = None
+        if self.reference_mode != "baseline":
+            if self.robot != "unitree_g1_plus" or self.window != 10:
+                raise ValueError("Flow requires unitree_g1_plus with a 10-tick Sparse5 preview")
+            self.preview = build_g1_plus_preview(
+                self.model,
+                self.bids,
+                self.body.q,
+                reference_mode=self.reference_mode,
+                window=self.window,
+            )
+        self._adapter_config = (
+            b2_s0_adapter
+            if b2_s0_adapter is not None
+            else B2S0AdapterConfig(
+                release_mode_variant=self.release_mode_variant,
+                reference_mode=self.reference_mode,
+                g1_plus_flow=self.g1_plus_flow,
+                policy_yaml=str(self.policy_yaml) if self.policy_yaml is not None else None,
+            )
+        )
+        self._adapter_manifest = (
+            self._adapter_config.manifest_metadata(policy_yaml_override=self.policy_yaml)
+            if self.policy_yaml is not None
+            else None
+        )
         self.compiler = OnlineSparse5Compiler(
             waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high))),
-            g1_plus_motion=feedback_mode == "b2",
+            g1_plus_motion=feedback_mode == "b2" and not self.g1_plus_flow,
+            g1_plus_flow=self.g1_plus_flow,
             enable_com_balance=feedback_mode == "b2",
             waypoint_release=allow_waypoint_release,
         )
@@ -665,6 +740,11 @@ class WebSimSession:
         self._reset(self.seed)
         self._thread = threading.Thread(target=self._owner, daemon=True, name="web-sim")
         self._thread.start()
+
+    @property
+    def adapter_manifest(self):
+        """Private S0/adapter provenance manifest; never exposed in public B2 observations."""
+        return None if self._adapter_manifest is None else dict(self._adapter_manifest)
 
     @property
     def runtime_meta(self):
@@ -892,6 +972,8 @@ class WebSimSession:
         self._continue_posture = False
         self._ray = np.zeros(3)
         self._seq = 0
+        if self.preview is not None:
+            self.preview.reset()
         if self.policy:
             self.policy.reset()
             self.policy.activate()
@@ -912,6 +994,8 @@ class WebSimSession:
         if self.feedback_mode == "b2":
             self._anchor_judge(start.obs_frame, self._judge_frame())
         self._offsets = [start.palm_offset_for_side(s) for s in SIDES]
+        if self.preview is not None and self.preview.palm_feedback:
+            self.preview.set_palm_offsets(self._offsets)
         self._clock_origin = time.monotonic()
         self._publish(0.0, False)
 
@@ -935,8 +1019,16 @@ class WebSimSession:
             result[i, :3], result[i, 3:] = wrist_to_palm_pose(pose[i, :3], pose[i, 3:], *offset)
         return result
 
+    def _hold_pose(self):
+        if self.preview is not None and self.preview.landing is not None:
+            pose = self.preview.previous[0].copy()
+            if self.preview.palm_feedback and np.any(self.preview.origin_shift):
+                pose[:, :2] -= self.preview.origin_shift
+            return pose
+        return self.sparse5_ref
+
     def _hold(self):
-        return np.repeat(self.sparse5_ref[None], self.window + 1, axis=0)
+        return np.repeat(self._hold_pose()[None], self.window + 1, axis=0)
 
     def _hold_cancelled_step(self, command):
         """Choose a supported idle target from the last command actually sent.
@@ -964,7 +1056,10 @@ class WebSimSession:
         if self._idle_start is None:
             self._idle_start = self._palms(self.sparse5_meas)
         self.idle_ticks += 1
-        self._tick(self._hold())
+        if self.preview is None:
+            self._tick(self._hold())
+        else:
+            self._tick(self._hold(), idle=True)
         drift = np.linalg.norm((self._palms(self.sparse5_meas) - self._idle_start)[:, :3], axis=1)
         self.idle_pelvis_drift_m = max(self.idle_pelvis_drift_m, float(drift[0]))
         self.idle_palm_drift_m = max(self.idle_palm_drift_m, float(max(drift[2:4])))
@@ -1002,18 +1097,21 @@ class WebSimSession:
             if self._idle_start is not None and list(history) == [True] * 5 + [False] * 5:
                 self._last_touch_loss[index] = self.data.time - 4 * DT
 
-    def _tick(self, window, settle=False):
+    def _tick(self, window, settle=False, *, idle=False):
         d, b = self.data, self.body
         self.sparse5_ref = window[0].copy()
         pose = self._control_pose
-        if self._anchor is not None:
+        if self.preview is not None and not settle:
+            window = self.preview.condition(window, d.qpos[b.q], pose[0, 3:], idle=idle)
+        elif self._anchor is not None:
             window = self._anchor.apply(window, pose)
         self._seq += 1
         self.governor.ingest(
             Sparse5Frame(window[0], d.time, self._seq, future_keypoints=window),
             now_s=d.time,
         )
-        governed = self.governor.step(pose[0, :2], now_s=d.time)
+        xy = None if self.preview is not None else pose[0, :2]
+        governed = self.governor.step(xy, now_s=d.time)
         if self.policy:
             if self.feedback_mode == "b2":
                 gyro = self.odometry.angular_velocity(d.sensor(self._prefix + "imu-pelvis-angular-velocity").data)
@@ -1161,7 +1259,9 @@ class WebSimSession:
         fps = float(comp.fps)
         cmd = parse_command(body, waypoint_release=comp.waypoint_release)
         use_auto_slow = comp.auto_slow if cmd.auto_slow is None else bool(cmd.auto_slow)
-        p0_w = self.governor._last_safe_frame.astype(np.float64)
+        p0_w = self.governor._last_safe_frame.astype(np.float64).copy()
+        if self.preview is not None and self.preview.palm_feedback and np.any(self.preview.origin_shift):
+            p0_w[:, :2] -= self.preview.origin_shift
         p1_pos_w = traj.sparse5_pos_W[-1].astype(np.float64)
         p1_quat_w = traj.sparse5_quat_W[-1].astype(np.float64)
         n_wait = int(round(cmd.wait_s * fps)) if cmd.wait_s > 0.0 else 0
@@ -1363,12 +1463,17 @@ class WebSimSession:
                 raise CommandRejectedError(
                     "INVALID_GRIP", "Bare wrists cannot grasp. Select a hand in Session Setup and reset."
                 )
+        pure_grip_match = (
+            _is_pure_release_command(body, waypoint_release=self.compiler.waypoint_release)
+            if self._release_profile.smooth_open_only
+            else _is_pure_grip_command(body, waypoint_release=self.compiler.waypoint_release)
+        )
         if (
-            self.release_mode == "v6"
+            self._release_profile.smooth_pure_grip
             and self.feedback_mode == "b2"
             and traj.notes["motion_duration_s"] > 0
             and self.governor._last_safe_frame is not None
-            and _is_pure_release_command(body, waypoint_release=self.compiler.waypoint_release)
+            and pure_grip_match
         ):
             traj = self._smooth_pure_grip_trajectory(traj, body, start)
         if self.feedback_mode == "b2":
@@ -1388,9 +1493,10 @@ class WebSimSession:
             # The compiler includes both endpoints. Hold the previous reference
             # for exactly duration / DT ticks without integrating tracking drift.
             n = len(traj.sparse5_pos_W) - int(self.feedback_mode != "b2")
-            traj.sparse5_pos_W = np.broadcast_to(self.sparse5_ref[:, :3], (n, 6, 3))
-            traj.sparse5_quat_W = np.broadcast_to(self.sparse5_ref[:, 3:], (n, 6, 4))
-            palms = self._palms(self.sparse5_ref)
+            held = self._hold_pose()
+            traj.sparse5_pos_W = np.broadcast_to(held[:, :3], (n, 6, 3))
+            traj.sparse5_quat_W = np.broadcast_to(held[:, 3:], (n, 6, 4))
+            palms = self._palms(held)
             traj.palm_target_pos_W = {
                 side: np.broadcast_to(palms[i, :3], (n, 3)) for i, side in enumerate(SIDES, 2)
             }
@@ -1536,9 +1642,20 @@ class WebSimSession:
         for t in range(limit):
             if self._cancel.is_set() or self._closed.is_set():
                 break
-            if t == 0 and self.feedback_mode == "b2" and traj.notes.get("pure_grip_smooth"):
-                # The smooth pure-grip trajectory already starts at the post-anchor
-                # governed pose; clear the stale pre-release anchor without stepping.
+            if t == 0 and self.preview is not None:
+                # Defer preview state mutation until the first tick actually executes
+                # so zero-tick cancellations match cold replay (which skips them).
+                preview_cmd = {} if (traj.notes["motion_duration_s"] == 0 and command.get("gaze")) else command
+                self.preview.begin(
+                    preview_cmd,
+                    retreat_rise=float(traj.notes.get("retreat_rise", 0.0)),
+                    carry_release=traj.notes.get("carry_release"),
+                    side_carry=bool(traj.notes.get("side_carry", False)),
+                    yaw=float(frame.yaw_w),
+                )
+            if t == 0 and self.feedback_mode == "b2" and (self.preview is not None or traj.notes.get("pure_grip_smooth")):
+                # Either G1PlusPreview owns reference conditioning or the smooth
+                # pure-grip trajectory already starts at the governed pose.
                 self._anchor = None
             elif t == 0 and self.feedback_mode == "b2" and traj.notes["motion_duration_s"]:
                 # With no hand instruction, a rising step can leave both
@@ -1639,7 +1756,7 @@ class WebSimSession:
                     or command.get("pelvis_z") is not None
                     or command.get("torso_rpy_deg") is not None
                 )
-            if status != "ok" and self._anchor is not None and self._anchor.trim is not None:
+            if count and status != "ok" and self._anchor is not None and self._anchor.trim is not None:
                 self._anchor = None
             if status == "cancelled" and count:
                 if traj.notes["num_footsteps"]:
@@ -1702,9 +1819,16 @@ class WebSimSession:
             deadline = time.monotonic()
             self._idle_start = None
             self.data.xfrc_applied[self.bids[1], :3] = force
+            executed = 0
             try:
                 for _ in range(max(1, round(duration_s / DT))):
-                    self._tick(self._hold())
+                    if self._budget_exhausted():
+                        break
+                    if self.preview is None:
+                        self._tick(self._hold())
+                    else:
+                        self._tick(self._hold(), idle=True)
+                    executed += 1
                     if self.fell or self._closed.is_set():
                         break
                     if not self.paused:
@@ -1712,6 +1836,10 @@ class WebSimSession:
                         self._closed.wait(max(0, deadline - time.monotonic()))
             finally:
                 self.data.xfrc_applied[:] = 0
+            entry["steps_executed"] = executed
+            entry["command"]["duration_s"] = executed * DT
+            if executed == 0 and self._budget_exhausted():
+                entry["status"] = "stopped"
             entry["cmd_vs_measured"] = self.snapshot["cmd_vs_measured"]
             return self._metrics(entry["start_tick"])
 

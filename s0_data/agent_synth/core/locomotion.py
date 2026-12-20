@@ -61,6 +61,7 @@ def _support_guard(xy, feet, stance):
 def synthesize_locomotion(
     state, prof, nom, fps, steps, *, hold_after_s=0.0, duration_s=None, step_period_s=None,
     swing_scale=1.0, retreat_transfer=False,
+    swing_pitch_scale=1.0, retreat_rise=0.0, carry_release=None, side_step=False,
 ):
     """Sample a continuous center path through double-support foot midpoints.
 
@@ -86,8 +87,12 @@ def synthesize_locomotion(
     turn = path[-1, 2] - state.yaw
     if abs(turn) > 0.2 and math.hypot(dx, dy) < 0.35 * leg * abs(turn):
         mode = "turn"
+    elif carry_release is not None and dx < -0.11 and dx < -abs(dy):
+        # A short rising carry still needs swing clearance while the support knee extends.
+        mode = "retreat"
     elif lengths.max() <= 0.14:
         mode = "shuffle"
+        retreat_rise = 0.0  # Keep the minimum transfer time and phase of a short shuffle.
     elif dx < -abs(dy):
         mode = "retreat"
     else:
@@ -111,6 +116,17 @@ def synthesize_locomotion(
     times = np.linspace(0.0, duration, max(2, round(duration * fps) + 1))
     # Step coordinate 0..n, with swing centered on each half-integer.
     u = np.clip((times - start_hold) * n / (duration - start_hold - hold_after_s), 0.0, n)
+    if retreat_rise:
+        # Load the support leg before rising. On a sub-second retreat, release
+        # most of this delay during transfer so the closing foot can brake.
+        elapsed = u / n
+        transfer = np.clip((elapsed - 0.18) / 0.65, 0.0, 1.0)
+        release = 0.45 * (carry_release or 0.0)
+        delay = retreat_rise * (0.56 - release * min_jerk(transfer))
+        u -= delay * elapsed * (1.0 - elapsed)
+        # Differentiate the same phase for upper-body yaw compensation.
+        slope = retreat_rise * release * 30.0 * (transfer * (1.0 - transfer)) ** 2 / 0.65
+        phase_rate = 1.0 + (slope * elapsed * (1.0 - elapsed) - delay * (1.0 - 2.0 * elapsed)) / n
     idx = np.minimum(u.astype(int), n - 1)
     tau = np.clip((u - idx - 0.5 * ds) / (1 - ds), 0.0, 1.0)
     side = sides[idx]
@@ -126,8 +142,17 @@ def synthesize_locomotion(
         lift = np.maximum(lift, 0.055 * (leg / 0.72))
     elif mode == "retreat":
         lift = np.maximum(lift, 0.060 * (leg / 0.72))
+        if carry_release is not None:
+            # The closing foot can scrape while the support knee extends.
+            depth = min_jerk((nom.z0 - state.pelvis_z - 0.04) / 0.05)
+            lift[-1] += 0.03 * min(1.0, 2.0 * retreat_rise) * depth
+    if side_step:
+        # The last foot can drag when braking shortens its lateral swing.
+        # At a fast cadence the extra lift can shake the waist.
+        pace = min_jerk((duration / n - 0.32) / 0.06)
+        lift[-1] += 0.038 * pace * min_jerk((0.175 - lengths[-1]) / 0.065)
     height = lift[idx] * eval_swing_z_curve(prior, tau)
-    pitch = eval_swing_pitch_curve(prior, tau) * np.minimum(0.55, lengths[idx] / leg)
+    pitch = swing_pitch_scale * eval_swing_pitch_curve(prior, tau) * np.minimum(0.55, lengths[idx] / leg)
     # Avoid pointing the toe through the support plane on low-clearance swings.
     pitch = np.clip(pitch, -height / (0.08 * prof.height_m), height / (0.13 * prof.height_m))
 
@@ -206,6 +231,8 @@ def synthesize_locomotion(
 
     scale = {"shuffle": 0.12, "turn": 0.32, "retreat": -0.55, "walk": 1.0}[mode]
     turn_rate *= n / (duration - start_hold - hold_after_s)
+    if retreat_rise:
+        turn_rate *= phase_rate[:, None]
     arm_x, arm_z, arm_pitch, counter = eval_upper_body_walk(
         prior, phase, env, prof.arm_reach_m, turn_rate[:, 2]
     )
@@ -228,7 +255,8 @@ def synthesize_locomotion(
     # when the wrist pitches down and the palm sweeps behind the hip.
     for idx, hand in enumerate(("left", "right"), 2):
         clear_free_wrist(prof, hand, pos[:, 0], yaw, pos[:, idx], quat[:, idx], env)
-    minimum = 0.0
+    # An automatic rising carry needs time to transfer onto each foot.
+    minimum = n * 0.34 if mode == "retreat" and carry_release is not None else 0.0
     if mode == "shuffle":
         # Below the shortest fitted stride, taper the transfer time for micro adjustments.
         short_stride = prior["gait"]["step_len_norm_min"] * leg
