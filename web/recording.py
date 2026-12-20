@@ -57,6 +57,12 @@ def _snapshot(session):
         "closed_chain": world.closed_chain,
         "neck_mode": world.neck_mode,
         "feedback_mode": session.feedback_mode,
+        "governor_drift_feedback": bool(session.governor.cfg.enable_drift_feedback),
+        "neck_rotation_only": bool(getattr(session, "neck_rotation_only", False)),
+        "strict_b2_contract": bool(getattr(session, "strict_b2_contract", False)),
+        "sim_time_budget_s": getattr(session, "sim_time_budget_s", None),
+        "waypoint_release": bool(session.compiler.waypoint_release),
+        "runtime_meta": session.runtime_meta,
         "gaze_capability": session.gaze_capability,
         "neck_locked": session.body.neck_locked,
         "encoder_noise_std_rad": session.encoder_noise_std_rad,
@@ -74,11 +80,15 @@ def _snapshot(session):
         **session._metrics(),
         "verifier": world.scene.verify(session.model, session.data, session.history),
     }
-    return manifest, session.commands.copy(), session.frames.copy(), session.snapshot, metrics
+    initial_state = {
+        "initial_qpos": session._initial_qpos.copy(),
+        "initial_qvel": session._initial_qvel.copy(),
+    }
+    return manifest, session.commands.copy(), session.frames.copy(), session.snapshot, metrics, initial_state
 
 
 def save_episode(session, episode_dir=None):
-    manifest, commands, frames, sample, metrics = session._call(lambda: _snapshot(session))
+    manifest, commands, frames, sample, metrics, initial_state = session._call(lambda: _snapshot(session))
     folder = Path(episode_dir) if episode_dir else ROOT / "runs/web" / uuid4().hex
     folder.mkdir(parents=True, exist_ok=True)
     if any(folder.iterdir()):
@@ -89,6 +99,7 @@ def save_episode(session, episode_dir=None):
     }
     for key in ERRORS:
         arrays[key] = np.array([f["cmd_vs_measured"][key] for f in frames])
+    arrays.update(initial_state)
     # The operator may pause before saving a live run. Keep the manifest's
     # final switch position separate from the actual clock at each tick.
     live = ~arrays["clock_paused"].astype(bool)
@@ -122,6 +133,11 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
         closed_chain=manifest["closed_chain"],
         neck_mode=manifest.get("neck_mode", "neutral_pd"),
         feedback_mode=manifest.get("feedback_mode", "b0"),
+        governor_drift_feedback=manifest.get("governor_drift_feedback", True),
+        neck_rotation_only=manifest.get("neck_rotation_only", False),
+        strict_b2_contract=manifest.get("strict_b2_contract", False),
+        sim_time_budget_s=manifest.get("sim_time_budget_s"),
+        waypoint_release=manifest.get("waypoint_release"),
         gaze_capability=(
             "full" if manifest.get("neck_mode") in ("sweep", "step") and not manifest.get("neck_locked")
             else manifest.get("gaze_capability", "full")

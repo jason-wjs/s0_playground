@@ -563,15 +563,19 @@ def build_codex_system_prompt(
     dex3_pocket: bool = False,
     gaze_capability: str = "locked",
     measurement_refs: bool = False,
+    waypoint_release: bool | None = None,
+    yaw_limits_deg: tuple[float, float] | None = None,
+    strict_b2_contract: bool = False,
 ) -> str:
     """Describe the active simulator. Defaults are for the native G1 MCP runner."""
     max_z = min(pelvis_bounds_m[1], MCP_PELVIS_Z_MAX_M)
     # Round inward so a model copying the displayed limit will pass validation.
     max_pitch = np.floor(pitch_bounds_deg[1] * 100) / 100
+    allow_waypoint_release = bool(measurement_refs) if waypoint_release is None else bool(waypoint_release)
     if grip_modes:
         hardware = f"with {hand_id} hands"
         grip = f'`grip`: {"|".join(json.dumps(mode) for mode in grip_modes)}, `grip_at`: "start"|"end"'
-        grip += ' or, for open only, "waypoint_N" (count from 1).' if measurement_refs else "."
+        grip += ' or, for open only, "waypoint_N" (count from 1).' if allow_waypoint_release else "."
         orientation_tips = """- Palm orientation guidance:
   - `orientation="down"` is most natural for horizontal bars/handles and top-down grasps;
   - `orientation="inward"` is best for vertical handles, cans, bottles, and side grasps (note hand geometry: `left` hand `"inward"` palm faces right/`-Y`, `right` hand `"inward"` palm faces left/`+Y` — choose the hand whose fingers enter the open gap behind a vertical handle or approach an object from its clear side);
@@ -584,10 +588,10 @@ def build_codex_system_prompt(
 - Dex3 waypoints and palm_pos_O locate the grasp pocket, about 3 cm in front of the palm surface along palm_normal_O. Aim at the object's center for a wrap grasp. For surface contact, allow for this offset.
 - thumb_dir_O follows the distal thumb. The open thumb projects about 6 cm beyond the pocket along the palm normal. Approach with clearance. To support a broad object under a lip, form fists before moving inward.
 - Use closed for a moderate wrap, power for a tight fist, pinch for a small edge. A grip change takes 0.30 s from grip_at. With grip_at="end", set wait_s >= 0.4 and inspect the result before lifting."""
-            if not measurement_refs:
+            if not allow_waypoint_release:
                 grasp_tips += """
 - Set the object down first. Open while stationary, then withdraw in a separate motion. Allow time to settle before reporting success."""
-        if measurement_refs:
+        if allow_waypoint_release:
             grasp_tips += """
 - Set down before opening. If support and clearance are known, combine placement and retreat. With grip="open", grip_at="waypoint_2" starts opening at the second planned waypoint even if tracking lags. Repeat the placement pose for 0.4 s inside the motion, then retract opposite palm_normal_O and slightly back from the fingertips. If unsure, stop and inspect first. Confirm the object has settled."""
     else:
@@ -616,6 +620,8 @@ def build_codex_system_prompt(
             "In command.gaze, set pitch_deg (positive down) and/or yaw_deg (positive left) "
             "within the tool limits. Gaze alone holds the body for duration_s (default 0.6)."
         )
+        if yaw_limits_deg is not None and tuple(yaw_limits_deg) != (-115.0, 115.0):
+            camera_tip += f" Valid yaw_deg range is [{yaw_limits_deg[0]:g}, {yaw_limits_deg[1]:g}] deg."
         if gaze_capability in ("target", "stabilize", "full"):
             camera_tip += " Alternatively set gaze.target_O to a measured [x,y,z] in the current O."
         if gaze_capability in ("stabilize", "full"):
@@ -630,7 +636,7 @@ def build_codex_system_prompt(
         "Always call `robot_observe` first, then `robot_perceive` / `robot_perceive_region` on visible targets "
         "before reaching. Use the coordinates in that view's frame `O`."
     )
-    receipt = "a tracking receipt"
+    receipt = "a proprioceptive receipt" if (measurement_refs or strict_b2_contract) else "a tracking receipt"
     waypoint_timing = ' "t_frac": 0.5,'
     if measurement_refs:
         receipt = "a proprioceptive receipt"
@@ -679,7 +685,7 @@ HARDWARE & CAMERA FACTS:
 {orientation_tips}
 
 COMMAND SCHEMA (`command` dict in `robot_execute`):
-- `duration_s` (optional float in [0.4, 8.0]), `wait_s` (optional float in [0.0, 4.0]), `auto_slow` (default true).
+- `duration_s` (optional float in [0.4, 8.0] for body commands{", or [0.1, 10.0] for gaze-only commands" if (measurement_refs or strict_b2_contract) else ""}), `wait_s` (optional float in [0.0, 4.0]), `auto_slow` (default true).
 - `base_move`: `{{"target_xy": [dx, dy], "turn_deg": deg}}` in frame `O` (can run simultaneously with `hands`, `pelvis_z`, `torso_rpy_deg`!).
 - `pelvis_z`: float in [{pelvis_bounds_m[0]:g}, {max_z:g}] m if specified. Omit to retain the current height.
 - `torso_rpy_deg`: `[roll, pitch, yaw]` in degrees.

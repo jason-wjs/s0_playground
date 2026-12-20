@@ -66,7 +66,7 @@ class LiveCaptureSession(WebSimSession):
     def _resolve(self, command, observation_id):
         if not isinstance(command, dict):
             raise CommandRejectedError("INVALID_SCHEMA", "Expected a command object.")
-        if command.get("observe_at") or command.get("pause_after_observe"):
+        if "observe_at" in command or "pause_after_observe" in command:
             raise CommandRejectedError("INVALID_SCHEMA", "Capture only at command boundaries.")
         numeric, points = super()._resolve(command, observation_id)
         if points:

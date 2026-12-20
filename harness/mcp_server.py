@@ -376,10 +376,20 @@ _TOOL_NAME_TO_OP: dict[str, str] = {
 GAZE_CAPABILITIES = ("locked", "angle", "target", "stabilize", "full")
 
 
-def tools_for_gaze(gaze_capability="locked", *, measurement_refs=False, grip_modes=None):
+def tools_for_gaze(
+    gaze_capability="locked",
+    *,
+    measurement_refs=False,
+    grip_modes=None,
+    waypoint_release=None,
+    yaw_limits_deg=None,
+    gaze_only_duration=None,
+):
     """Build a session-local schema. Native and streaming harnesses default to locked."""
     if gaze_capability not in GAZE_CAPABILITIES:
         raise ValueError("Unknown gaze capability")
+    use_waypoint_release = bool(measurement_refs) if waypoint_release is None else bool(waypoint_release)
+    use_gaze_only_duration = bool(measurement_refs) if gaze_only_duration is None else bool(gaze_only_duration)
     tools = deepcopy(MCP_TOOLS)
     execute = next(t for t in tools if t["name"] == "robot_execute")
     props = execute["inputSchema"]["properties"]["command"]["properties"]
@@ -391,6 +401,15 @@ def tools_for_gaze(gaze_capability="locked", *, measurement_refs=False, grip_mod
             else:
                 fields.pop("grip", None)
                 fields.pop("grip_at", None)
+    if use_waypoint_release:
+        for hand in props["hands"]["properties"].values():
+            fields = hand["properties"]
+            if "grip_at" in fields:
+                count = fields["waypoints"]["maxItems"]
+                fields["grip_at"].update(
+                    enum=["start", "end", *(f"waypoint_{i + 1}" for i in range(count))],
+                    description="With grip=open only, waypoint_N starts opening at that planned waypoint (1-based).",
+                )
     if measurement_refs:
         execute["description"] = (
             "Execute a whole-body command in the latest view's frame O. "
@@ -417,17 +436,17 @@ def tools_for_gaze(gaze_capability="locked", *, measurement_refs=False, grip_mod
             fields = hand["properties"]
             waypoint = fields["waypoints"]["items"]["properties"]
             waypoint["pos"] = {"oneOf": [deepcopy(numeric), reference]}
-            if "grip_at" in fields:
-                count = fields["waypoints"]["maxItems"]
-                fields["grip_at"].update(
-                    enum=["start", "end", *(f"waypoint_{i + 1}" for i in range(count))],
-                    description="With grip=open only, waypoint_N starts opening at that planned waypoint (1-based).",
-                )
+    elif use_gaze_only_duration:
+        execute["description"] = (
+            "Execute a whole-body command in the latest view's frame O. "
+            "Return a proprioceptive receipt and fresh head-camera observation."
+        )
     if gaze_capability == "locked":
         return tools
+    yaw_lo, yaw_hi = (-115, 115) if yaw_limits_deg is None else (float(yaw_limits_deg[0]), float(yaw_limits_deg[1]))
     angles = {
         "pitch_deg": {"type": "number", "minimum": -25, "maximum": 36},
-        "yaw_deg": {"type": "number", "minimum": -115, "maximum": 115},
+        "yaw_deg": {"type": "number", "minimum": yaw_lo, "maximum": yaw_hi},
     }
     gaze = {
         "type": "object", "properties": angles.copy(), "additionalProperties": False,
@@ -452,17 +471,20 @@ def tools_for_gaze(gaze_capability="locked", *, measurement_refs=False, grip_mod
         gaze["properties"]["stabilize"] = {"type": "boolean"}
         gaze["not"] = {"required": ["stabilize"], "not": {"required": ["target_O"]}}
     props["gaze"] = gaze
-    if measurement_refs:
+    if use_gaze_only_duration:
         command = execute["inputSchema"]["properties"]["command"]
         body_duration = props["duration_s"]
         props["duration_s"] = {
             "type": "number", "minimum": 0.1, "maximum": 10,
             "description": "0.4–8 s for body commands, 0.1–10 s for gaze alone.",
         }
+        gaze_only_keys = ["duration_s", "gaze"]
+        if gaze_capability == "full":
+            gaze_only_keys.extend(["observe_at", "pause_after_observe"])
         command["anyOf"] = [
             {"properties": {"duration_s": body_duration}},
             {"required": ["gaze"], "propertyNames": {
-                "enum": ["duration_s", "gaze", "observe_at", "pause_after_observe"],
+                "enum": gaze_only_keys,
             }},
         ]
     if gaze_capability == "full":
@@ -490,10 +512,25 @@ class MCPServerHandler:
     """Protocol-level JSON-RPC 2.0 MCP handler (directly unit-testable in-process)."""
 
     def __init__(
-        self, client: BrokerClientProtocol, gaze_capability="locked", *, measurement_refs=False, grip_modes=None
+        self,
+        client: BrokerClientProtocol,
+        gaze_capability="locked",
+        *,
+        measurement_refs=False,
+        grip_modes=None,
+        waypoint_release=None,
+        yaw_limits_deg=None,
+        gaze_only_duration=None,
     ) -> None:
         self.client = client
-        self.tools = tools_for_gaze(gaze_capability, measurement_refs=measurement_refs, grip_modes=grip_modes)
+        self.tools = tools_for_gaze(
+            gaze_capability,
+            measurement_refs=measurement_refs,
+            grip_modes=grip_modes,
+            waypoint_release=waypoint_release,
+            yaw_limits_deg=yaw_limits_deg,
+            gaze_only_duration=gaze_only_duration,
+        )
         if Path(getattr(client, "socket_path", "")).name == "streaming.sock":
             execute = next(t for t in self.tools if t["name"] == "robot_execute")
             command = execute["inputSchema"]["properties"]["command"]
@@ -633,10 +670,27 @@ def _write_jsonrpc_message(stream: BinaryIO, payload: dict[str, Any], use_conten
     stream.flush()
 
 
-def serve_stdio(socket_path: str | Path, gaze_capability="locked", *, measurement_refs=False, grip_modes=None) -> int:
+def serve_stdio(
+    socket_path: str | Path,
+    gaze_capability="locked",
+    *,
+    measurement_refs=False,
+    grip_modes=None,
+    waypoint_release=None,
+    yaw_limits_deg=None,
+    gaze_only_duration=None,
+) -> int:
     """Run MCP stdio JSON-RPC 2.0 server until stdin EOF."""
     client = UnixHTTPBrokerClient(socket_path)
-    handler = MCPServerHandler(client, gaze_capability, measurement_refs=measurement_refs, grip_modes=grip_modes)
+    handler = MCPServerHandler(
+        client,
+        gaze_capability,
+        measurement_refs=measurement_refs,
+        grip_modes=grip_modes,
+        waypoint_release=waypoint_release,
+        yaw_limits_deg=yaw_limits_deg,
+        gaze_only_duration=gaze_only_duration,
+    )
     in_stream = sys.stdin.buffer
     out_stream = sys.stdout.buffer
 
@@ -660,10 +714,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--socket", required=True, help="Path to RobotBroker UNIX domain socket")
     parser.add_argument("--gaze-capability", choices=GAZE_CAPABILITIES, default="locked")
     parser.add_argument("--measurement-refs", action="store_true")
+    parser.add_argument("--waypoint-release", dest="waypoint_release", action="store_true", default=None)
+    parser.add_argument("--no-waypoint-release", dest="waypoint_release", action="store_false")
+    parser.add_argument("--yaw-limits", nargs=2, type=float, metavar=("MIN", "MAX"), default=None)
+    parser.add_argument("--gaze-only-duration", action="store_true", default=None)
     parser.add_argument("--grip-modes", nargs="*", choices=_HAND_COMMAND_SCHEMA["properties"]["grip"]["enum"])
     args = parser.parse_args(argv)
     return serve_stdio(
-        args.socket, args.gaze_capability, measurement_refs=args.measurement_refs, grip_modes=args.grip_modes
+        args.socket,
+        args.gaze_capability,
+        measurement_refs=args.measurement_refs,
+        grip_modes=args.grip_modes,
+        waypoint_release=args.waypoint_release,
+        yaw_limits_deg=tuple(args.yaw_limits) if args.yaw_limits is not None else None,
+        gaze_only_duration=args.gaze_only_duration,
     )
 
 

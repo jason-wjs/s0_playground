@@ -114,6 +114,7 @@ class HarnessSession:
         head_width: int = 480,
         head_height: int = 360,
         relaxed_idle_hands: bool = True,
+        governor_drift_feedback: bool = True,
     ) -> None:
         self.task_id = str(task_id)
         self.record_dir = Path(record_dir).resolve()
@@ -130,6 +131,7 @@ class HarnessSession:
         self.head_width = int(head_width)
         self.head_height = int(head_height)
         self.relaxed_idle_hands = bool(relaxed_idle_hands)
+        self.governor_drift_feedback = bool(governor_drift_feedback)
 
         self.compiler = OnlineSparse5Compiler(fps=50.0, max_duration_s=self.max_duration_s)
 
@@ -372,7 +374,7 @@ class HarnessSession:
                 max_lin_vel_mps=2.5,
                 max_ang_vel_radps=8.0,
                 timeout_s=1e9,
-                enable_drift_feedback=True,
+                enable_drift_feedback=self.governor_drift_feedback,
                 enable_reach_clamp=True,
                 enable_rate_limit=True,
             )

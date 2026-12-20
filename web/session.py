@@ -21,6 +21,7 @@ from harness.public_schema import public_response
 from s0_bridge.agent_api.gaze import (
     G1_PLUS_CAMERA,
     PITCH_LIMITS_DEG,
+    PITCH_ORIGIN,
     YAW_LIMITS_DEG,
     CameraMount,
     GazeController,
@@ -39,6 +40,7 @@ from s0_data.agent_synth.online import (
     OnlineStartState,
     Sparse5Command,
     palm_axes_from_quat,
+    parse_command,
     pelvis_z_bounds,
     resolve_measured_waypoints,
     se2_from_pelvis,
@@ -133,6 +135,169 @@ def _finite_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _finite_vec(value, length):
+    return isinstance(value, list) and len(value) == length and all(_finite_number(x) for x in value)
+
+
+def _validate_strict_orientation(value, *, depth=0):
+    if depth > 4:
+        raise CommandRejectedError("INVALID_SCHEMA", "Orientation nesting too deep.")
+    if isinstance(value, str) or _finite_vec(value, 4):
+        return
+    if not isinstance(value, dict) or set(value) not in ({"normal", "fingers"}, {"quat_wxyz"}, {"palm"}):
+        raise CommandRejectedError("INVALID_SCHEMA", "Invalid palm orientation fields.")
+    for key, item in value.items():
+        if key == "palm":
+            _validate_strict_orientation(item, depth=depth + 1)
+        elif not _finite_vec(item, 4 if key == "quat_wxyz" else 3):
+            raise CommandRejectedError("INVALID_SCHEMA", f"Invalid orientation.{key}.")
+
+
+def _validate_strict_b2_command(command, gaze_capability):
+    """Fail-closed validation matching frozen HRD Iter8 validate_public_command before depth or budget handling."""
+    if not isinstance(command, dict) or not command:
+        raise CommandRejectedError("INVALID_SCHEMA", "Expected a non-empty command object.")
+    allowed_top = BODY_FIELDS | {"duration_s", "wait_s", "auto_slow", "gaze"}
+    extra_top = set(command) - allowed_top
+    if extra_top:
+        raise CommandRejectedError("INVALID_SCHEMA", f"Unsupported strict B2 command fields: {sorted(extra_top)}")
+    if "gaze" in command:
+        if gaze_capability == "locked":
+            raise CommandRejectedError("INVALID_SCHEMA", "Neck is locked.")
+        gaze = command["gaze"]
+        allowed_gaze = {"yaw_deg", "pitch_deg", "target_O", "stabilize", "max_rate_deg_s", "frame"}
+        if not isinstance(gaze, dict) or not gaze or (set(gaze) - allowed_gaze):
+            raise CommandRejectedError("INVALID_SCHEMA", "Invalid or unknown gaze fields.")
+        if "stabilize" in gaze:
+            if type(gaze["stabilize"]) is not bool or gaze_capability not in ("stabilize", "full") or "target_O" not in gaze:
+                raise CommandRejectedError("INVALID_SCHEMA", "gaze.stabilize requires boolean and target_O.")
+        if "max_rate_deg_s" in gaze:
+            rate = gaze["max_rate_deg_s"]
+            if not _finite_number(rate) or not 0 < float(rate) <= 360:
+                raise CommandRejectedError("INVALID_SCHEMA", "Invalid gaze.max_rate_deg_s.")
+        angles = {"yaw_deg", "pitch_deg"} & set(gaze)
+        if "target_O" in gaze:
+            target = gaze["target_O"]
+            if (
+                gaze_capability == "angle"
+                or angles
+                or gaze.get("frame", "O") != "O"
+                or not _finite_vec(target, 3)
+                or not all(abs(float(x)) <= 8.0 for x in target)
+                or not 0.10 <= math.hypot(*target) <= 8.0
+            ):
+                raise CommandRejectedError("INVALID_SCHEMA", "Invalid strict B2 gaze.target_O.")
+        else:
+            if not angles or gaze.get("frame", "torso") != "torso":
+                raise CommandRejectedError("INVALID_SCHEMA", "Expected torso-frame gaze angles.")
+            for key, lo, hi in (("yaw_deg", -110.0, 110.0), ("pitch_deg", -25.0, 36.0)):
+                if key in gaze and (not _finite_number(gaze[key]) or not lo <= float(gaze[key]) <= hi):
+                    raise CommandRejectedError("OUT_OF_RANGE", f"Invalid gaze.{key}; expected [{lo:g}, {hi:g}].")
+    motion = {k: v for k, v in command.items() if k != "gaze"}
+    if "gaze" in command and set(motion) <= {"duration_s"}:
+        if "duration_s" in motion:
+            dur = motion["duration_s"]
+            if not _finite_number(dur) or not 0.1 <= float(dur) <= 10.0:
+                raise CommandRejectedError("OUT_OF_RANGE", "Gaze-only duration_s must be in [0.1, 10.0] s.")
+        return
+    if not (set(motion) & BODY_FIELDS):
+        raise CommandRejectedError("INVALID_SCHEMA", "Command has no actionable body motion fields.")
+    if "auto_slow" in motion and type(motion["auto_slow"]) is not bool:
+        raise CommandRejectedError("INVALID_SCHEMA", "auto_slow must be a boolean.")
+    if "duration_s" in motion and (not _finite_number(motion["duration_s"]) or not 0.4 <= float(motion["duration_s"]) <= 8.0):
+        raise CommandRejectedError("OUT_OF_RANGE", "Body duration_s must be in [0.4, 8.0] s.")
+    if "wait_s" in motion and (not _finite_number(motion["wait_s"]) or not 0.0 <= float(motion["wait_s"]) <= 4.0):
+        raise CommandRejectedError("OUT_OF_RANGE", "wait_s must be in [0.0, 4.0] s.")
+    if "pelvis_z" in motion and not _finite_number(motion["pelvis_z"]):
+        raise CommandRejectedError("INVALID_SCHEMA", "pelvis_z must be finite.")
+    if "torso_rpy_deg" in motion and not _finite_vec(motion["torso_rpy_deg"], 3):
+        raise CommandRejectedError("INVALID_SCHEMA", "torso_rpy_deg must be a 3-element numeric list.")
+    if "base_move" in motion:
+        bm = motion["base_move"]
+        allowed_bm = {"target_xy", "xy", "turn_deg", "yaw_deg", "lin_vel", "ang_vel", "footsteps"}
+        if not isinstance(bm, dict) or not bm or (set(bm) - allowed_bm):
+            raise CommandRejectedError("INVALID_SCHEMA", "Invalid base_move block.")
+        for k in ("target_xy", "xy"):
+            if k in bm and not _finite_vec(bm[k], 2):
+                raise CommandRejectedError("INVALID_SCHEMA", f"base_move.{k} must be a 2-element numeric list.")
+        for k in ("turn_deg", "yaw_deg", "lin_vel", "ang_vel"):
+            if k in bm and not _finite_number(bm[k]):
+                raise CommandRejectedError("INVALID_SCHEMA", f"Invalid base_move.{k}.")
+        if "footsteps" in bm:
+            steps = bm["footsteps"]
+            if not isinstance(steps, list) or not steps:
+                raise CommandRejectedError("INVALID_SCHEMA", "base_move.footsteps must be non-empty.")
+            for step in steps:
+                if (
+                    not isinstance(step, dict)
+                    or (set(step) - {"side", "xy", "yaw_deg"})
+                    or not isinstance(step.get("side"), str)
+                    or not _finite_vec(step.get("xy"), 2)
+                    or ("yaw_deg" in step and not _finite_number(step["yaw_deg"]))
+                ):
+                    raise CommandRejectedError("INVALID_SCHEMA", "Invalid base_move.footsteps entry.")
+    if "hands" in motion:
+        hands = motion["hands"]
+        if not isinstance(hands, dict) or not hands or (set(hands) - {"left", "right"}):
+            raise CommandRejectedError("INVALID_SCHEMA", "Invalid or empty hands block.")
+        for side, hand in hands.items():
+            allowed_hand = {"frame", "waypoints", "home", "grip", "grip_at"}
+            if not isinstance(hand, dict) or not hand or (set(hand) - allowed_hand):
+                raise CommandRejectedError("INVALID_SCHEMA", f"Invalid hands.{side} block.")
+            if "home" in hand and type(hand["home"]) is not bool:
+                raise CommandRejectedError("INVALID_SCHEMA", f"hands.{side}.home must be a boolean.")
+            for k in ("frame", "grip", "grip_at"):
+                if k in hand and not isinstance(hand[k], str):
+                    raise CommandRejectedError("INVALID_SCHEMA", f"Invalid hands.{side}.{k}.")
+            if "grip_at" in hand and hand["grip_at"] not in ("start", "end"):
+                raise CommandRejectedError("INVALID_SCHEMA", f"Strict B2 hands.{side}.grip_at must be 'start' or 'end'.")
+            if "waypoints" in hand:
+                wps = hand["waypoints"]
+                if not isinstance(wps, list) or not 1 <= len(wps) <= 12:
+                    raise CommandRejectedError("INVALID_SCHEMA", f"hands.{side}.waypoints must have 1..12 items.")
+                for wp in wps:
+                    if not isinstance(wp, dict) or (set(wp) - {"pos", "t_frac", "duration_s", "orientation", "palm", "quat_wxyz"}):
+                        raise CommandRejectedError("INVALID_SCHEMA", f"Invalid hands.{side} waypoint fields.")
+                    if not _finite_vec(wp.get("pos"), 3):
+                        raise CommandRejectedError("INVALID_SCHEMA", "Strict B2 waypoint.pos must be numeric [x, y, z].")
+                    for k in ("t_frac", "duration_s"):
+                        if k in wp and not _finite_number(wp[k]):
+                            raise CommandRejectedError("INVALID_SCHEMA", f"Invalid waypoint.{k}.")
+                    if "quat_wxyz" in wp and not _finite_vec(wp["quat_wxyz"], 4):
+                        raise CommandRejectedError("INVALID_SCHEMA", "Invalid waypoint.quat_wxyz.")
+                    for k in ("orientation", "palm"):
+                        if k in wp:
+                            _validate_strict_orientation(wp[k])
+    if "ankles" in motion:
+        ankles = motion["ankles"]
+        if not isinstance(ankles, dict) or not ankles or (set(ankles) - {"left", "right"}):
+            raise CommandRejectedError("INVALID_SCHEMA", "Invalid or empty ankles block.")
+        for side, wps in ankles.items():
+            if not isinstance(wps, list) or not 1 <= len(wps) <= 12:
+                raise CommandRejectedError("INVALID_SCHEMA", f"ankles.{side} must have 1..12 items.")
+            for wp in wps:
+                if not isinstance(wp, dict) or (set(wp) - {"pos", "t_frac", "duration_s", "quat_wxyz", "rpy_deg"}):
+                    raise CommandRejectedError("INVALID_SCHEMA", f"Invalid ankles.{side} waypoint fields.")
+                if not _finite_vec(wp.get("pos"), 3):
+                    raise CommandRejectedError("INVALID_SCHEMA", "Ankle waypoint.pos must be numeric [x, y, z].")
+                for k in ("t_frac", "duration_s"):
+                    if k in wp and not _finite_number(wp[k]):
+                        raise CommandRejectedError("INVALID_SCHEMA", f"Invalid ankle waypoint.{k}.")
+                if "quat_wxyz" in wp and not _finite_vec(wp["quat_wxyz"], 4):
+                    raise CommandRejectedError("INVALID_SCHEMA", "Invalid ankle waypoint.quat_wxyz.")
+                if "rpy_deg" in wp and not _finite_vec(wp["rpy_deg"], 3):
+                    raise CommandRejectedError("INVALID_SCHEMA", "Invalid ankle waypoint.rpy_deg.")
+    # Enforce the exact same compiler/schema bounds as frozen HRD isolation._validate_sparse5
+    # (e.g. base_move distance <= 5 m, torso_rpy bounds, duration_s + wait_s <= 10 s, preset enums)
+    # BEFORE budget-exhausted handling so invalid commands are always rejected, never 'stopped'.
+    try:
+        parse_command(motion, waypoint_release=False)
+    except (ValueError, TypeError) as exc:
+        if isinstance(exc, CommandRejectedError):
+            raise
+        raise CommandRejectedError("INVALID_SCHEMA", f"Invalid strict B2 command: {exc}") from exc
+
+
 def _stationary(command, grip):
     if command.get("arm_mode", "auto") != "auto" or any(command.get(k) for k in ("base_move", "ankles", "recover")):
         return False
@@ -150,7 +315,7 @@ def _stationary(command, grip):
     return True
 
 
-def _body_command(command, capability):
+def _body_command(command, capability, *, yaw_limits_deg=YAW_LIMITS_DEG):
     """Validate active perception before compiling or changing any setpoint."""
     if not isinstance(command, dict):
         raise TypeError("Expected a command object")
@@ -190,7 +355,7 @@ def _body_command(command, capability):
         if "stabilize" in gaze and (capability == "target" or not isinstance(gaze["stabilize"], bool)):
             raise ValueError("Invalid or unavailable stabilization option")
     else:
-        limits = {"pitch_deg": PITCH_LIMITS_DEG, "yaw_deg": YAW_LIMITS_DEG}
+        limits = {"pitch_deg": PITCH_LIMITS_DEG, "yaw_deg": yaw_limits_deg}
         for key, value in gaze.items():
             if key not in limits or not _finite_number(value) or not limits[key][0] <= value <= limits[key][1]:
                 raise ValueError("Invalid gaze angle or field")
@@ -257,15 +422,22 @@ class WebSimSession:
         paused=True,
         legacy_dex3=False,
         neck_mode=None,
-        gaze_capability: str = "full",
+        gaze_capability: str | None = None,
         encoder_noise_std_rad: float = 0.0,
         pd_source="policy",
         effort_source="policy",
         allow_cross_robot=False,
         feedback_mode="b0",
+        governor_drift_feedback: bool | None = None,
+        neck_rotation_only: bool | None = None,
+        strict_b2_contract: bool = False,
+        sim_time_budget_s: float | None = None,
+        waypoint_release: bool | None = None,
     ):
         if world is not None and neck_mode is not None and world.neck_mode != neck_mode:
             raise ValueError("Requested neck mode differs from the composed world")
+        if gaze_capability is None:
+            gaze_capability = "stabilize" if strict_b2_contract else "full"
         self.world = world or compose_world(
             robot, hand_id, scene, seed or 0, closed_chain, legacy_dex3=legacy_dex3, neck_mode=neck_mode or "neutral_pd"
         )
@@ -316,8 +488,43 @@ class WebSimSession:
             self.robot != "unitree_g1_plus" or not self.has_neck or not self.policy or allow_cross_robot
         ):
             raise ValueError("B1/B2 require a native G1+ tracker and neck encoders")
+        if strict_b2_contract and feedback_mode != "b2":
+            raise ValueError("strict_b2_contract requires feedback_mode='b2'")
+        enable_drift_feedback = (
+            feedback_mode != "b2" if governor_drift_feedback is None else bool(governor_drift_feedback)
+        )
+        if strict_b2_contract and enable_drift_feedback:
+            raise ValueError("strict_b2_contract requires governor_drift_feedback=False")
+        use_neck_rotation_only = (
+            bool(strict_b2_contract) if neck_rotation_only is None else bool(neck_rotation_only)
+        )
+        if strict_b2_contract and not use_neck_rotation_only:
+            raise ValueError("strict_b2_contract requires neck_rotation_only=True")
+        if use_neck_rotation_only and feedback_mode == "b0":
+            raise ValueError("neck_rotation_only requires B1/B2 odometry")
+        if strict_b2_contract and self.gaze_capability == "full":
+            raise ValueError("strict_b2_contract forbids gaze_capability='full' (intermediate_observations)")
+        if strict_b2_contract and bool(waypoint_release):
+            raise ValueError("strict_b2_contract requires waypoint_release=False")
+        if strict_b2_contract and not (self.world.hand_id == "dex3_1" and not self.world.legacy_dex3):
+            raise ValueError("strict_b2_contract requires articulated dex3_1 hands for complete proprio_receipt")
         self.feedback_mode = feedback_mode
+        self.strict_b2_contract = bool(strict_b2_contract)
+        self.neck_rotation_only = use_neck_rotation_only
+        if sim_time_budget_s is None and self.strict_b2_contract:
+            self.sim_time_budget_s: float | None = 600.0
+        elif sim_time_budget_s is None:
+            self.sim_time_budget_s = None
+        else:
+            if not _finite_number(sim_time_budget_s) or float(sim_time_budget_s) <= 0:
+                raise ValueError("Expected finite positive sim_time_budget_s")
+            self.sim_time_budget_s = float(sim_time_budget_s)
+        self._budget_max_seq: int | None = (
+            None if self.sim_time_budget_s is None else round(self.sim_time_budget_s / DT) + 25
+        )
+        self._yaw_limits_deg = (-110.0, 110.0) if self.strict_b2_contract else YAW_LIMITS_DEG
         self.odometry = G1Odometry(self.model, self.bids, prefix=self._prefix) if feedback_mode != "b0" else None
+        self._measurement_refs = bool(self.odometry is not None and not self.strict_b2_contract)
         self._camera_mount = G1_PLUS_CAMERA
         if self.odometry is not None:
             # Fixed head calibration, never the live camera transform. Some
@@ -335,11 +542,16 @@ class WebSimSession:
                     and np.allclose(rot, G1_PLUS_CAMERA.rot, atol=1e-14, rtol=0)):
                 self._camera_mount = CameraMount(eye.pos.copy(), rot)
         low, high = np.degrees(self.model.joint(self._prefix + "waist_pitch_joint").range)
+        allow_waypoint_release = (
+            bool(self.odometry is not None and self.world.hand_id != "none" and not self.strict_b2_contract)
+            if waypoint_release is None
+            else bool(waypoint_release)
+        )
         self.compiler = OnlineSparse5Compiler(
             waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high))),
             g1_plus_motion=feedback_mode == "b2",
             enable_com_balance=feedback_mode == "b2",
-            waypoint_release=self.odometry is not None and self.world.hand_id != "none",
+            waypoint_release=allow_waypoint_release,
         )
         self.grip_modes = () if self.world.hand_id == "none" else ("open", "closed", "power", "pinch")
         self.governor = AgentCommandGovernor(
@@ -351,6 +563,7 @@ class WebSimSession:
                 arm_reach_m=0.72 * self.spec.morphology.height_m / 1.29,
                 max_lin_vel_mps=2.5,
                 max_ang_vel_radps=8.0,
+                enable_drift_feedback=enable_drift_feedback,
             )
         )
         # Use the same virtual grasp centers as the G1 B1 command set. No added mass.
@@ -382,6 +595,18 @@ class WebSimSession:
         self._thread.start()
 
     @property
+    def runtime_meta(self):
+        """Truthful live runtime certification metadata; never edited post-hoc."""
+        return {
+            "obs_audit_mode": self.feedback_mode.upper(),
+            "governor_drift_feedback": bool(self.governor.cfg.enable_drift_feedback),
+            "neck_world_stabilize": bool(
+                self.gaze_capability in ("stabilize", "full") and not self.neck_rotation_only
+            ),
+            "privileged_receipt_fields_stripped": bool(self.feedback_mode in ("b1", "b2")),
+        }
+
+    @property
     def agent_prompt_options(self):
         timing = (
             "Physics pauses between calls."
@@ -409,7 +634,10 @@ class WebSimSession:
                 if self.has_neck else HEAD_TILT_DEG
             ),
             gaze_capability=self.gaze_capability,
-            measurement_refs=self.odometry is not None,
+            measurement_refs=self._measurement_refs,
+            waypoint_release=self.compiler.waypoint_release,
+            yaw_limits_deg=self._yaw_limits_deg,
+            strict_b2_contract=self.strict_b2_contract,
             pitch_bounds_deg=self.compiler.waist_pitch_bounds_deg,
             pelvis_bounds_m=pelvis_z_bounds(self.spec.morphology.height_m),
             timing=(
@@ -425,8 +653,8 @@ class WebSimSession:
         return now if now - due > self.model.opt.timestep else due
 
     def _budget_exhausted(self):
-        """A mounted benchmark may have a finite episode clock. Web scenes do not."""
-        return False
+        """Enforce finite episode physics budget when configured (default 600 s in strict B2)."""
+        return self._budget_max_seq is not None and self._seq >= self._budget_max_seq
 
     def _owner(self):
         deadline = time.monotonic() + DT
@@ -538,7 +766,12 @@ class WebSimSession:
         return torso.xpos, torso.xmat.reshape(3, 3)
 
     def _gaze_target(self, point, *, first):
-        """Reproject a stationary point into the current torso frame."""
+        """Reproject a stationary point into the current torso frame, or latch rotation-only ray."""
+        if self.neck_rotation_only and self.odometry is not None:
+            rot = self.odometry.body_rotation(self.bids[1])
+            if first:
+                self._ray = point - (self._control_pose[1, :3] + rot @ PITCH_ORIGIN)
+            return PITCH_ORIGIN + rot.T @ self._ray
         pos, rot = self._torso()
         return rot.T @ (point - pos)
 
@@ -585,6 +818,7 @@ class WebSimSession:
         self._grip_change = dict.fromkeys(SIDES, 0)
         self._anchor = None
         self._continue_posture = False
+        self._ray = np.zeros(3)
         self._seq = 0
         if self.policy:
             self.policy.reset()
@@ -600,6 +834,8 @@ class WebSimSession:
             self._tick(self._hold(), settle=True)
         self.sparse5_ref = self._control_pose.astype(np.float32)
         self.governor.reset(self.sparse5_ref, now_s=self.data.time)
+        self._initial_qpos = self.data.qpos.copy()
+        self._initial_qvel = self.data.qvel.copy()
         start = self._start()
         if self.feedback_mode == "b2":
             self._anchor_judge(start.obs_frame, self._judge_frame())
@@ -802,10 +1038,13 @@ class WebSimSession:
                 raise CommandRejectedError("INVALID_DEPTH", "No surface near this pixel. Choose another point.")
             return point["pos_O"]
 
-        return resolve_measured_waypoints(
+        numeric, points = resolve_measured_waypoints(
             command, exposure.points if current else {}, observation_id=observation_id,
             measure=measure if current else None,
         )
+        if not self._measurement_refs and points:
+            raise CommandRejectedError("INVALID_SCHEMA", "Use numeric coordinates from the last observation.")
+        return numeric, points
 
     def _check_points(self, exposure, points):
         """Veto a vanished surface after a live wait using only the head depth camera.
@@ -848,7 +1087,7 @@ class WebSimSession:
         start = self._start(frame)
         if self.feedback_mode == "b2" and self.dex3_pocket:
             start.open_hands = tuple(side for side in SIDES if self.grip[side] == "open")
-        body = _body_command(command, self.gaze_capability)
+        body = _body_command(command, self.gaze_capability, yaw_limits_deg=self._yaw_limits_deg)
         gaze = command.get("gaze", {})
         target_w = None
         if "target_O" in gaze:
@@ -867,6 +1106,13 @@ class WebSimSession:
             body = Sparse5Command(duration_s=duration)
         elif gaze and BODY_FIELDS.isdisjoint(body):
             body.setdefault("duration_s", 0.6)
+        elif self.strict_b2_contract:
+            if not (BODY_FIELDS & set(body)):
+                raise CommandRejectedError("INVALID_SCHEMA", "Provide a body action or gaze command.")
+            if "duration_s" in body:
+                dur = body["duration_s"]
+                if not _finite_number(dur) or not 0.4 <= float(dur) <= 8.0:
+                    raise CommandRejectedError("OUT_OF_RANGE", "Body duration_s must be in [0.4, 8.0] s.")
         if self._continue_posture and _stationary(command, self.grip):
             # Repeated bending must not turn tracking error into a new stance
             # or hand target. Keep the observation frame and gaze target live.
@@ -914,6 +1160,8 @@ class WebSimSession:
         def preview():
             t = time.perf_counter()
             try:
+                if self.strict_b2_contract:
+                    _validate_strict_b2_command(command_dict, self.gaze_capability)
                 body, _ = self._resolve(command_dict, observation_id)
                 _, traj, _ = self._compile(body, observation_id, agent=observation_id is not None)
             except (ValueError, TypeError, KeyError, OverflowError) as exc:
@@ -956,11 +1204,17 @@ class WebSimSession:
             # collision or drift measurements to the agent in the public arms.
             keys = (
                 "status", "stop_reason", "steps_executed", "planned_steps", "duration_s", "sim_time_s",
-                "fell", "idle_ticks", "observation", "intermediate_observations",
+                "fell", "observation", "intermediate_observations",
             )
+            if not self.strict_b2_contract:
+                keys = (*keys, "idle_ticks")
             public = {k: result[k] for k in keys if k in result}
             obs = public.get("observation")
             if obs is not None:
+                if self._budget_max_seq is not None:
+                    for bkey in ("sim_time_budget_s", "sim_time_remaining_s", "steps_remaining"):
+                        if bkey in obs:
+                            public[bkey] = obs[bkey]
                 public["proprio_receipt"] = {
                     "grip": {side: obs["hands"][side]["grip"] for side in SIDES},
                     "neck_pitch_deg": obs["neck_state"]["pitch_deg"],
@@ -990,6 +1244,8 @@ class WebSimSession:
         try:
             if self.fell:
                 raise CommandRejectedError("FELL", "Reset before executing another command.")
+            if self.strict_b2_contract:
+                _validate_strict_b2_command(command, self.gaze_capability)
             if self._budget_exhausted():
                 result = dict(self._metrics(start_tick), status="stopped", steps_executed=0,
                               duration_s=0.0, stop_reason="step_budget_exhausted")
@@ -1323,8 +1579,17 @@ class WebSimSession:
         camera = {"width": 480, "height": 360, "fovy_deg": fovy, "coord_range": [0, 1000]}
         if self.odometry is None:
             camera["intrinsics"] = camera_intrinsics(480, 360, fovy)
+        budget = {}
+        if self._budget_max_seq is not None:
+            steps_left = max(0, self._budget_max_seq - self._seq)
+            budget = {
+                "sim_time_budget_s": self.sim_time_budget_s,
+                "sim_time_remaining_s": round(steps_left * DT, 4),
+                "steps_remaining": steps_left,
+            }
         return {
             **proprioception,
+            **budget,
             "observation_id": oid,
             "task_prompt": self.task_prompt,
             "sim_time_s": self.data.time,
@@ -1365,7 +1630,7 @@ class WebSimSession:
                 "points": perceive_points_in_O(depth, values, **params),
                 "rgb": render_marked_rgb(rgb, values),
             }
-            if self.odometry is not None:
+            if self._measurement_refs:
                 for point in result["points"]:
                     if point["valid"]:
                         key = f"{oid}/p{len(exposure.points) + 1}"

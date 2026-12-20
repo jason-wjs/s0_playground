@@ -335,9 +335,20 @@ class _Run:
         self.gaze_capability = getattr(session, "gaze_capability", "locked")
         options = session.agent_prompt_options
         self.measurement_refs = options.get("measurement_refs", False)
-        self.grip_modes = options.get("grip_modes") if self.measurement_refs else None
+        self.strict_b2_contract = options.get("strict_b2_contract", False)
+        self.waypoint_release = options.get("waypoint_release")
+        self.yaw_limits_deg = options.get("yaw_limits_deg")
+        self.grip_modes = (
+            options.get("grip_modes") if (self.measurement_refs or self.strict_b2_contract) else None
+        )
+        self.gaze_only_duration = True if self.strict_b2_contract else None
         self.tools = tools_for_gaze(
-            self.gaze_capability, measurement_refs=self.measurement_refs, grip_modes=self.grip_modes
+            self.gaze_capability,
+            measurement_refs=self.measurement_refs,
+            grip_modes=self.grip_modes,
+            waypoint_release=self.waypoint_release,
+            yaw_limits_deg=self.yaw_limits_deg,
+            gaze_only_duration=self.gaze_only_duration,
         )
         self.model = model
         self.events = events
@@ -542,6 +553,14 @@ class _CliDriver(AgentDriver):
             mcp["args"].extend(["--gaze-capability", run.gaze_capability])
         if run.measurement_refs:
             mcp["args"].append("--measurement-refs")
+        if run.waypoint_release is True:
+            mcp["args"].append("--waypoint-release")
+        elif run.waypoint_release is False:
+            mcp["args"].append("--no-waypoint-release")
+        if run.yaw_limits_deg is not None:
+            mcp["args"].extend(["--yaw-limits", str(run.yaw_limits_deg[0]), str(run.yaw_limits_deg[1])])
+        if run.gaze_only_duration:
+            mcp["args"].append("--gaze-only-duration")
         if run.grip_modes is not None:
             mcp["args"].extend(["--grip-modes", *run.grip_modes])
         with tempfile.TemporaryDirectory(prefix=f"s0_{self.driver_id}_") as tmp:
