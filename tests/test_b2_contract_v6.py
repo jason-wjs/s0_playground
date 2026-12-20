@@ -828,6 +828,52 @@ def test_v6_pure_grip_smooth_speed_limits_observe_at_and_ow_consistency():
         assert traj_500.notes["pure_grip_smooth"] is True
         assert len(traj_500.sparse5_pos_W) == 500
 
+        # V6.2: Pure closing grips (power/closed/pinch/lateral) and mixed open+close MUST NOT
+        # trigger pure-release smoothing (preserve legacy grasp-close anchor behavior), while
+        # single-hand and dual-hand pure open MUST smooth!
+        for non_release_hands in (
+            {"right": {"grip": "power", "grip_at": "start"}},
+            {"right": {"grip": "closed", "grip_at": "start"}},
+            {"right": {"grip": "pinch", "grip_at": "start"}},
+            {"right": {"grip": "lateral", "grip_at": "start"}},
+            {"left": {"grip": "open", "grip_at": "start"}, "right": {"grip": "power", "grip_at": "start"}},
+        ):
+            _, traj_nr, _ = s._call(
+                lambda h=non_release_hands: s._compile(
+                    {"duration_s": 0.5, "wait_s": 0.2, "hands": h},
+                    oid1,
+                    agent=True,
+                )
+            )
+            assert not traj_nr.notes.get("pure_grip_smooth"), (non_release_hands, traj_nr.notes)
+            # Also verify bit-exact trajectory equality vs release_mode="legacy" on pure-close!
+            def _compile_as_legacy(h=non_release_hands):
+                old_mode = s.release_mode
+                s.release_mode = "legacy"
+                try:
+                    return s._compile({"duration_s": 0.5, "wait_s": 0.2, "hands": h}, oid1, agent=True)[1]
+                finally:
+                    s.release_mode = old_mode
+            traj_leg = s._call(_compile_as_legacy)
+            np.testing.assert_array_equal(traj_nr.sparse5_pos_W, traj_leg.sparse5_pos_W)
+            np.testing.assert_array_equal(traj_nr.sparse5_quat_W, traj_leg.sparse5_quat_W)
+
+        _, traj_both_open, _ = s._call(
+            lambda: s._compile(
+                {
+                    "duration_s": 1.6,
+                    "wait_s": 0.2,
+                    "hands": {
+                        "right": {"grip": "open", "grip_at": "start"},
+                        "left": {"grip": "open", "grip_at": "start"},
+                    },
+                },
+                oid1,
+                agent=True,
+            )
+        )
+        assert traj_both_open.notes.get("pure_grip_smooth") is True
+
         # 2. Exact motion sampling for duration_s=0.42999 & 0.47 with grip_at="end" and wait_s=0.2, plus O/W match!
         for dur in (0.42999, 0.47):
             cmd_end = {

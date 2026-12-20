@@ -349,6 +349,18 @@ def _is_pure_grip_command(body, *, waypoint_release: bool = False) -> bool:
     )
 
 
+def _is_pure_release_command(body, *, waypoint_release: bool = False) -> bool:
+    """True iff a pure in-place grip command only opens commanded hand(s).
+
+    Excludes pure closing commands (power/closed/pinch/lateral) and mixed open+close
+    commands so grasp closures retain exact legacy wrist-anchor behavior.
+    """
+    if not _is_pure_grip_command(body, waypoint_release=waypoint_release):
+        return False
+    cmd = parse_command(body, waypoint_release=waypoint_release)
+    return all(hand.grip == "open" for hand in cmd.hands.values())
+
+
 def _stationary(command, grip):
     if command.get("arm_mode", "auto") != "auto" or any(command.get(k) for k in ("base_move", "ankles", "recover")):
         return False
@@ -1356,7 +1368,7 @@ class WebSimSession:
             and self.feedback_mode == "b2"
             and traj.notes["motion_duration_s"] > 0
             and self.governor._last_safe_frame is not None
-            and _is_pure_grip_command(body, waypoint_release=self.compiler.waypoint_release)
+            and _is_pure_release_command(body, waypoint_release=self.compiler.waypoint_release)
         ):
             traj = self._smooth_pure_grip_trajectory(traj, body, start)
         if self.feedback_mode == "b2":
