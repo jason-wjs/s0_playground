@@ -72,12 +72,21 @@ def rot_z_2d(yaw: np.ndarray | float, xy: np.ndarray) -> np.ndarray:
 
 
 def quat_rotate_vec(q_wxyz: np.ndarray, v: np.ndarray) -> np.ndarray:
-    """Rotate 3D vector(s) v by unit quaternion(s) q_wxyz."""
-    q = quat_normalize_wxyz(q_wxyz)
-    w = q[..., 0:1]
-    u = q[..., 1:4]
-    t = 2.0 * np.cross(u, v)
-    return v + w * t + np.cross(u, t)
+    """Rotate 3D vectors by scalar-first quaternions, broadcasting leading dimensions."""
+    w, x, y, z = np.moveaxis(quat_normalize_wxyz(q_wxyz), -1, 0)
+    a, b, c = np.moveaxis(np.asarray(v), -1, 0)
+    # Expand both cross products to avoid the general np.cross overhead on short DSL paths.
+    tx = 2.0 * (y * c - z * b)
+    ty = 2.0 * (z * a - x * c)
+    tz = 2.0 * (x * b - y * a)
+    return np.stack(
+        [
+            a + w * tx + (y * tz - z * ty),
+            b + w * ty + (z * tx - x * tz),
+            c + w * tz + (x * ty - y * tx),
+        ],
+        axis=-1,
+    )
 
 
 def min_jerk(tau: np.ndarray) -> np.ndarray:

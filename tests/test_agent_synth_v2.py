@@ -67,6 +67,17 @@ def test_dsl_zero_roto_mink_imports() -> None:
     assert res.returncode == 0, f"stderr:\n{res.stderr}"
 
 
+@pytest.mark.parametrize("q_shape,v_shape", [((), ()), ((9,), ()), ((), (9,)), ((2, 1), (7,))])
+def test_quat_rotate_vec_preserves_cross_product_result(q_shape, v_shape):
+    rng = np.random.default_rng(18)
+    raw = rng.normal(size=(*q_shape, 4))
+    v = rng.normal(size=(*v_shape, 6)).astype(np.float32)[..., ::2]
+    q = raw / np.linalg.norm(raw, axis=-1, keepdims=True)
+    t = 2.0 * np.cross(q[..., 1:], v)
+    expected = v + q[..., :1] * t + np.cross(q[..., 1:], t)
+    np.testing.assert_array_equal(quat_rotate_vec(raw, v), expected, strict=True)
+
+
 @pytest.mark.parametrize("robot", ROBOTS)
 def test_morphology_profile_matches_s0_registry(robot: str) -> None:
     spec = get_robot_spec(robot)
