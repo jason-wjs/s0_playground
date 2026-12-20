@@ -1023,11 +1023,10 @@ def test_palm_feedback_is_bounded_phase_gated_and_freezes_on_idle(session):
         np.testing.assert_allclose(p.palm_rot_corr, frozen_rot, atol=1e-9)
         # During a fast walk, base speed phase gate suppresses palm feedback.
         p.reset()
-        moving = shifted.copy()
-        moving[:, 0, 0] += np.linspace(0.0, 0.10, 11)  # 0.5 m/s > 0.36 m/s
         p.begin({"base_move": {"target_xy": [0.6, 0.0]}, **cmd})
-        p.condition(moving, joints, attitude, idle=False)
-        for _ in range(10):
+        for step_i in range(11):
+            moving = shifted.copy()
+            moving[:, 0, 0] += 0.01 * step_i + np.linspace(0.0, 0.10, 11)  # 0.5 m/s > 0.30 m/s
             p.condition(moving, joints, attitude, idle=False)
         np.testing.assert_allclose(p.palm_corr, 0.0, atol=1e-9)
         np.testing.assert_allclose(p.palm_rot_corr, 0.0, atol=1e-9)

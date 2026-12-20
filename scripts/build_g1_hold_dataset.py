@@ -40,7 +40,8 @@ FAMILIES = ("standing", "reach", "lean", "crouch", "pull", "walk_turn", "resume"
 TARGETED_FAMILIES = ("cross_midline", "floor_crouch_roll", "crouch_resume_fast", "long_sidestep")
 PRECISION_FAMILIES = ("walk_stop_precise", "articulated_pull_push", "high_reach_lean", "bimanual_carry_place")
 FLOW_FAMILIES = ("carry_lateral", "stop_restart", "rise_step_back", "turn_carry")
-PLANTED_FAMILIES = ("low_reach_hold", "bimanual_crouch_hold")
+PLANTED_FAMILIES = ("low_reach_hold", "bimanual_crouch_hold", "high_reach_hold", "decoupled_crouch_hold")
+MANIP_FAMILIES = ("low_reach_hold", "high_reach_hold", "decoupled_crouch_hold", "walk_stop_reach_manip")
 FAMILY_SETS = {
     "v5": FAMILIES,
     "v6_targeted": TARGETED_FAMILIES,
@@ -50,6 +51,7 @@ FAMILY_SETS = {
     "v8_g1plus_flow": FLOW_FAMILIES,
     "v9_g1plus_depth": ("low_reach_hold",),
     "v10_g1plus_bimanual": ("bimanual_crouch_hold",),
+    "v14_g1plus_manip": MANIP_FAMILIES,
 }
 SEED_BASES = {
     "v5": 1 << 40,
@@ -59,6 +61,7 @@ SEED_BASES = {
     "v8_g1plus_flow": 1 << 44,
     "v9_g1plus_depth": 1 << 46,
     "v10_g1plus_bimanual": 1 << 47,
+    "v14_g1plus_manip": 1 << 48,
 }
 
 
@@ -301,6 +304,73 @@ def _sample_targeted(family, rng, side, sign):
         angle = np.deg2rad(deg)
         return {"normal": [0, -sign, 0], "fingers": [np.cos(angle), 0, -np.sin(angle)]}
 
+    if family == "high_reach_hold":
+        # High shelf reach with upright or lightly pitched torso, single or bimanual, plus optional recovery.
+        both = rng.random() < .35
+        x, y, h = u(.31, .43), u(.14, .24), u(.98, 1.14)
+        hands = {side: reach(x, sign * y, h)}
+        if both:
+            hands[other] = reach(x + u(-.02, .02), -sign * y, h + u(-.02, .02))
+        else:
+            hands[other] = {"home": True}
+        commands = [{
+            "duration_s": u(1.2, 1.8), "wait_s": u(.4, 1.1),
+            "pelvis_z": u(.75, .79), "torso_rpy_deg": [0, u(1, 14), u(-4, 4)],
+            "hands": hands,
+        }]
+        if rng.random() < .45:
+            commands.append({"duration_s": u(1.1, 1.6), "pelvis_z": .76,
+                             "torso_rpy_deg": [0, u(1, 5), 0], "recover": True})
+        return commands
+
+    if family == "decoupled_crouch_hold":
+        # SuperSONIC-inspired upper/lower decoupling: keep palm(s) fixed in O while lowering and raising the pelvis.
+        both = rng.random() < .55
+        x, y, h = u(.30, .39), u(.16, .24), u(.66, .82)
+        hands = {side: reach(x, sign * y, h)}
+        if both:
+            hands[other] = reach(x, -sign * y, h)
+        else:
+            hands[other] = {"home": True}
+        z_low = u(.57, .64)
+        p_low = u(18., 27.)
+        return [
+            {"duration_s": u(1.0, 1.4), "wait_s": u(.2, .4), "pelvis_z": .76, "torso_rpy_deg": [0, u(4, 10), 0], "hands": deepcopy(hands)},
+            {"duration_s": u(1.3, 1.8), "wait_s": u(.35, .8), "pelvis_z": z_low, "torso_rpy_deg": [0, p_low, 0], "hands": deepcopy(hands)},
+            {"duration_s": u(1.2, 1.7), "wait_s": u(.35, .8), "pelvis_z": .76, "torso_rpy_deg": [0, u(3, 8), 0], "hands": deepcopy(hands)},
+        ]
+
+    if family == "walk_stop_reach_manip":
+        # Walk/turn/sidestep -> stop -> accurate low, desk, or high O-frame reach + hold.
+        kind = int(rng.integers(0, 3))
+        if kind == 0:
+            move = {"target_xy": [u(.35, .75), u(-.12, .12)], "turn_deg": u(-35, 35)}
+            dur = u(1.8, 2.5)
+        elif kind == 1:
+            move = {"target_xy": [0., sign * u(.32, .65)], "turn_deg": 0.}
+            dur = u(2.0, 2.8)
+        else:
+            move = {"target_xy": [0., 0.], "turn_deg": sign * u(50, 120)}
+            dur = u(2.2, 3.2)
+        level = int(rng.integers(0, 3))
+        if level == 0:
+            pz, pitch = u(.555, .615), u(23, 29)
+            hx, hy, hz = u(.24, .30), sign * u(.17, .25), u(.39, .51)
+            ori = pitched(u(40, 62))
+        elif level == 1:
+            pz, pitch = .75, u(5, 14)
+            hx, hy, hz = u(.31, .41), sign * u(.15, .24), u(.76, .92)
+            ori = "inward"
+        else:
+            pz, pitch = .77, u(2, 10)
+            hx, hy, hz = u(.31, .40), sign * u(.15, .24), u(1.00, 1.13)
+            ori = "inward"
+        return [
+            {"duration_s": dur, "wait_s": u(.25, .45), "pelvis_z": .76, "torso_rpy_deg": [0, 3, 0], "base_move": move},
+            {"duration_s": u(1.3, 1.7), "wait_s": u(.5, .9), "pelvis_z": pz, "torso_rpy_deg": [0, pitch, 0],
+             "hands": {side: reach(hx, hy, hz, ori)}},
+        ]
+
     if family == "bimanual_crouch_hold":
         # Reach at table height while lowering the hips. Keep both palms in
         # the command frame, with independent fore-aft and height offsets.
@@ -533,7 +603,7 @@ def sample_commands(family, rng):
     side = rng.choice(["left", "right"]).item()
     sign = 1 if side == "left" else -1
 
-    if family in TARGETED_FAMILIES + PRECISION_FAMILIES + FLOW_FAMILIES + PLANTED_FAMILIES:
+    if family in TARGETED_FAMILIES + PRECISION_FAMILIES + FLOW_FAMILIES + PLANTED_FAMILIES + MANIP_FAMILIES:
         return _sample_targeted(family, rng, side, sign)
 
     def hand(x, y, z, s=side, ori=None, frame="O"):
@@ -814,6 +884,73 @@ def _solve_tasks(task, mirrored, crouch_blend, robot, *, family=None):
     w_crouch[24:36] = [8, 8, 16, 6, 6, 4] * 2
     w_crouch[36:] = [2.2, 2.2, 0]
     planted = family in PLANTED_FAMILIES
+    if family == "high_reach_hold":
+        # High shelf reach with upright or lightly pitched torso, single or bimanual, plus optional recovery.
+        both = rng.random() < .35
+        x, y, h = u(.31, .43), u(.14, .24), u(.98, 1.14)
+        hands = {side: reach(x, sign * y, h)}
+        if both:
+            hands[other] = reach(x + u(-.02, .02), -sign * y, h + u(-.02, .02))
+        else:
+            hands[other] = {"home": True}
+        commands = [{
+            "duration_s": u(1.2, 1.8), "wait_s": u(.4, 1.1),
+            "pelvis_z": u(.75, .79), "torso_rpy_deg": [0, u(1, 14), u(-4, 4)],
+            "hands": hands,
+        }]
+        if rng.random() < .45:
+            commands.append({"duration_s": u(1.1, 1.6), "pelvis_z": .76,
+                             "torso_rpy_deg": [0, u(1, 5), 0], "recover": True})
+        return commands
+
+    if family == "decoupled_crouch_hold":
+        # SuperSONIC-inspired upper/lower decoupling: keep palm(s) fixed in O while lowering and raising the pelvis.
+        both = rng.random() < .55
+        x, y, h = u(.30, .39), u(.16, .24), u(.66, .82)
+        hands = {side: reach(x, sign * y, h)}
+        if both:
+            hands[other] = reach(x, -sign * y, h)
+        else:
+            hands[other] = {"home": True}
+        z_low = u(.57, .64)
+        p_low = u(18., 27.)
+        return [
+            {"duration_s": u(1.0, 1.4), "wait_s": u(.2, .4), "pelvis_z": .76, "torso_rpy_deg": [0, u(4, 10), 0], "hands": deepcopy(hands)},
+            {"duration_s": u(1.3, 1.8), "wait_s": u(.35, .8), "pelvis_z": z_low, "torso_rpy_deg": [0, p_low, 0], "hands": deepcopy(hands)},
+            {"duration_s": u(1.2, 1.7), "wait_s": u(.35, .8), "pelvis_z": .76, "torso_rpy_deg": [0, u(3, 8), 0], "hands": deepcopy(hands)},
+        ]
+
+    if family == "walk_stop_reach_manip":
+        # Walk/turn/sidestep -> stop -> accurate low, desk, or high O-frame reach + hold.
+        kind = int(rng.integers(0, 3))
+        if kind == 0:
+            move = {"target_xy": [u(.35, .75), u(-.12, .12)], "turn_deg": u(-35, 35)}
+            dur = u(1.8, 2.5)
+        elif kind == 1:
+            move = {"target_xy": [0., sign * u(.32, .65)], "turn_deg": 0.}
+            dur = u(2.0, 2.8)
+        else:
+            move = {"target_xy": [0., 0.], "turn_deg": sign * u(50, 120)}
+            dur = u(2.2, 3.2)
+        level = int(rng.integers(0, 3))
+        if level == 0:
+            pz, pitch = u(.555, .615), u(23, 29)
+            hx, hy, hz = u(.24, .30), sign * u(.17, .25), u(.39, .51)
+            ori = pitched(u(40, 62))
+        elif level == 1:
+            pz, pitch = .75, u(5, 14)
+            hx, hy, hz = u(.31, .41), sign * u(.15, .24), u(.76, .92)
+            ori = "inward"
+        else:
+            pz, pitch = .77, u(2, 10)
+            hx, hy, hz = u(.31, .40), sign * u(.15, .24), u(1.00, 1.13)
+            ori = "inward"
+        return [
+            {"duration_s": dur, "wait_s": u(.25, .45), "pelvis_z": .76, "torso_rpy_deg": [0, 3, 0], "base_move": move},
+            {"duration_s": u(1.3, 1.7), "wait_s": u(.5, .9), "pelvis_z": pz, "torso_rpy_deg": [0, pitch, 0],
+             "hands": {side: reach(hx, hy, hz, ori)}},
+        ]
+
     if family == "bimanual_crouch_hold":
         # A height-only fit can put the pelvis well behind the requested
         # position when both elbows fold. Constrain XY even above 70 cm.
@@ -821,10 +958,16 @@ def _solve_tasks(task, mirrored, crouch_blend, robot, *, family=None):
             weights[:3] = [6., 6., 14.]
             weights[12:24] = [8., 8., 8., 1.5, 1.5, 1.5] * 2
             weights[36:] = [1.5, 1.5, 0.]
-    elif family == "low_reach_hold":
+    elif family in ("low_reach_hold", "decoupled_crouch_hold"):
         # Limit hip drift during a stationary reach while preserving the
         # requested depth. Keep the original contact and residual filters.
         w_crouch[:3] = [2., 2., 7.]
+        if family == "decoupled_crouch_hold":
+            for weights in (w_stand, w_crouch):
+                weights[12:24] = [7., 7., 7., 2.5, 2.5, 2.5] * 2
+    elif family == "high_reach_hold":
+        w_stand[:3] = [3., 3., 8.]
+        w_stand[12:24] = [7., 7., 7., 3.0, 3.0, 3.0] * 2
     damping = np.eye(nv) * 0.03**2
     wrist_j_idx = [i for i, n in enumerate(spec.joint_names) if "wrist" in n]
     posture_w = np.zeros(nv)

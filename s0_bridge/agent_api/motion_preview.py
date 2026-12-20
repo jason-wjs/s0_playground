@@ -472,7 +472,7 @@ class G1PlusPreview:
                 ])
                 if self.move:
                     base_speed = float(np.linalg.norm(window[-1, 0, :2] - window[0, 0, :2])) / .20
-                    u_b = float(np.clip((.36 - base_speed) / .28, 0., 1.))
+                    u_b = float(np.clip((.30 - base_speed) / .22, 0., 1.))
                     g_base = u_b * u_b * (3. - 2. * u_b)
                 else:
                     g_base = 1.
