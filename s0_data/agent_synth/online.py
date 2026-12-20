@@ -1983,6 +1983,7 @@ def _synthesize_motion_pass(
     enable_com_balance: bool = False,
     g1_plus_motion: bool = False,
     g1_plus_flow: bool = False,
+    g1_plus_flow_stance: bool = False,
     advance_crouch: bool = False,
 ) -> tuple[
     np.ndarray,  # s5_pos_O (N, 6, 3)
@@ -2133,7 +2134,7 @@ def _synthesize_motion_pass(
         pel_pos[:, :2] = start.sparse5_pos_O[0, :2][None, :]
         pel_pos[:, 2] = z_start + s_u * (z_target - z_start)
         pel_pos[0] = start.sparse5_pos_O[0]
-        flow_stance = g1_plus_flow and cmd.base_move is None and cmd.ankles is None
+        flow_stance = (g1_plus_flow or g1_plus_flow_stance) and cmd.base_move is None and cmd.ankles is None
         if cmd.pelvis_z is not None or cmd.torso_rpy_deg is not None or (flow_stance and recover):
             pelvis_goal = nom.quat[0]
             if (
@@ -2594,6 +2595,7 @@ def compile_command(
     g1_plus_motion: bool = False,
     waypoint_release: bool = False,
     g1_plus_flow: bool = False,
+    g1_plus_flow_stance: bool = False,
 ) -> CompiledTrajectory:
     """Compile a high-level ``Sparse5Command`` from live ``OnlineStartState`` into a 50 Hz trajectory."""
     t_start = time.perf_counter()
@@ -2616,6 +2618,7 @@ def compile_command(
     nom = start.nominal_pose
     g1_plus_motion = g1_plus_motion and prof.name == "unitree_g1_plus"
     g1_plus_flow = bool(g1_plus_flow) and prof.name in ("unitree_g1", "unitree_g1_plus")
+    g1_plus_flow_stance = bool(g1_plus_flow_stance) and prof.name in ("unitree_g1", "unitree_g1_plus")
 
     # Reuse home interpolation, speed checks and duration estimation for implicit recovery.
     if cmd.recover or cmd.arm_mode == "recover":
@@ -2929,6 +2932,7 @@ def compile_command(
             enable_com_balance=enable_com_balance,
             g1_plus_motion=g1_plus_motion,
             g1_plus_flow=g1_plus_flow,
+            g1_plus_flow_stance=g1_plus_flow_stance,
             advance_crouch=advance_crouch,
             stretch_explicit_durations=stretch_explicit_durations,
         )
@@ -3159,6 +3163,7 @@ class OnlineSparse5Compiler:
     g1_plus_motion: bool = False
     waypoint_release: bool = False
     g1_plus_flow: bool = False
+    g1_plus_flow_stance: bool = False
 
     def compile(
         self,
@@ -3190,6 +3195,7 @@ class OnlineSparse5Compiler:
             enable_com_balance=self.enable_com_balance,
             g1_plus_motion=self.g1_plus_motion,
             g1_plus_flow=self.g1_plus_flow,
+            g1_plus_flow_stance=self.g1_plus_flow_stance,
             waypoint_release=self.waypoint_release,
         )
 

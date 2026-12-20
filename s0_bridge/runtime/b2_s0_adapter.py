@@ -32,7 +32,8 @@ import numpy as np
 
 ADAPTER_ID = "g1plus_b2_s0_adapter_v1"
 ENV_ADAPTER_SPEC = "HRD_B2_S0_ADAPTER_SPEC"
-REFERENCE_MODES = ("baseline", "flow", "flow_odom", "flow_palm")
+REFERENCE_MODES = ("baseline", "flow", "flow_odom", "flow_palm", "flow_palm_v2")
+FLOW_COMPILER_DEFAULT_MODES = ("flow", "flow_odom", "flow_palm")
 
 
 @dataclass(frozen=True)
@@ -179,7 +180,7 @@ class B2S0AdapterConfig:
         if self.g1_plus_flow is not None and type(self.g1_plus_flow) is not bool:
             raise ValueError("g1_plus_flow must be a bool or None")
         if self.g1_plus_flow is None:
-            object.__setattr__(self, "g1_plus_flow", self.reference_mode != "baseline")
+            object.__setattr__(self, "g1_plus_flow", self.reference_mode in FLOW_COMPILER_DEFAULT_MODES)
         if self.policy_yaml is not None and not isinstance(self.policy_yaml, (str, Path)):
             raise ValueError("policy_yaml must be a path string or None")
         if self.policy_yaml is not None:
@@ -202,7 +203,7 @@ class B2S0AdapterConfig:
     def resolved_g1_plus_flow(self) -> bool:
         if self.g1_plus_flow is not None:
             return bool(self.g1_plus_flow)
-        return self.reference_mode != "baseline"
+        return self.reference_mode in FLOW_COMPILER_DEFAULT_MODES
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -751,9 +752,10 @@ def build_g1_plus_preview(
         model,
         bodies_t,
         enc_arr,
-        odometry=reference_mode in ("flow_odom", "flow_palm"),
-        palm_feedback=reference_mode == "flow_palm",
+        odometry=reference_mode in ("flow_odom", "flow_palm", "flow_palm_v2"),
+        palm_feedback=reference_mode in ("flow_palm", "flow_palm_v2"),
         palm_offsets=palm_offsets,
+        palm_v2=reference_mode == "flow_palm_v2",
     )
 
 
@@ -844,6 +846,12 @@ def activate_hrd_b2_s0_adapter(config: B2S0AdapterConfig):
         )
     profile = config.profile
 
+    # Clear any pending lazy sitecustomize/env finders BEFORE importing
+    # `hrd.g1plus.session` so direct context-manager activation (including
+    # `run_hrd_cold_replay_verified`) can never trigger a lazy global install
+    # mid-import and double-patch the HRD classes.
+    _clear_lazy_hrd_finders()
+
     import inspect
     from harness.env_adapter import DEX3_GRASP_POCKET_IN_WRIST
     from harness.session import HarnessSession
@@ -865,8 +873,8 @@ def activate_hrd_b2_s0_adapter(config: B2S0AdapterConfig):
     orig_init_policy = _G1PlusRuntime._init_policy
     orig_initial_hold = _G1PlusRuntime._initial_hold
     orig_prepare_motion = _G1PlusRuntime._prepare_motion
-    orig_runtime_step_single_tick = getattr(_G1PlusRuntime, "_step_single_tick", None)
-    orig_close_impl = getattr(_G1PlusRuntime, "_close_impl", None)
+    orig_runtime_step_single_tick = _G1PlusRuntime.__dict__.get("_step_single_tick")
+    orig_close_impl = _G1PlusRuntime.__dict__.get("_close_impl")
     orig_step_single_tick = _G1PlusControl._step_single_tick
     orig_apply_grip = HarnessSession._apply_grip
     orig_advance_ramps = HarnessSession._advance_hand_ramps
@@ -932,6 +940,15 @@ def activate_hrd_b2_s0_adapter(config: B2S0AdapterConfig):
             self.compiler.g1_plus_flow = True
         elif hasattr(self.compiler, "g1_plus_flow"):
             self.compiler.g1_plus_flow = False
+        if config.reference_mode == "flow_palm_v2":
+            if not hasattr(self.compiler, "g1_plus_flow_stance"):
+                raise RuntimeError(
+                    "reference_mode='flow_palm_v2' requires s0_playground with "
+                    "OnlineSparse5Compiler.g1_plus_flow_stance"
+                )
+            self.compiler.g1_plus_flow_stance = True
+        elif hasattr(self.compiler, "g1_plus_flow_stance"):
+            self.compiler.g1_plus_flow_stance = False
         return cfg
 
     def _init_preview_post_settle(sess: Any) -> None:
@@ -1135,6 +1152,7 @@ def activate_hrd_b2_s0_adapter(config: B2S0AdapterConfig):
                 {} if pure_gaze else dict(body),
                 dict(out.notes),
                 float(start.obs_frame.yaw_w),
+                bool(did_smooth),
             )
         return out
 
@@ -1152,17 +1170,19 @@ def activate_hrd_b2_s0_adapter(config: B2S0AdapterConfig):
             ):
                 meta = self._b2_s0_last_compiled
                 if meta is not None:
-                    body_cmd, notes, start_yaw = meta
+                    body_cmd, notes, start_yaw, did_smooth = meta
                 else:
                     body_cmd = command_dict if isinstance(command_dict, dict) else {}
                     notes = dict(prepared[1].notes)
                     start_yaw = float(prepared[0].obs_frame.yaw_w)
+                    did_smooth = False
                 self._b2_s0_preview.begin(
                     body_cmd,
                     retreat_rise=float(notes.get("retreat_rise", 0.0)),
                     carry_release=notes.get("carry_release"),
                     side_carry=bool(notes.get("side_carry", False)),
                     yaw=start_yaw,
+                    preserve_palm_corr=not did_smooth,
                 )
                 _HRD_STATS["preview_begin_calls"] += 1
             return prepared
@@ -1287,16 +1307,28 @@ _INSTALLED_HRD_CONFIG: B2S0AdapterConfig | None = None
 _INSTALLED_HRD_CTX: Any = None
 
 
+def _clear_lazy_hrd_finders() -> None:
+    """Remove any pending lazy HRD meta_path finders (prevents re-entrancy)."""
+    sys.meta_path[:] = [
+        finder for finder in sys.meta_path if not getattr(finder, "_is_hrd_b2_s0_lazy_finder", False)
+    ]
+
+
 def install_hrd_b2_s0_adapter_global(config: B2S0AdapterConfig) -> None:
     """Install the B2+S0 adapter process-wide (used by subprocess `sitecustomize.py` hooks)."""
     global _INSTALLED_HRD_CONFIG, _INSTALLED_HRD_CTX
     if _INSTALLED_HRD_CONFIG == config:
+        _clear_lazy_hrd_finders()
         return
     if _INSTALLED_HRD_CONFIG is not None:
         raise RuntimeError(
             f"HRD B2+S0 adapter already installed with {_INSTALLED_HRD_CONFIG.to_json()}, "
             f"cannot switch to {config.to_json()}"
         )
+    # Remove any registered lazy sitecustomize/env finders BEFORE activating so
+    # importing `hrd.g1plus.session` inside `activate_hrd_b2_s0_adapter` cannot
+    # re-enter `install_hrd_b2_s0_adapter_global`.
+    _clear_lazy_hrd_finders()
     ctx = activate_hrd_b2_s0_adapter(config)
     ctx.__enter__()
     _INSTALLED_HRD_CTX = ctx
@@ -1312,6 +1344,9 @@ def install_hrd_b2_s0_adapter_from_env(env_var: str = ENV_ADAPTER_SPEC) -> B2S0A
     config = B2S0AdapterConfig.from_env(env_var)
     if config is None:
         return None
+    if _INSTALLED_HRD_CONFIG == config:
+        _clear_lazy_hrd_finders()
+        return config
     if "hrd.g1plus.session" in sys.modules:
         install_hrd_b2_s0_adapter_global(config)
         return config
@@ -1328,9 +1363,12 @@ def install_hrd_b2_s0_adapter_from_env(env_var: str = ENV_ADAPTER_SPEC) -> B2S0A
 
         def exec_module(self, module):
             self._orig.exec_module(module)
+            _clear_lazy_hrd_finders()
             install_hrd_b2_s0_adapter_global(self._cfg)
 
     class _LazyFinder(importlib.abc.MetaPathFinder):
+        _is_hrd_b2_s0_lazy_finder = True
+
         def __init__(self, cfg: B2S0AdapterConfig):
             self._cfg = cfg
             self._active = False
@@ -1340,17 +1378,24 @@ def install_hrd_b2_s0_adapter_from_env(env_var: str = ENV_ADAPTER_SPEC) -> B2S0A
                 return None
             self._active = True
             try:
-                for finder in sys.meta_path:
+                for finder in list(sys.meta_path):
                     if finder is self or not hasattr(finder, "find_spec"):
                         continue
                     spec = finder.find_spec(fullname, path, target)
                     if spec is not None and spec.loader is not None:
+                        # Remove on exec_module (or explicit install), not on
+                        # find_spec(), so importlib.util.find_spec() never
+                        # silently disarms the lazy hook.
                         spec.loader = _PostImportLoader(spec.loader, self._cfg)
                         return spec
                 return None
             finally:
                 self._active = False
 
+    for finder in sys.meta_path:
+        if getattr(finder, "_is_hrd_b2_s0_lazy_finder", False) and getattr(finder, "_cfg", None) == config:
+            return config
+    _clear_lazy_hrd_finders()
     sys.meta_path.insert(0, _LazyFinder(config))
     return config
 
@@ -1590,15 +1635,48 @@ def run_hrd_cold_replay_verified(
         )
 
     _LAST_HRD_TRAJECTORY_DIGEST = None
-    with activate_hrd_b2_s0_adapter(locked_cfg):
+
+    def _dispatch_replay() -> Any:
         if backend == "lml":
             from hrd.g1plus.session import cold_replay
 
-            result = cold_replay(**replay_kwargs)
-        else:
-            from hrd.dojo.runner import _play
+            return cold_replay(**replay_kwargs)
+        from hrd.dojo.runner import _play
 
-            result = _play(**replay_kwargs)
+        return _play(**replay_kwargs)
+
+    if _ACTIVE_HRD_ADAPTER is not None:
+        # Process already has a globally installed adapter (e.g. sitecustomize hook
+        # already fired). Check structural compatibility first, then verify live
+        # s0_fingerprint equality; fail closed with RuntimeError on any conflict.
+        conflict = (
+            _ACTIVE_HRD_ADAPTER.adapter_id != locked_cfg.adapter_id
+            or _ACTIVE_HRD_ADAPTER.release_mode_variant != locked_cfg.release_mode_variant
+            or _ACTIVE_HRD_ADAPTER.reference_mode != locked_cfg.reference_mode
+            or _ACTIVE_HRD_ADAPTER.resolved_g1_plus_flow != locked_cfg.resolved_g1_plus_flow
+            or (
+                _ACTIVE_HRD_ADAPTER.policy_yaml is not None
+                and Path(_ACTIVE_HRD_ADAPTER.policy_yaml).resolve() != Path(locked_cfg.policy_yaml).resolve()
+            )
+        )
+        if not conflict:
+            try:
+                active_fp = _ACTIVE_HRD_ADAPTER.manifest_metadata(
+                    policy_yaml_override=locked_cfg.policy_yaml
+                )["s0_fingerprint"]
+                conflict = active_fp != locked_cfg.expected_s0_fingerprint
+            except ValueError:
+                conflict = True
+        if conflict:
+            raise RuntimeError(
+                f"Cannot run verified HRD cold replay: active global HRD adapter "
+                f"({_ACTIVE_HRD_ADAPTER.to_json()}) conflicts with recorded locked config ({locked_cfg.to_json()})"
+            )
+        _clear_lazy_hrd_finders()
+        result = _dispatch_replay()
+    else:
+        with activate_hrd_b2_s0_adapter(locked_cfg):
+            result = _dispatch_replay()
 
     if _LAST_HRD_TRAJECTORY_DIGEST is None:
         raise ValueError(

@@ -1474,3 +1474,782 @@ def test_lazy_env_adapter_spec_fresh_subprocess(tmp_path):
     )
     proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
     assert "LAZY_IMPORT_OK" in proc.stdout
+
+
+def test_flow_palm_v2_config_defaults_and_strict_b2():
+    """Gate 2: flow_palm_v2 defaults g1_plus_flow=False while keeping frozen flow_palm=True and requiring strict B2."""
+    t9 = _default_t9_yaml()
+    cfg_v1 = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm", policy_yaml=str(t9))
+    cfg_v2 = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm_v2", policy_yaml=str(t9))
+    assert cfg_v1.resolved_g1_plus_flow is True
+    assert cfg_v2.resolved_g1_plus_flow is False
+    assert cfg_v1.manifest_metadata()["s0_fingerprint"] != cfg_v2.manifest_metadata()["s0_fingerprint"]
+
+    # Explicit override still honored
+    cfg_v2_flow = B2S0AdapterConfig(
+        release_mode_variant="v6.2", reference_mode="flow_palm_v2", g1_plus_flow=True, policy_yaml=str(t9)
+    )
+    assert cfg_v2_flow.resolved_g1_plus_flow is True
+
+    # Strict B2 is still required for flow_palm_v2 even though default g1_plus_flow=False
+    with pytest.raises(ValueError, match="require feedback_mode='b2' and strict_b2_contract=True"):
+        WebSimSession(
+            robot="unitree_g1_plus",
+            hand_id="dex3_1",
+            scene="empty_sandbox",
+            seed=1,
+            paused=True,
+            feedback_mode="b0",
+            strict_b2_contract=False,
+            reference_mode="flow_palm_v2",
+            policy_yaml=str(t9),
+        )
+    with pytest.raises(ValueError, match="require feedback_mode='b2' and strict_b2_contract=True"):
+        WebSimSession(
+            robot="unitree_g1_plus",
+            hand_id="dex3_1",
+            scene="empty_sandbox",
+            seed=1,
+            paused=True,
+            feedback_mode="b2",
+            strict_b2_contract=False,
+            reference_mode="flow_palm_v2",
+            policy_yaml=str(t9),
+        )
+
+
+def test_flow_palm_v2_pure_close_standing_inward_high_z_and_osc_damper():
+    """Gate 2 unit verification of all four motion_preview.py flow_palm_v2 fixes."""
+    from s0_bridge.agent_api.motion_preview import G1PlusPreview, _is_pure_close_command
+
+    # 1. _is_pure_close_command truth table
+    for g in ("closed", "power", "pinch", "lateral"):
+        assert _is_pure_close_command({"hands": {"right": {"grip": g, "grip_at": "start"}}}) is True
+    assert _is_pure_close_command({"hands": {"left": {"grip": "power"}, "right": {"grip": "closed"}}}) is True
+    assert _is_pure_close_command({"hands": {"right": {"grip": "open"}}}) is False
+    assert _is_pure_close_command({"hands": {"left": {"grip": "power"}, "right": {"grip": "open"}}}) is False
+    assert _is_pure_close_command({"hands": {"right": {"grip": "power", "waypoints": [{"pos": [0.3, 0, 1.0]}]}}}) is False
+    assert _is_pure_close_command({"hands": {"right": {"grip": "power", "home": True}}}) is False
+    assert _is_pure_close_command({"pelvis_z": 0.75, "hands": {"right": {"grip": "power"}}}) is False
+    assert _is_pure_close_command({"base_move": {"target_xy": [0.1, 0]}, "hands": {"right": {"grip": "power"}}}) is False
+    assert _is_pure_close_command({"gaze": {"pitch_deg": -10}}) is False
+
+    # Build lightweight synthetic preview using real G1+ Web model
+    world = compose_world("unitree_g1_plus", "dex3_1", "empty_sandbox", 0, False, legacy_dex3=False)
+    model = world.model
+    data = mj.MjData(model)
+    mj.mj_forward(model, data)
+    spec = world.robot_spec
+    bids = [model.body(name).id for name in spec.sparse5_bodies]
+    enc = np.array([model.jnt_qposadr[model.joint(n).id] for n in spec.joint_names], dtype=int)
+    p_offs = [(np.array([0.09, 0.04, 0.0]), np.array([1.0, 0.0, 0.0, 0.0])),
+              (np.array([0.09, -0.04, 0.0]), np.array([1.0, 0.0, 0.0, 0.0]))]
+    joints = data.qpos[enc].copy()
+    attitude = np.array([1.0, 0.0, 0.0, 0.0])
+
+    def _window(z_pel=0.78, z_wr=1.00, y_l=0.10, y_r=-0.10):
+        w = np.zeros((11, 6, 7), dtype=float)
+        w[:, :, 3] = 1.0
+        w[:, 0, 2] = z_pel
+        w[:, 1, 2] = z_pel + 0.044
+        w[:, 2, :3] = [0.35, y_l, z_wr]
+        w[:, 3, :3] = [0.35, y_r, z_wr]
+        w[:, 4, :3] = [0.0, 0.1185, 0.04]
+        w[:, 5, :3] = [0.0, -0.1185, 0.04]
+        return w
+
+    # 2. Standing dual-hand inward clamp (put_bowl_sink) suppresses palm_feedback cleanly,
+    #    while tilted-dict dual-hand (floor_box) keeps palm_feedback active.
+    p_v1 = G1PlusPreview(model, bids, enc, odometry=True, palm_feedback=True, palm_offsets=p_offs, palm_v2=False)
+    p_v2 = G1PlusPreview(model, bids, enc, odometry=True, palm_feedback=True, palm_offsets=p_offs, palm_v2=True)
+    bowl_cmd = {
+        "hands": {
+            "left": {"frame": "O", "waypoints": [{"pos": [0.32, 0.07, 0.945], "orientation": "inward"}], "grip": "power"},
+            "right": {"frame": "O", "waypoints": [{"pos": [0.32, -0.01, 0.945], "orientation": "inward"}], "grip": "power"},
+        }
+    }
+    p_v1.begin(bowl_cmd)
+    p_v2.begin(bowl_cmd)
+    assert p_v2.paired_inward is True and p_v2.paired_reach is False
+    w_bowl = _window(z_pel=0.78, z_wr=0.95, y_l=0.05, y_r=-0.05)
+    for _ in range(15):
+        p_v1.condition(w_bowl, joints, attitude, idle=False)
+        p_v2.condition(w_bowl, joints, attitude, idle=False)
+    assert float(np.linalg.norm(p_v1.palm_corr)) > 0.005  # legacy flow_palm winds up
+    assert float(np.linalg.norm(p_v2.palm_corr)) == 0.0   # flow_palm_v2 zero windup
+    assert float(np.linalg.norm(p_v2.palm_rot_corr)) == 0.0
+
+    floor_box_cmd = {
+        "pelvis_z": 0.55,
+        "hands": {
+            "left": {"frame": "O", "waypoints": [{"pos": [0.42, 0.24, 0.43], "orientation": {"normal": [0, -1, 0], "fingers": [0.9, 0, -0.44]}}]},
+            "right": {"frame": "O", "waypoints": [{"pos": [0.42, -0.28, 0.43], "orientation": {"normal": [0, 1, 0], "fingers": [0.9, 0, -0.44]}}]},
+        },
+    }
+    p_v2.begin(floor_box_cmd)
+    assert p_v2.paired_inward is False and p_v2.deep_low is True and p_v2.palm_active.all()
+
+    # 3. Pure-close continuity: preserves palm_corr when preserve_palm_corr=True, zeroes when False or v1
+    reach_cmd = {"hands": {"right": {"frame": "O", "waypoints": [{"pos": [0.43, 0.02, 0.94], "orientation": "down"}]}}}
+    close_cmd = {"hands": {"right": {"grip": "power", "grip_at": "start"}}}
+    p_v2.reset()
+    p_v2.begin(reach_cmd)
+    w_reach = _window(z_pel=0.78, z_wr=0.98)  # z_rel = 0.20 m -> g_high = 1.0
+    for _ in range(10):
+        p_v2.condition(w_reach, joints, attitude, idle=False)
+    saved_pc = p_v2.palm_corr[1].copy()
+    saved_rc = p_v2.palm_rot_corr[1].copy()
+    assert float(np.linalg.norm(saved_pc)) > 0.002
+    p_v2.begin(close_cmd, preserve_palm_corr=True)
+    assert p_v2._pure_close_hold is True
+    assert not p_v2.palm_active.any()
+    np.testing.assert_allclose(p_v2.palm_corr[1], saved_pc, atol=0.0)
+    np.testing.assert_allclose(p_v2.palm_rot_corr[1], saved_rc, atol=0.0)
+    # When preserve_palm_corr=False (e.g. V6.1 pure_grip_smooth), must zero to prevent double-counting
+    p_v2.begin(close_cmd, preserve_palm_corr=False)
+    assert float(np.linalg.norm(p_v2.palm_corr[1])) == 0.0
+
+    # 4. High-Z taper (z_rel = 0.42 m -> g_high = 0.0) smoothly bleeds palm_corr at <= 0.8 mm/tick on active & idle
+    p_v2.reset()
+    p_v2.begin(reach_cmd)
+    p_v2.condition(w_reach, joints, attitude, idle=False)
+    p_v2.palm_corr[1] = np.array([0.020, 0.0, 0.0])
+    p_v2.palm_rot_corr[1] = np.array([0.06, 0.0, 0.0])
+    w_high = _window(z_pel=0.78, z_wr=1.20)  # z_rel = 0.42 m -> g_high = 0.0 after splice
+    prev_n = float(np.linalg.norm(p_v2.palm_corr[1]))
+    for tick in range(36):
+        p_v2.condition(w_high, joints, attitude, idle=(tick >= 18))
+        cur_n = float(np.linalg.norm(p_v2.palm_corr[1]))
+        assert prev_n - cur_n <= 0.0008 + 1e-9
+        prev_n = cur_n
+    assert prev_n == 0.0
+    assert float(np.linalg.norm(p_v2.palm_rot_corr[1])) == 0.0
+
+    # 5. Oscillation reversal damper triggers on sustained pelvis-local arm reversals at mid-height
+    p_v2.reset()
+    p_v2.begin(reach_cmd)
+    w_mid = _window(z_pel=0.78, z_wr=0.98)  # z_rel = 0.20 m (g_high = 1.0)
+    p_v2.condition(w_mid, joints, attitude, idle=False)
+    p_v2.palm_corr[1] = np.array([0.020, 0.0, 0.0])
+    sh_idx = spec.joint_names.index("right_shoulder_pitch_joint")
+    for k in range(35):
+        j_osc = joints.copy()
+        j_osc[sh_idx] += 0.25 if (k % 2 == 0) else -0.25
+        p_v2.condition(w_mid, j_osc, attitude, idle=True)
+    assert p_v2.osc_ema[1] > 0.18
+    assert float(np.linalg.norm(p_v2.palm_corr[1])) < 0.015
+
+
+def test_flow_stance_decouples_crouch_pitch_from_diagonal_walk_sway():
+    """Gate 2: g1_plus_flow_stance=True preserves single-hand deep crouch pelvis tilt without g1_plus_flow walking sway cut."""
+    from s0_data.agent_synth.online import OnlineSparse5Compiler, OnlineStartState, compile_command
+
+    t9 = _default_t9_yaml()
+    # Positional constructor compatibility check (all fields appended at end)
+    c_pos = OnlineSparse5Compiler(50.0, 1.2, 4.0, 1.4, 2.0, 3.2, 10.0, True, None, False, False, False, False, True)
+    assert c_pos.g1_plus_flow is False and c_pos.g1_plus_flow_stance is True
+
+    with WebSimSession(
+        robot="unitree_g1_plus", hand_id="dex3_1", scene="empty_sandbox", seed=1,
+        paused=True, feedback_mode="b2", strict_b2_contract=True,
+        b2_s0_adapter=B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm_v2", policy_yaml=str(t9)),
+    ) as s:
+        assert s.compiler.g1_plus_flow is False
+        assert s.compiler.g1_plus_flow_stance is True
+        start = s._start()
+        # Stationary deep crouch (lr_remote_basket T11): flow_stance tilts pelvis identically to g1_plus_flow=True
+        crouch_cmd = {
+            "pelvis_z": 0.55,
+            "torso_rpy_deg": [0, 25, 0],
+            "hands": {"right": {"frame": "O", "waypoints": [{"pos": [0.24, -0.29, 0.78], "orientation": "inward"}]}},
+            "duration_s": 1.3,
+        }
+        tr_base = compile_command(start, crouch_cmd, g1_plus_motion=False, g1_plus_flow=False, g1_plus_flow_stance=False)
+        tr_flow = compile_command(start, crouch_cmd, g1_plus_motion=False, g1_plus_flow=True, g1_plus_flow_stance=False)
+        tr_v2 = compile_command(start, crouch_cmd, g1_plus_motion=False, g1_plus_flow=False, g1_plus_flow_stance=True)
+        np.testing.assert_allclose(tr_v2.sparse5_quat_O[:, 0], tr_flow.sparse5_quat_O[:, 0], atol=1e-12)
+        assert not np.allclose(tr_v2.sparse5_quat_O[-1, 0], tr_base.sparse5_quat_O[-1, 0], atol=1e-3)
+
+        # Diagonal walk + turn (lr_book_basket T09): flow_stance keeps exact baseline gait (no flow sway cut/lead flip)
+        walk_cmd = {"base_move": {"target_xy": [0.98, 0.1959], "turn_deg": -25.3025}, "duration_s": 3.9, "wait_s": 0.3}
+        tw_base = compile_command(start, walk_cmd, g1_plus_motion=False, g1_plus_flow=False, g1_plus_flow_stance=False)
+        tw_v2 = compile_command(start, walk_cmd, g1_plus_motion=False, g1_plus_flow=False, g1_plus_flow_stance=True)
+        np.testing.assert_allclose(tw_v2.sparse5_pos_O, tw_base.sparse5_pos_O, atol=0.0)
+        np.testing.assert_allclose(tw_v2.sparse5_quat_O, tw_base.sparse5_quat_O, atol=0.0)
+
+
+def test_hrd_env_hook_pure_stdlib_and_reentrancy_safe(tmp_path):
+    """Gate 2 H14 polish: pure-stdlib lazy env hook imports zero mujoco/numpy, and explicit install after lazy hook never re-enters."""
+    import subprocess
+
+    t9 = _default_t9_yaml()
+    fake_root = tmp_path / "fake_hrd_pkg2"
+    (fake_root / "hrd" / "g1plus").mkdir(parents=True)
+    (fake_root / "hrd" / "verify").mkdir(parents=True)
+    (fake_root / "hrd" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_root / "hrd" / "g1plus" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_root / "hrd" / "verify" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_root / "hrd" / "verify" / "isolation.py").write_text(
+        "class IsolationError(Exception): pass\ndef validate_public_command(c): return dict(c)\n",
+        encoding="utf-8",
+    )
+    (fake_root / "hrd" / "g1plus" / "session.py").write_text(
+        "class _G1PlusRuntime:\n"
+        "    def _init_policy(self): return 'orig'\n"
+        "    def _initial_hold(self): return None\n"
+        "    def _prepare_motion(self, *a, **k): return None\n"
+        "    def _step_single_tick(self, ref_win, **k): return super()._step_single_tick(ref_win, **k)\n"
+        "class _G1PlusControl:\n"
+        "    def _step_single_tick(self, ref_win, *, is_idle, record_telemetry=True, check_visibility=False): return {}\n"
+        "class _GazeCompiler:\n"
+        "    def compile(self, start, command, **k): return None\n",
+        encoding="utf-8",
+    )
+
+    cfg = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm_v2", policy_yaml=str(t9))
+    env = dict(os.environ)
+    env[ENV_ADAPTER_SPEC] = cfg.to_json()
+    env["PYTHONPATH"] = f"{REPO_ROOT}:{fake_root}" + (f":{env['PYTHONPATH']}" if env.get("PYTHONPATH") else "")
+
+    # Subprocess A: pure-stdlib lazy hook MUST NOT import mujoco, numpy, onnxruntime, or b2_s0_adapter
+    # until hrd.g1plus.session is imported
+    code_a = (
+        "import sys\n"
+        "from s0_bridge.hrd_env_hook import install_hrd_b2_s0_adapter_from_env_lazy\n"
+        "assert install_hrd_b2_s0_adapter_from_env_lazy() is True\n"
+        "assert install_hrd_b2_s0_adapter_from_env_lazy() is True  # idempotent\n"
+        "assert 'mujoco' not in sys.modules\n"
+        "assert 'numpy' not in sys.modules\n"
+        "assert 'onnxruntime' not in sys.modules\n"
+        "assert 's0_bridge.runtime.b2_s0_adapter' not in sys.modules\n"
+        "import hrd.g1plus.session as gs\n"
+        "import s0_bridge.runtime.b2_s0_adapter as mod\n"
+        "assert mod._ACTIVE_HRD_ADAPTER is not None and mod._ACTIVE_HRD_ADAPTER.reference_mode == 'flow_palm_v2'\n"
+        "assert gs._G1PlusRuntime._init_policy.__name__ == 'patched_init_policy'\n"
+        "print('PURE_STDLIB_LAZY_OK')\n"
+    )
+    proc_a = subprocess.run([sys.executable, "-c", code_a], env=env, capture_output=True, text=True, check=True)
+    assert "PURE_STDLIB_LAZY_OK" in proc_a.stdout
+
+    # Subprocess B: lazy hook registered (e.g. sitecustomize.py), then caller explicitly invokes
+    # install_hrd_b2_s0_adapter_global(cfg) BEFORE importing hrd.g1plus.session -> zero re-entrancy!
+    code_b = (
+        "import sys\n"
+        "from s0_bridge.hrd_env_hook import install_hrd_b2_s0_adapter_from_env_lazy\n"
+        "assert install_hrd_b2_s0_adapter_from_env_lazy() is True\n"
+        "from s0_bridge.runtime.b2_s0_adapter import B2S0AdapterConfig, install_hrd_b2_s0_adapter_global\n"
+        "cfg = B2S0AdapterConfig.from_env()\n"
+        "install_hrd_b2_s0_adapter_global(cfg)\n"
+        "install_hrd_b2_s0_adapter_global(cfg)  # idempotent second call\n"
+        "import hrd.g1plus.session as gs\n"
+        "assert gs._G1PlusRuntime._init_policy.__name__ == 'patched_init_policy'\n"
+        "assert gs._G1PlusControl._step_single_tick.__name__ == 'patched_step_single_tick'\n"
+        "print('REENTRANCY_SAFE_OK')\n"
+    )
+    proc_b = subprocess.run([sys.executable, "-c", code_b], env=env, capture_output=True, text=True, check=True)
+    assert "REENTRANCY_SAFE_OK" in proc_b.stdout
+
+
+def test_flow_palm_v2_web_cold_replay_and_v1_invariance(tmp_path):
+    """Gate 2: flow_palm_v2 Web cold replay is bit-exact 0.0, and frozen flow_palm stays bit-exact when palm_v2=False."""
+    from web.recording import replay_episode_headless, save_episode
+
+    t9 = _default_t9_yaml()
+    ep_dir = tmp_path / "v2_ep"
+    cfg_v2 = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm_v2", policy_yaml=str(t9))
+    with WebSimSession(
+        robot="unitree_g1_plus", hand_id="dex3_1", scene="empty_sandbox", seed=2,
+        paused=True, feedback_mode="b2", strict_b2_contract=True, b2_s0_adapter=cfg_v2,
+    ) as s:
+        assert s.preview is not None and s.preview.palm_v2 is True
+        s.execute({"hands": {"right": {"frame": "O", "waypoints": [{"pos": [0.35, -0.15, 0.95], "orientation": "inward"}]}}, "duration_s": 0.6})
+        s.execute({"hands": {"right": {"grip": "power", "grip_at": "start"}}, "duration_s": 0.4})
+        for _ in range(5):
+            s._idle()
+        save_episode(s, ep_dir)
+    rep = replay_episode_headless(ep_dir)
+    assert rep["max_qpos_diff"] == 0.0
+    man = json.loads((ep_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert man["reference_mode"] == "flow_palm_v2"
+    assert man["g1_plus_flow"] is False
+    assert man["adapter_manifest"]["s0_fingerprint"] == cfg_v2.manifest_metadata()["s0_fingerprint"]
+
+
+def test_flow_palm_v2_hrd_compiler_flags_and_verified_replay(monkeypatch, tmp_path):
+    """Gate 2: HRD adapter sets g1_plus_flow=False, g1_plus_flow_stance=True, palm_v2=True for flow_palm_v2 and seals replay."""
+    from s0_bridge.runtime.b2_s0_adapter import (
+        activate_hrd_b2_s0_adapter,
+        get_last_hrd_trajectory_digest,
+        run_hrd_cold_replay_verified,
+    )
+    from s0_data.agent_synth.online import OnlineSparse5Compiler
+
+    t9 = _default_t9_yaml()
+    world = compose_world("unitree_g1_plus", "dex3_1", "empty_sandbox", 0, False, legacy_dex3=False)
+    spec = world.robot_spec
+    enc = np.array([world.model.jnt_qposadr[world.model.joint(n).id] for n in spec.joint_names], dtype=int)
+
+    class _FakeEnv:
+        def __init__(self):
+            self._model = world.model
+            self._data = mj.MjData(world.model)
+            mj.mj_forward(self._model, self._data)
+            self.step_count = 0
+            self.neck = types.SimpleNamespace(neck_locked=False, command=lambda *a, **k: None)
+
+        def read_proprio(self):
+            return {
+                "q_29": self._data.qpos[enc].copy(),
+                "root_quat_wxyz": np.array([1.0, 0.0, 0.0, 0.0]),
+                "hand_left_q_7": np.zeros(7),
+                "hand_right_q_7": np.zeros(7),
+            }
+
+    class _FakeControl:
+        def _step_single_tick(self, ref_win, *, is_idle, record_telemetry=True, check_visibility=False):
+            self._env.step_count += 1
+            self._env._data.qpos[0] += 1e-4
+            return {"stepped": True}
+
+    class _FakeRuntime(_FakeControl):
+        def _init_policy(self):
+            self.compiler = OnlineSparse5Compiler(g1_plus_motion=False)
+            self._env = _FakeEnv()
+            self._heading = types.SimpleNamespace(world_to_O_quat=lambda q: np.asarray(q, dtype=float))
+            self._policy = types.SimpleNamespace(
+                W=10,
+                cfg=types.SimpleNamespace(
+                    sparse5_bodies=spec.sparse5_bodies,
+                    joint_names=spec.joint_names,
+                ),
+            )
+            self._hold_kp_6x7 = np.zeros((6, 7), dtype=float)
+            self._hold_kp_6x7[:, 3] = 1.0
+            self._governor = types.SimpleNamespace(_last_safe_frame=None)
+            return self._policy.cfg
+
+        def _initial_hold(self):
+            return self._hold_kp_6x7
+
+        def _prepare_motion(self, cmd, obs_id, *, preview=False):
+            return None
+
+        def _budget_exhausted(self):
+            return False
+
+        def _close_impl(self):
+            return None
+
+    class _FakeGazeCompiler:
+        def compile(self, start, command, **kwargs):
+            return None
+
+    fake_hrd = types.ModuleType("hrd")
+    fake_hrd_g1 = types.ModuleType("hrd.g1plus")
+    fake_hrd_sess = types.ModuleType("hrd.g1plus.session")
+    fake_hrd_verify = types.ModuleType("hrd.verify")
+    fake_hrd_iso = types.ModuleType("hrd.verify.isolation")
+    fake_hrd_iso.IsolationError = RuntimeError
+    fake_hrd_iso.validate_public_command = lambda c: dict(c)
+    fake_hrd_sess._G1PlusRuntime = _FakeRuntime
+    fake_hrd_sess._G1PlusControl = _FakeControl
+    fake_hrd_sess._GazeCompiler = _FakeGazeCompiler
+    fake_hrd.g1plus = fake_hrd_g1
+    fake_hrd.verify = fake_hrd_verify
+    fake_hrd_g1.session = fake_hrd_sess
+    fake_hrd_verify.isolation = fake_hrd_iso
+    for name, mod in [
+        ("hrd", fake_hrd),
+        ("hrd.g1plus", fake_hrd_g1),
+        ("hrd.g1plus.session", fake_hrd_sess),
+        ("hrd.verify", fake_hrd_verify),
+        ("hrd.verify.isolation", fake_hrd_iso),
+    ]:
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    def _run_sess(rec_dir):
+        sess = _FakeRuntime()
+        sess.obs_audit_mode = "B2"
+        sess.tool_profile = "h3"
+        sess.policy_yaml = str(t9)
+        sess.record_dir = str(rec_dir)
+        sess._init_policy()
+        sess._initial_hold()
+        sess._initial_hold()
+        assert sess.compiler.g1_plus_flow is False
+        assert sess.compiler.g1_plus_flow_stance is True
+        assert sess._b2_s0_preview is not None and sess._b2_s0_preview.palm_v2 is True
+        w = np.zeros((11, 6, 7), dtype=float)
+        w[:, :, 3] = 1.0
+        w[:, 0, 2] = 0.78
+        sess._step_single_tick(w, is_idle=False)
+        sess._step_single_tick(w, is_idle=True)
+        sess._close_impl()
+        return {"ok": True}
+
+    rec_dir = tmp_path / "hrd_v2_rec"
+    rec_dir.mkdir()
+    cfg = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm_v2", policy_yaml=str(t9))
+    with activate_hrd_b2_s0_adapter(cfg):
+        _run_sess(rec_dir)
+    dig = get_last_hrd_trajectory_digest()
+    assert dig is not None and dig["stepped_ticks"] == 2
+
+    out_dir = tmp_path / "hrd_v2_rep"
+    out_dir.mkdir()
+    fake_hrd_sess.cold_replay = lambda **kw: _run_sess(kw["record_dir"])
+    res = run_hrd_cold_replay_verified(rec_dir, backend="lml", record_dir=out_dir)
+    assert res == {"ok": True}
+
+
+def test_flow_palm_v2_round2_pure_close_steady_partial_taper_and_pelvis_frame():
+    """Gate 2 Round 2 regressions for P1-1 (sustained pure-close hold), P1-2 (partial-taper rate limits),
+    and P2-2 (command-boundary osc reset + rigid pelvis-rotation invariance)."""
+    from s0_bridge.agent_api.motion_preview import G1PlusPreview
+
+    world = compose_world("unitree_g1_plus", "dex3_1", "empty_sandbox", 0, False, legacy_dex3=False)
+    model = world.model
+    data = mj.MjData(model)
+    mj.mj_forward(model, data)
+    spec = world.robot_spec
+    bids = [model.body(name).id for name in spec.sparse5_bodies]
+    enc = np.array([model.jnt_qposadr[model.joint(n).id] for n in spec.joint_names], dtype=int)
+    p_offs = [
+        (np.array([0.09, 0.04, 0.0]), np.array([1.0, 0.0, 0.0, 0.0])),
+        (np.array([0.09, -0.04, 0.0]), np.array([1.0, 0.0, 0.0, 0.0])),
+    ]
+    joints = data.qpos[enc].copy()
+    attitude = np.array([1.0, 0.0, 0.0, 0.0])
+
+    def _window(z_pel=0.78, z_wr=1.00, y_l=0.10, y_r=-0.10):
+        w = np.zeros((11, 6, 7), dtype=float)
+        w[:, :, 3] = 1.0
+        w[:, 0, 2] = z_pel
+        w[:, 1, 2] = z_pel + 0.044
+        w[:, 2, :3] = [0.35, y_l, z_wr]
+        w[:, 3, :3] = [0.35, y_r, z_wr]
+        w[:, 4, :3] = [0.0, 0.1185, 0.04]
+        w[:, 5, :3] = [0.0, -0.1185, 0.04]
+        return w
+
+    # P1-1: Pure-close hold stays strictly steady across sustained active, idle, and resumed ticks
+    # (balance, stance, height, height_int, reach_pitch, wrist_pitch, wrist_z_follow, palm_corr,
+    # palm_rot_corr, AND the conditioned output wrist pose itself remain bit-exact constant even
+    # under crouched height error and high-Z z_rel=0.40 m).
+    p = G1PlusPreview(model, bids, enc, odometry=True, palm_feedback=True, palm_offsets=p_offs, palm_v2=True)
+    reach_cmd = {
+        "pelvis_z": 0.61,
+        "hands": {"right": {"frame": "O", "waypoints": [{"pos": [0.43, 0.02, 0.58], "orientation": "down"}]}},
+    }
+    close_cmd = {"hands": {"right": {"grip": "power", "grip_at": "start"}}}
+    p.begin(reach_cmd)
+    # Fixed crouched reference at z=0.61 m while standing joints give z_est ~ 0.78 m (large height error!)
+    w_crouch = _window(z_pel=0.61, z_wr=1.01)  # z_rel = 0.40 m (high-Z taper) AND low crouch (z=0.61 < 0.70)!
+    p.condition(w_crouch, joints, attitude, idle=False)
+    p.balance[:] = np.array([0.011, -0.006])
+    p.stance[:] = np.array([[0.004, -0.003], [-0.004, 0.003]])
+    p.height = -0.022
+    p.height_int = -0.014
+    p.reach_pitch = 0.35
+    p.wrist_pitch = 0.42
+    p.wrist_z_follow[:] = np.array([0.45, 0.12])
+    p.palm_corr[1] = np.array([0.018, -0.005, 0.004])
+    p.palm_rot_corr[1] = np.array([0.04, -0.02, 0.01])
+    saved_bal = p.balance.copy()
+    saved_stance = p.stance.copy()
+    saved_h = float(p.height)
+    saved_hi = float(p.height_int)
+    saved_rp = float(p.reach_pitch)
+    saved_wp = float(p.wrist_pitch)
+    saved_wzf = p.wrist_z_follow.copy()
+    saved_pc = p.palm_corr.copy()
+    saved_rc = p.palm_rot_corr.copy()
+    p.begin(close_cmd, preserve_palm_corr=True)
+    out0 = p.condition(w_crouch, joints, attitude, idle=False)
+    expected_wrists = out0[:, 2:4, :].copy()
+    for tick in range(18):
+        is_idle = 6 <= tick < 12  # active -> idle -> resumed
+        out = p.condition(w_crouch, joints, attitude, idle=is_idle)
+        np.testing.assert_allclose(out[:, 2:4, :], expected_wrists, atol=1e-12)
+        np.testing.assert_allclose(p.balance, saved_bal, atol=0.0)
+        np.testing.assert_allclose(p.stance, saved_stance, atol=0.0)
+        assert p.height == saved_h
+        assert p.height_int == saved_hi
+        assert p.reach_pitch == saved_rp
+        assert p.wrist_pitch == saved_wp
+        np.testing.assert_allclose(p.wrist_z_follow, saved_wzf, atol=0.0)
+        np.testing.assert_allclose(p.palm_corr, saved_pc, atol=0.0)
+        np.testing.assert_allclose(p.palm_rot_corr, saved_rc, atol=0.0)
+
+    # P1-2: Partial-taper (z_rel = 0.34 m -> g_v2 = 0.5) bounds BOTH active and idle radial decay
+    # to <= 0.80 mm/tick and <= 0.003 rad/tick for 30 mm / 0.10 rad initial corrections.
+    for is_idle in (False, True):
+        p.reset()
+        p.begin(reach_cmd)
+        w_half = _window(z_pel=0.78, z_wr=1.12)  # z_rel = 0.34 m -> u_hz = 0.5 -> g_high = 0.5
+        p.condition(w_half, joints, attitude, idle=False)
+        p.palm_corr[1] = np.array([0.030, 0.0, 0.0])
+        p.palm_rot_corr[1] = np.array([0.10, 0.0, 0.0])
+        p.condition(w_half, joints, attitude, idle=is_idle)
+        drop_pc = 0.030 - float(np.linalg.norm(p.palm_corr[1]))
+        drop_rc = 0.10 - float(np.linalg.norm(p.palm_rot_corr[1]))
+        assert 0.00079 <= drop_pc <= 0.0008 + 1e-12, f"idle={is_idle} drop_pc={drop_pc}"
+        assert 0.00299 <= drop_rc <= 0.003 + 1e-12, f"idle={is_idle} drop_rc={drop_rc}"
+
+    # P2-2(a): Oscillation history clears on unrelated next command and never accumulates on suppressed hands.
+    p.reset()
+    p.begin(reach_cmd)
+    w_mid = _window(z_pel=0.78, z_wr=0.98)
+    p.condition(w_mid, joints, attitude, idle=False)
+    p.osc_ema[:] = np.array([0.30, 0.40])
+    p.begin({"hands": {"left": {"frame": "O", "waypoints": [{"pos": [0.35, 0.15, 0.98], "orientation": "inward"}]}}})
+    np.testing.assert_allclose(p.osc_ema, np.zeros(2), atol=0.0)
+    assert p.prev_est_palm_local is None and p.prev_palm_vel_local is None
+
+    # P2-2(b): Rigid-body pelvis attitude rotation with fixed encoders must NOT trigger osc_ema.
+    p.reset()
+    p.begin(reach_cmd)
+    p.condition(w_mid, joints, attitude, idle=False)
+    p.palm_corr[1] = np.array([0.015, 0.0, 0.0])
+    for k in range(25):
+        ang = 0.35 if (k % 2 == 0) else -0.35  # large alternating rigid pelvis pitch rotation
+        q_rot = np.array([float(np.cos(0.5 * ang)), 0.0, float(np.sin(0.5 * ang)), 0.0])
+        p.condition(w_mid, joints, q_rot, idle=True)
+    assert float(p.osc_ema[1]) < 1e-9
+    np.testing.assert_allclose(p.palm_corr[1], np.array([0.015, 0.0, 0.0]), atol=0.0)
+
+
+def test_hrd_verified_replay_lazy_hooks_and_find_spec_fresh_subprocesses(tmp_path):
+    """Gate 2 Round 2 regressions for P1-3 (no double-patch across pending/installed lazy hooks and
+    default/explicit g1_plus_flow) and P2-1 (importlib.util.find_spec does not disarm lazy hooks)."""
+    import subprocess
+
+    t9 = _default_t9_yaml()
+    fake_root = tmp_path / "fake_hrd_r2"
+    (fake_root / "hrd" / "g1plus").mkdir(parents=True)
+    (fake_root / "hrd" / "verify").mkdir(parents=True)
+    (fake_root / "hrd" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_root / "hrd" / "g1plus" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_root / "hrd" / "verify" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_root / "hrd" / "verify" / "isolation.py").write_text(
+        "class IsolationError(Exception): pass\ndef validate_public_command(c): return dict(c)\n",
+        encoding="utf-8",
+    )
+    (fake_root / "hrd" / "g1plus" / "session.py").write_text(
+        "import types, mujoco as mj, numpy as np\n"
+        "from web.composer import compose_world\n"
+        "from s0_data.agent_synth.online import OnlineSparse5Compiler\n"
+        "_WORLD = compose_world('unitree_g1_plus', 'dex3_1', 'empty_sandbox', 0, False, legacy_dex3=False)\n"
+        "_SPEC = _WORLD.robot_spec\n"
+        "_ENC = np.array([_WORLD.model.jnt_qposadr[_WORLD.model.joint(n).id] for n in _SPEC.joint_names], dtype=int)\n"
+        "class _FakeEnv:\n"
+        "    def __init__(self):\n"
+        "        self._model = _WORLD.model\n"
+        "        self._data = mj.MjData(_WORLD.model)\n"
+        "        mj.mj_forward(self._model, self._data)\n"
+        "        self.step_count = 0\n"
+        "        self.neck = types.SimpleNamespace(neck_locked=False, command=lambda *a, **k: None)\n"
+        "    def read_proprio(self):\n"
+        "        return {'q_29': self._data.qpos[_ENC].copy(), 'root_quat_wxyz': np.array([1.,0.,0.,0.]), 'hand_left_q_7': np.zeros(7), 'hand_right_q_7': np.zeros(7)}\n"
+        "class _G1PlusControl:\n"
+        "    def _step_single_tick(self, ref_win, *, is_idle, record_telemetry=True, check_visibility=False):\n"
+        "        self._env.step_count += 1\n"
+        "        self._env._data.qpos[0] += 1e-4\n"
+        "        return {'stepped': True}\n"
+        "class _G1PlusRuntime(_G1PlusControl):\n"
+        "    def _init_policy(self):\n"
+        "        self.compiler = OnlineSparse5Compiler(g1_plus_motion=False)\n"
+        "        self._env = _FakeEnv()\n"
+        "        self._heading = types.SimpleNamespace(world_to_O_quat=lambda q: np.asarray(q, dtype=float))\n"
+        "        self._policy = types.SimpleNamespace(W=10, cfg=types.SimpleNamespace(sparse5_bodies=_SPEC.sparse5_bodies, joint_names=_SPEC.joint_names))\n"
+        "        self._hold_kp_6x7 = np.zeros((6, 7), dtype=float); self._hold_kp_6x7[:, 3] = 1.0\n"
+        "        self._governor = types.SimpleNamespace(_last_safe_frame=None)\n"
+        "        return self._policy.cfg\n"
+        "    def _initial_hold(self): return self._hold_kp_6x7\n"
+        "    def _prepare_motion(self, *a, **k): return None\n"
+        "    def _budget_exhausted(self): return False\n"
+        "    def _close_impl(self): return None\n"
+        "class _GazeCompiler:\n"
+        "    def compile(self, start, command, **k): return None\n"
+        "def run_one(rec_dir, policy_yaml):\n"
+        "    s = _G1PlusRuntime()\n"
+        "    s.obs_audit_mode = 'B2'; s.tool_profile = 'h3'; s.policy_yaml = str(policy_yaml); s.record_dir = str(rec_dir)\n"
+        "    s._init_policy(); s._initial_hold(); s._initial_hold()\n"
+        "    w = np.zeros((11, 6, 7), dtype=float); w[:, :, 3] = 1.0; w[:, 0, 2] = 0.78\n"
+        "    s._step_single_tick(w, is_idle=False); s._step_single_tick(w, is_idle=True); s._close_impl()\n"
+        "    return {'ok': True}\n"
+        "def cold_replay(**kw): return run_one(kw['record_dir'], kw['policy_yaml'])\n",
+        encoding="utf-8",
+    )
+
+    base_env = dict(os.environ)
+    base_env["PYTHONPATH"] = f"{REPO_ROOT}:{fake_root}" + (f":{base_env['PYTHONPATH']}" if base_env.get("PYTHONPATH") else "")
+
+    # 1. P2-1: importlib.util.find_spec() MUST NOT disarm either lazy hook
+    for hook_kind in ("stdlib", "runtime"):
+        cfg = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm_v2", policy_yaml=str(t9))
+        env = dict(base_env)
+        env[ENV_ADAPTER_SPEC] = cfg.to_json()
+        install_line = (
+            "from s0_bridge.hrd_env_hook import install_hrd_b2_s0_adapter_from_env_lazy; assert install_hrd_b2_s0_adapter_from_env_lazy() is True"
+            if hook_kind == "stdlib"
+            else "from s0_bridge.runtime.b2_s0_adapter import install_hrd_b2_s0_adapter_from_env; assert install_hrd_b2_s0_adapter_from_env() is not None"
+        )
+        code = (
+            "import importlib.util\n"
+            f"{install_line}\n"
+            "spec = importlib.util.find_spec('hrd.g1plus.session')\n"
+            "assert spec is not None\n"
+            "import hrd.g1plus.session as gs\n"
+            "assert gs._G1PlusControl._step_single_tick.__name__ == 'patched_step_single_tick'\n"
+            "print('FIND_SPEC_OK')\n"
+        )
+        p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+        assert "FIND_SPEC_OK" in p.stdout
+
+    # 1b. Round 2 P1-2: Failed import (raises ImportError once) MUST leave lazy finder armed for retry
+    for hook_kind in ("stdlib", "runtime"):
+        retry_root = tmp_path / f"fake_hrd_retry_{hook_kind}"
+        (retry_root / "hrd" / "g1plus").mkdir(parents=True)
+        (retry_root / "hrd" / "verify").mkdir(parents=True)
+        (retry_root / "hrd" / "__init__.py").write_text("", encoding="utf-8")
+        (retry_root / "hrd" / "g1plus" / "__init__.py").write_text("", encoding="utf-8")
+        (retry_root / "hrd" / "verify" / "__init__.py").write_text("", encoding="utf-8")
+        (retry_root / "hrd" / "verify" / "isolation.py").write_text(
+            "class IsolationError(Exception): pass\ndef validate_public_command(c): return dict(c)\n",
+            encoding="utf-8",
+        )
+        flag_file = retry_root / "failed_once.flag"
+        (retry_root / "hrd" / "g1plus" / "session.py").write_text(
+            "from pathlib import Path\n"
+            f"_FLAG = Path({str(flag_file)!r})\n"
+            "if not _FLAG.exists():\n"
+            "    _FLAG.write_text('1', encoding='utf-8')\n"
+            "    raise ImportError('transient first-import failure')\n"
+            "class _G1PlusControl:\n"
+            "    def _step_single_tick(self, ref_win, *, is_idle, record_telemetry=True, check_visibility=False): return {}\n"
+            "class _G1PlusRuntime(_G1PlusControl):\n"
+            "    def _init_policy(self): return None\n"
+            "    def _initial_hold(self): return None\n"
+            "    def _prepare_motion(self, *a, **k): return None\n"
+            "class _GazeCompiler:\n"
+            "    def compile(self, start, command, **k): return None\n",
+            encoding="utf-8",
+        )
+        cfg = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm_v2", policy_yaml=str(t9))
+        env = dict(os.environ)
+        env["PYTHONPATH"] = f"{REPO_ROOT}:{retry_root}" + (f":{env['PYTHONPATH']}" if env.get("PYTHONPATH") else "")
+        env[ENV_ADAPTER_SPEC] = cfg.to_json()
+        install_line = (
+            "from s0_bridge.hrd_env_hook import install_hrd_b2_s0_adapter_from_env_lazy; assert install_hrd_b2_s0_adapter_from_env_lazy() is True"
+            if hook_kind == "stdlib"
+            else "from s0_bridge.runtime.b2_s0_adapter import install_hrd_b2_s0_adapter_from_env; assert install_hrd_b2_s0_adapter_from_env() is not None"
+        )
+        code = (
+            f"{install_line}\n"
+            "try:\n"
+            "    import hrd.g1plus.session\n"
+            "    raise AssertionError('Expected transient ImportError')\n"
+            "except ImportError:\n"
+            "    pass\n"
+            "import hrd.g1plus.session as gs\n"
+            "import s0_bridge.runtime.b2_s0_adapter as mod\n"
+            "assert mod._ACTIVE_HRD_ADAPTER == mod._INSTALLED_HRD_CONFIG and mod._ACTIVE_HRD_ADAPTER is not None\n"
+            "assert gs._G1PlusControl._step_single_tick.__name__ == 'patched_step_single_tick'\n"
+            "print('RETRY_INSTALL_OK')\n"
+        )
+        p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+        assert "RETRY_INSTALL_OK" in p.stdout
+
+    # 2. P1-3: Create clean recordings for both default g1_plus_flow=False and explicit g1_plus_flow=True,
+    #    then replay each under ALL 4 initial hook states + conflicting global hook rejection!
+    for flow_flag in (False, True):
+        rec_dir = tmp_path / f"rec_flow_{int(flow_flag)}"
+        rec_dir.mkdir()
+        cfg = B2S0AdapterConfig(
+            release_mode_variant="v6.2",
+            reference_mode="flow_palm_v2",
+            g1_plus_flow=flow_flag,
+            policy_yaml=str(t9),
+        )
+        gen_code = (
+            "from s0_bridge.runtime.b2_s0_adapter import B2S0AdapterConfig, activate_hrd_b2_s0_adapter\n"
+            f"cfg = B2S0AdapterConfig.from_json({cfg.to_json()!r})\n"
+            "with activate_hrd_b2_s0_adapter(cfg):\n"
+            "    import hrd.g1plus.session as gs\n"
+            f"    gs.run_one({str(rec_dir)!r}, {str(t9)!r})\n"
+        )
+        subprocess.run([sys.executable, "-c", gen_code], env=base_env, capture_output=True, text=True, check=True)
+
+        for state in ("none", "pending_stdlib", "pending_runtime", "installed_match", "installed_conflict", "installed_policy_conflict"):
+            out_dir = tmp_path / f"rep_flow_{int(flow_flag)}_{state}"
+            out_dir.mkdir()
+            env = dict(base_env)
+            if state == "installed_conflict":
+                bad_cfg = B2S0AdapterConfig(
+                    release_mode_variant="v6.2",
+                    reference_mode="flow_palm_v2",
+                    g1_plus_flow=not flow_flag,
+                    policy_yaml=str(t9),
+                )
+                env[ENV_ADAPTER_SPEC] = bad_cfg.to_json()
+            elif state == "installed_policy_conflict":
+                other_yaml = tmp_path / f"other_policy_{int(flow_flag)}.yaml"
+                other_yaml.write_text("dummy: 1\n", encoding="utf-8")
+                bad_cfg = B2S0AdapterConfig(
+                    release_mode_variant="v6.2",
+                    reference_mode="flow_palm_v2",
+                    g1_plus_flow=flow_flag,
+                    policy_yaml=str(other_yaml),
+                )
+                env[ENV_ADAPTER_SPEC] = bad_cfg.to_json()
+            elif state != "none":
+                env[ENV_ADAPTER_SPEC] = cfg.to_json()
+            else:
+                env.pop(ENV_ADAPTER_SPEC, None)
+
+            if state == "none":
+                setup = ""
+            elif state == "pending_stdlib":
+                setup = "from s0_bridge.hrd_env_hook import install_hrd_b2_s0_adapter_from_env_lazy; assert install_hrd_b2_s0_adapter_from_env_lazy() is True\n"
+            elif state == "pending_runtime":
+                setup = "from s0_bridge.runtime.b2_s0_adapter import install_hrd_b2_s0_adapter_from_env; assert install_hrd_b2_s0_adapter_from_env() is not None\n"
+            else:
+                setup = "from s0_bridge.hrd_env_hook import install_hrd_b2_s0_adapter_from_env_lazy; assert install_hrd_b2_s0_adapter_from_env_lazy() is True\nimport hrd.g1plus.session\n"
+
+            if state in ("installed_conflict", "installed_policy_conflict"):
+                run_code = (
+                    f"{setup}"
+                    "from s0_bridge.runtime.b2_s0_adapter import run_hrd_cold_replay_verified\n"
+                    "try:\n"
+                    f"    run_hrd_cold_replay_verified({str(rec_dir)!r}, backend='lml', record_dir={str(out_dir)!r})\n"
+                    "    raise AssertionError('Expected conflict rejection')\n"
+                    "except RuntimeError as e:\n"
+                    "    assert 'conflicts with recorded locked config' in str(e)\n"
+                    "print('CONFLICT_REJECTED_OK')\n"
+                )
+                proc = subprocess.run([sys.executable, "-c", run_code], env=env, capture_output=True, text=True, check=True)
+                assert "CONFLICT_REJECTED_OK" in proc.stdout
+            else:
+                expect_restored = state != "installed_match"
+                run_code = (
+                    f"{setup}"
+                    "from s0_bridge.runtime.b2_s0_adapter import get_hrd_adapter_stats, reset_hrd_adapter_stats, run_hrd_cold_replay_verified\n"
+                    "import s0_bridge.runtime.b2_s0_adapter as mod\n"
+                    "reset_hrd_adapter_stats()\n"
+                    f"res = run_hrd_cold_replay_verified({str(rec_dir)!r}, backend='lml', record_dir={str(out_dir)!r})\n"
+                    "assert res == {'ok': True}\n"
+                    "st = get_hrd_adapter_stats()\n"
+                    "assert st['preview_condition_ticks'] == 2, f'double-conditioned! {st}'\n"
+                    "assert st['preview_idle_ticks'] == 1, f'bad idle count! {st}'\n"
+                    "import hrd.g1plus.session as gs\n"
+                    + (
+                        "assert mod._ACTIVE_HRD_ADAPTER is None\n"
+                        "assert gs._G1PlusControl._step_single_tick.__name__ == '_step_single_tick'\n"
+                        if expect_restored
+                        else "assert mod._ACTIVE_HRD_ADAPTER is not None\n"
+                    )
+                    + "print('REPLAY_STATE_OK')\n"
+                )
+                proc = subprocess.run([sys.executable, "-c", run_code], env=env, capture_output=True, text=True, check=True)
+                assert "REPLAY_STATE_OK" in proc.stdout

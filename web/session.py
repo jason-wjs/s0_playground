@@ -538,7 +538,11 @@ class WebSimSession:
         resolved_ref_mode = "baseline" if reference_mode is None else str(reference_mode)
         if resolved_ref_mode not in REFERENCE_MODES:
             raise ValueError(f"Unknown reference_mode {resolved_ref_mode!r}; expected {REFERENCE_MODES}")
-        resolved_g1_plus_flow = (resolved_ref_mode != "baseline") if g1_plus_flow is None else bool(g1_plus_flow)
+        resolved_g1_plus_flow = (
+            (resolved_ref_mode in ("flow", "flow_odom", "flow_palm"))
+            if g1_plus_flow is None
+            else bool(g1_plus_flow)
+        )
         if (resolved_ref_mode != "baseline" or resolved_g1_plus_flow) and (
             feedback_mode != "b2" or not strict_b2_contract
         ):
@@ -697,6 +701,7 @@ class WebSimSession:
             waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high))),
             g1_plus_motion=feedback_mode == "b2" and not self.g1_plus_flow,
             g1_plus_flow=self.g1_plus_flow,
+            g1_plus_flow_stance=self.reference_mode == "flow_palm_v2",
             enable_com_balance=feedback_mode == "b2",
             waypoint_release=allow_waypoint_release,
         )
@@ -1652,6 +1657,7 @@ class WebSimSession:
                     carry_release=traj.notes.get("carry_release"),
                     side_carry=bool(traj.notes.get("side_carry", False)),
                     yaw=float(frame.yaw_w),
+                    preserve_palm_corr=not bool(traj.notes.get("pure_grip_smooth")),
                 )
             if t == 0 and self.feedback_mode == "b2" and (self.preview is not None or traj.notes.get("pure_grip_smooth")):
                 # Either G1PlusPreview owns reference conditioning or the smooth
