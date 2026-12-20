@@ -164,7 +164,7 @@ def summarize_op(rows, cases=None):
         for s in r.get("stages", ())
         if s["kind"] in OP_REACH_KINDS and s.get("has_palm_target")
     ]
-    sustained_available = all(
+    sustained_available = bool(sustained_stages) and all(
         _finite_num(s.get("palm_wait_max_mm")) and _finite_num(s.get("palm_wait_max_deg"))
         for s in sustained_stages
     )
@@ -173,7 +173,12 @@ def summarize_op(rows, cases=None):
     all15_rate, all15_n = family_rate(lambda r: op_passed(r, kinds=None, sustained=False))
     low_total, low_fails = 0, 0
     has_incomplete = any(r["status"] != "completed" for r in rows)
-    low_complete = not has_incomplete or (cases is not None and len(cases) == len(rows))
+    cases_match = cases is not None and len(cases) == len(rows) and all(
+        ("case_id" not in r or "case_id" not in c or r["case_id"] == c["case_id"])
+        and ("case_sha256" not in r or "case_id" not in c or r["case_sha256"] == digest(c))
+        for r, c in zip(rows, cases)
+    )
+    low_complete = not has_incomplete or cases_match
     if low_complete:
         for idx, r in enumerate(rows):
             if r["status"] == "completed":
@@ -186,13 +191,13 @@ def summarize_op(rows, cases=None):
                 low_fails += n_low
     else:
         low_total, low_fails = None, None
-    b_jumps = []
-    for r in rows:
-        for p in r.get("boundary_peaks", ()):
-            if "arm_jump_rad" in p:
-                b_jumps.append(p["arm_jump_rad"])
-            elif any(k in p.get("jump_joint", "") for k in ("shoulder", "elbow", "wrist")):
-                b_jumps.append(p["jump_rad"])
+    peaks = [p for r in rows for p in r.get("boundary_peaks", ())]
+    if not peaks:
+        arm_jump_max = 0.0
+    elif all("arm_jump_rad" in p for p in peaks):
+        arm_jump_max = max(p["arm_jump_rad"] for p in peaks)
+    else:
+        arm_jump_max = None
     return dict(
         sustained_available=sustained_available,
         op_smcr15=op15_rate, op_smcr15_passed=op15_n,
@@ -200,7 +205,7 @@ def summarize_op(rows, cases=None):
         all_strict15=all15_rate, all_strict15_passed=all15_n,
         low_stages=low_total, low_failed=low_fails,
         low_fail_rate=(low_fails / low_total) if (low_total is not None and low_total > 0) else None,
-        boundary_arm_jump_max=max(b_jumps) if b_jumps else 0.0,
+        boundary_arm_jump_max=arm_jump_max,
     )
 
 

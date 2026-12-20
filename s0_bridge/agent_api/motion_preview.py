@@ -145,6 +145,9 @@ class G1PlusPreview:
         self.z_floor = .542
         self.wrist_z_follow = np.full(2, .45)
         self.was_idle = False
+        self.origin_shift = np.zeros(2)
+        self.prev_odom_xy = None
+        self.prev_ref_pelvis_xy = None
         self.height = 0.
         self.height_int = 0.
         self.reach_pitch = 0.
@@ -357,6 +360,21 @@ class G1PlusPreview:
             return self._splice(window, idle)
         position = self.odom.update(joints, attitude)
         first = self.start_xy is None
+        if self.palm_feedback:
+            if first:
+                if (self.previous is not None and self.prev_odom_xy is not None
+                        and self.prev_ref_pelvis_xy is not None):
+                    # Rebase the incoming command into the continuous odometric
+                    # frame so simulator world-XY reanchoring across commands
+                    # cannot leak into spliced futures, governor, or policy.
+                    self.origin_shift = (
+                        self.prev_ref_pelvis_xy + (position[:2] - self.prev_odom_xy)
+                    ) - window[0, 0, :2]
+                else:
+                    self.origin_shift = np.zeros(2)
+            if np.any(self.origin_shift):
+                window = window.copy()
+                window[:, :, :2] += self.origin_shift
         if first:
             # The local origin belongs to the incoming command, before smoothing.
             self.start_xy = window[0, 0, :2].copy()
@@ -592,4 +610,6 @@ class G1PlusPreview:
         else:
             result[:, 2:4, 2] += .45 * dz
         self.was_idle = bool(idle)
+        self.prev_odom_xy = position[:2].copy()
+        self.prev_ref_pelvis_xy = self.previous[0, 0, :2].copy() if self.previous is not None else None
         return result

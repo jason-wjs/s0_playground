@@ -1114,7 +1114,7 @@ def test_op_smcr15_sustained_window_and_failed_low_denominator():
     incomp_op = summarize_op([rows[2]], None)
     assert incomp_op["low_stages"] is None and incomp_op["low_failed"] is None and incomp_op["low_fail_rate"] is None
 
-    # P2-4: Simultaneous larger hip jump must not hide arm boundary jump.
+    # P2-4: Simultaneous larger hip jump must not hide arm boundary jump; legacy peak without arm_jump_rad -> None.
     arm_row = {
         "family": "low_reach", "status": "completed", "failed": [],
         "stages": [],
@@ -1122,6 +1122,22 @@ def test_op_smcr15_sustained_window_and_failed_low_denominator():
                             "arm_jump_rad": 0.14, "arm_jump_joint": "left_shoulder_pitch_joint"}],
     }
     assert summarize_op([arm_row])["boundary_arm_jump_max"] == pytest.approx(0.14)
+    legacy_peak_row = {
+        "family": "low_reach", "status": "completed", "failed": [],
+        "stages": [],
+        "boundary_peaks": [{"tick": 50, "jump_rad": 0.15, "jump_joint": "left_hip_pitch_joint"}],
+    }
+    assert summarize_op([legacy_peak_row])["boundary_arm_jump_max"] is None
+    # P2-1: No eligible reach stages (e.g. handoff/return) -> sustained_available must be False.
+    assert summarize_op([arm_row])["sustained_available"] is False
+    # P2-2: Equal-length reversed cases must fail row-to-case identity matching -> low metrics unavailable.
+    c0 = {"case_id": "c0", "stages": [{"kind": "low"}]}
+    c1 = {"case_id": "c1", "stages": [{"kind": "walk"}]}
+    r0 = {"case_id": "c0", "family": "low_reach", "status": "fell", "failed": ["fell"], "stages": []}
+    r1 = {"case_id": "c1", "family": "walk_stop", "status": "completed", "failed": [], "stages": [{"kind": "walk"}]}
+    assert summarize_op([r0, r1], [c0, c1])["low_failed"] == 1
+    rev_op = summarize_op([r0, r1], [c1, c0])
+    assert rev_op["low_stages"] is None and rev_op["low_failed"] is None
 
 
 def _standalone_g1_plus_preview(palm_feedback=True):
@@ -1146,24 +1162,43 @@ def _standalone_g1_plus_preview(palm_feedback=True):
 
 
 def test_palm_feedback_translation_invariance_handoff_resume_and_so3():
+    from s0_bridge.agent_api.governor import AgentCommandGovernor, GovernorConfig, Sparse5Frame
     from s0_bridge.runtime.math_utils import quat_mul, quat_to_mat
     from s0_data.agent_synth.online import quat_from_euler_xyz
 
-    # P1-1: Cross-command 50 mm world-XY translation must NOT leak into palm feedback.
+    # P1-1: Cross-command 50 mm world-XY translation must NOT leak into palm feedback,
+    # spliced preview, OR post-governor policy window.
     p1, poses, joints, att = _standalone_g1_plus_preview(palm_feedback=True)
     p2, _, _, _ = _standalone_g1_plus_preview(palm_feedback=True)
     cmd = {"hands": {"left": {"frame": "O", "waypoints": [{"pos": [0.35, 0.20, 0.85]}]}}}
+    outs, govs = [], []
     for p, shift in ((p1, 0.0), (p2, 0.05)):
+        gov = AgentCommandGovernor(GovernorConfig(window_steps=10, control_dt=0.02))
+        gov.reset(poses[0], now_s=0.0)
+        t = 0.02
         p.begin(cmd)
-        p.condition(poses, joints, att, idle=False)
-        p.condition(poses, joints, att, idle=False)
+        for _ in range(3):
+            w = p.condition(poses, joints, att, idle=False)
+            gov.ingest(Sparse5Frame(keypoints=w[0], future_keypoints=w), now_s=t)
+            gov.step(None, now_s=t)
+            t += 0.02
         shifted = poses.copy()
         shifted[:, :, 0] += shift
         p.begin(cmd)
-        p.condition(shifted, joints, att, idle=False)
-        p.condition(shifted, joints, att, idle=False)
+        for _ in range(3):
+            w = p.condition(shifted, joints, att, idle=False)
+            gov.ingest(Sparse5Frame(keypoints=w[0], future_keypoints=w), now_s=t)
+            g = gov.step(None, now_s=t)
+            t += 0.02
+        outs.append(w)
+        govs.append(g)
     np.testing.assert_allclose(p1.palm_corr, p2.palm_corr, atol=1e-12)
     np.testing.assert_allclose(p1.palm_rot_corr, p2.palm_rot_corr, atol=1e-12)
+    np.testing.assert_allclose(outs[0], outs[1], atol=1e-12)
+    np.testing.assert_allclose(govs[0], govs[1], atol=1e-6)
+    rel0 = govs[0][:, :, :3] - govs[0][:1, :1, :3]
+    rel1 = govs[1][:, :, :3] - govs[1][:1, :1, :3]
+    np.testing.assert_allclose(rel0, rel1, atol=1e-6)
 
     # P1-3: deep_low -> recovery handoff must smoothly slew wrist height (no 24.7 mm jump).
     p, poses, joints, att = _standalone_g1_plus_preview(palm_feedback=True)
@@ -1254,5 +1289,33 @@ def test_v14_manip_sampling_deterministic_and_delay_transport():
     rec._deliver(None, np.full(29, 2.0), None, on_substep=lambda d: None)
     assert applied_targets == [0.0] * 5 + [1.0] * 10 + [2.0] * 5
     assert rec._applied == [-1] * 5 + [0] * 10 + [1] * 5
+
+
+def test_delay_reader_rejects_incomplete_acceptance_manifest(tmp_path):
+    import importlib.util
+    from s0_dev.stability_cases import digest
+
+    spec = importlib.util.spec_from_file_location("eval_delay10", ROOT / "scripts/eval_delay10.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    limits = json.loads((ROOT / "docs/development/stability_limits.json").read_text())["thresholds"]
+    case = {"case_id": "fake_0", "family": "walk_stop", "seed": 1, "load": 0, "kg": [0., 0.], "stages": [{"kind": "walk"}]}
+    row = {
+        "case_id": "fake_0", "case_sha256": digest(case), "family": "walk_stop", "seed": 1, "load": 0,
+        "kg": [0., 0.], "status": "completed", "stages": [], "failed": [], "onnx": "x", "yaml": "y",
+    }
+    header = dict(
+        schema="s0.stability.delay.v1", delay_ms=10, split="final_v2", manifest_sha256=digest([case]),
+        mode="end_to_end_delayed", neck="neutral_pd", feedback="b2", reference="flow_palm",
+        policy="p", versions=[], sources={}, limits=limits,
+    )
+    (tmp_path / "manifest.json").write_text(json.dumps({**header, "cases": [case]}))
+    (tmp_path / "episodes.jsonl").write_text(json.dumps(row) + "\n")
+    (tmp_path / "result.json").write_text(json.dumps({
+        **header, "onnx": "x", "yaml": "y", "episodes_sha256": digest([row]), "n": 1, "completed": 1, "passed": 1,
+    }))
+    with pytest.raises(ValueError, match="Changed delayed acceptance cases"):
+        mod.read_delay_run(tmp_path)
+
 
 
