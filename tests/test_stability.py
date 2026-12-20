@@ -211,6 +211,22 @@ def test_full_replay_and_no_ground_truth_xy(session, tmp_path, monkeypatch):
     assert missing["status"] == "missing_reference"
 
 
+@pytest.mark.parametrize(("passes", "rate", "gain"), [((7, 7, 7), .70, .10), ((8, 10, 10, 8), .90, .03)])
+def test_family_mean_at_gain_boundary(passes, rate, gain):
+    from s0_dev.stability_compare import meaningful, summarize
+
+    # Vary family sizes to distinguish the equal-weight rate from the pooled rate.
+    rows = [
+        dict(family=family, load=0, status="completed", failed=[] if i % 10 < hits else ["base"])
+        for family, hits in enumerate(passes)
+        for i in range(20 if family == 1 else 10)
+    ]
+    smcr = summarize(rows)["smcr"]
+    assert smcr == rate
+    assert meaningful(smcr, gain, .01)["supported"]
+    assert not meaningful(smcr, gain - .001, .01)["supported"]
+
+
 def test_paired_interval_resamples_whole_geometry_and_checks_identity():
     from s0_dev.stability_compare import meaningful, paired
 

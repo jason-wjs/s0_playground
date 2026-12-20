@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import Counter, defaultdict
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -68,7 +69,10 @@ def summarize(rows):
     parts = {}
     for field in ("family", "load"):
         parts[field] = {str(k): counts([r for r in rows if r[field] == k]) for k in sorted({r[field] for r in rows})}
-    return dict(**counts(rows), **parts, smcr=float(np.mean([x["rate"] for x in parts["family"].values()])),
+    # Round once so exact 70% and 90% family means use the intended gain tier.
+    families = parts["family"].values()
+    smcr = sum(Fraction(x["passed"], x["n"]) for x in families) / len(families)
+    return dict(**counts(rows), **parts, smcr=float(smcr),
                 status=Counter(r["status"] for r in rows), failed=Counter(k for r in rows for k in r["failed"]))
 
 
