@@ -205,6 +205,8 @@ class G1PlusPreview:
                 self.stationary and not self.paired_reach and z is not None and z < .65
                 and any(
                     self.palm_active[idx]
+                    and isinstance(hands[side]["waypoints"][-1], dict)
+                    and "pos" in hands[side]["waypoints"][-1]
                     and hands[side]["waypoints"][-1]["pos"][2] < z + .02
                     for idx, side in enumerate(("left", "right"))
                 )
@@ -500,15 +502,15 @@ class G1PlusPreview:
                         kp_pos, max_step = .16, .0018
                         kp_rot, max_step_r = .14, .0055
                     else:
-                        self.palm_still[idx] = int(self.palm_still[idx]) + 1 if hand_speed < .035 else 0
+                        self.palm_still[idx] = int(self.palm_still[idx]) + 1 if hand_speed < .015 else 0
                         if self.palm_still[idx] > 0:
-                            s = min(1., self.palm_still[idx] / 5.)
+                            s = min(1., self.palm_still[idx] / 6.)
                             calm = s * s * (3. - 2. * s)
                             gate = 1.
                             kp_pos = .14 * (1. - calm) + .08 * calm
-                            max_step = .0011 * (1. - calm) + .00030 * calm
+                            max_step = .0012 * (1. - calm) + .00030 * calm
                             kp_rot = .13 * (1. - calm) + .07 * calm
-                            max_step_r = .0038 * (1. - calm) + .0014 * calm
+                            max_step_r = .0040 * (1. - calm) + .0014 * calm
                         else:
                             u_h = float(np.clip((.50 - hand_speed) / .42, 0., 1.))
                             gate = .60 + .40 * u_h * u_h * (3. - 2. * u_h)

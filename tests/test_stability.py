@@ -1030,5 +1030,57 @@ def test_palm_feedback_is_bounded_phase_gated_and_freezes_on_idle(session):
             p.condition(moving, joints, attitude, idle=False)
         np.testing.assert_allclose(p.palm_corr, 0.0, atol=1e-9)
         np.testing.assert_allclose(p.palm_rot_corr, 0.0, atol=1e-9)
+        # deep_low activates only on stationary crouch + low active palm, never on forward lean or paired_reach.
+        p.begin({"pelvis_z": 0.58, "hands": {"left": {"frame": "O", "waypoints": [{"pos": [0.28, 0.20, 0.45]}]}}})
+        assert p.deep_low is True
+        p.begin({"pelvis_z": 0.68, "hands": {"left": {"frame": "O", "waypoints": [{"pos": [0.32, 0.20, 0.60]}]}}})
+        assert p.deep_low is False
+        p.begin({
+            "pelvis_z": 0.60,
+            "hands": {
+                "left": {"frame": "O", "waypoints": [{"pos": [0.30, 0.20, 0.55], "orientation": "inward"}]},
+                "right": {"frame": "O", "waypoints": [{"pos": [0.30, -0.20, 0.55], "orientation": "inward"}]},
+            },
+        })
+        assert p.paired_reach is True and p.deep_low is False
 
     session._call(probe)
+
+
+def test_op_smcr15_sustained_window_and_failed_low_denominator():
+    from s0_dev.stability_compare import summarize_op
+
+    # Case 0: passes deadline <= 15mm but spikes to 19mm inside wait window -> must fail sustained Op-SMCR@15.
+    # Case 1: passes both deadline and wait window -> passes.
+    # Case 2: fell before finishing a low stage -> its low stage must remain in denominator as failed.
+    cases = [
+        {"stages": [{"kind": "low"}]},
+        {"stages": [{"kind": "low"}]},
+        {"stages": [{"kind": "low"}]},
+    ]
+    rows = [
+        {
+            "family": "low_reach", "status": "completed", "failed": [],
+            "stages": [{
+                "kind": "low", "has_palm_target": True, "progress": 0.98,
+                "base_mm": 12.0, "yaw_deg": 2.0, "torso_deg": 3.0,
+                "palm_mm": 11.0, "palm_deg": 3.0,
+                "palm_wait_max_mm": 19.0, "palm_wait_max_deg": 4.0,
+            }],
+        },
+        {
+            "family": "low_reach", "status": "completed", "failed": [],
+            "stages": [{
+                "kind": "low", "has_palm_target": True, "progress": 0.99,
+                "base_mm": 10.0, "yaw_deg": 1.0, "torso_deg": 2.0,
+                "palm_mm": 10.0, "palm_deg": 3.0,
+                "palm_wait_max_mm": 12.0, "palm_wait_max_deg": 4.0,
+            }],
+        },
+        {"family": "low_reach", "status": "fell", "failed": ["fell"], "stages": []},
+    ]
+    op = summarize_op(rows, cases)
+    assert op["op_smcr15_deadline_passed"] == 2
+    assert op["op_smcr15_passed"] == 1
+    assert op["low_stages"] == 3 and op["low_failed"] == 2
+

@@ -59,9 +59,13 @@ class FixedDelayRecorder(st._Recorder):
 
         with patch.object(self.s.body, "step", capture):
             with super().record(seed):
-                assert self._last is not None and self._last.shape == (29,) and self.warmup == 25
+                if self._last is None or self._last.shape != (29,) or self.warmup != 25:
+                    raise RuntimeError(f"Unexpected warmup state: last={None if self._last is None else self._last.shape}, warmup={self.warmup}")
                 yield
-        assert len(self._applied) == 10 * len(self.actions) == len(self.vel)
+        if not (len(self._applied) == 10 * len(self.actions) == len(self.vel)):
+            raise RuntimeError(
+                f"Substep accounting mismatch: applied={len(self._applied)} actions={len(self.actions)} vel={len(self.vel)}"
+            )
 
     def _deliver(self, data, target, grip, *, on_substep):
         j = self._issued_count
@@ -125,6 +129,15 @@ def main():
         neck_mode=args.neck,
         reference_mode=args.reference,
     )
+    src_patterns = (
+        "scripts/eval_delay10.py", "s0_dev/stability*.py",
+        "s0_bridge/agent_api/motion_preview.py", "s0_bridge/agent_api/governor.py",
+        "web/session.py",
+    )
+    sources = {
+        str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for pat in src_patterns for p in sorted(ROOT.glob(pat))
+    }
     header = dict(
         schema="s0.stability.delay.v1",
         delay_ms=args.delay_ms,
@@ -136,6 +149,7 @@ def main():
         reference=args.reference,
         policy=str(args.policy),
         versions=[platform.python_version(), mj.__version__, ort.__version__, np.__version__],
+        sources=sources,
         limits=limits,
     )
     (out / "manifest.json").write_text(json.dumps({**header, "cases": cases}, indent=2) + "\n")
