@@ -32,8 +32,8 @@ import numpy as np
 
 ADAPTER_ID = "g1plus_b2_s0_adapter_v1"
 ENV_ADAPTER_SPEC = "HRD_B2_S0_ADAPTER_SPEC"
-REFERENCE_MODES = ("baseline", "flow", "flow_odom", "flow_palm", "flow_palm_v2")
-FLOW_COMPILER_DEFAULT_MODES = ("flow", "flow_odom", "flow_palm")
+REFERENCE_MODES = ("baseline", "flow", "flow_odom", "flow_palm", "flow_palm_v2", "flow_palm_v3")
+FLOW_COMPILER_DEFAULT_MODES = ("flow", "flow_odom", "flow_palm", "flow_palm_v3")
 
 
 @dataclass(frozen=True)
@@ -752,10 +752,11 @@ def build_g1_plus_preview(
         model,
         bodies_t,
         enc_arr,
-        odometry=reference_mode in ("flow_odom", "flow_palm", "flow_palm_v2"),
-        palm_feedback=reference_mode in ("flow_palm", "flow_palm_v2"),
+        odometry=reference_mode in ("flow_odom", "flow_palm", "flow_palm_v2", "flow_palm_v3"),
+        palm_feedback=reference_mode in ("flow_palm", "flow_palm_v2", "flow_palm_v3"),
         palm_offsets=palm_offsets,
         palm_v2=reference_mode == "flow_palm_v2",
+        palm_v3=reference_mode == "flow_palm_v3",
     )
 
 
@@ -949,6 +950,15 @@ def activate_hrd_b2_s0_adapter(config: B2S0AdapterConfig):
             self.compiler.g1_plus_flow_stance = True
         elif hasattr(self.compiler, "g1_plus_flow_stance"):
             self.compiler.g1_plus_flow_stance = False
+        if config.reference_mode == "flow_palm_v3":
+            if not hasattr(self.compiler, "g1_plus_flow_turn_preserve"):
+                raise RuntimeError(
+                    "reference_mode='flow_palm_v3' requires s0_playground with "
+                    "OnlineSparse5Compiler.g1_plus_flow_turn_preserve"
+                )
+            self.compiler.g1_plus_flow_turn_preserve = True
+        elif hasattr(self.compiler, "g1_plus_flow_turn_preserve"):
+            self.compiler.g1_plus_flow_turn_preserve = False
         return cfg
 
     def _init_preview_post_settle(sess: Any) -> None:

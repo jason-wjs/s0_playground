@@ -1409,6 +1409,7 @@ def _plan_footsteps_O(
     *,
     g1_plus_motion: bool = False,
     g1_plus_flow: bool = False,
+    g1_plus_safety: bool | None = None,
     retreat_rise: float = 0.0,
     side_time_s: float | None = None,
     forward_time_s: float = 0.0,
@@ -1470,7 +1471,7 @@ def _plan_footsteps_O(
         return span[1] > 0 and width > _g1_plus_sole_spacing(half_turn) + margin
 
     lateral = abs(target_xy[1]) > 0.08 and abs(target_xy[1]) >= 0.5 * abs(target_xy[0])
-    g1_plus_safety = g1_plus_motion or g1_plus_flow
+    g1_plus_safety = (g1_plus_motion or g1_plus_flow) if g1_plus_safety is None else bool(g1_plus_safety)
     loaded: Side | None = None
     unloaded: Side | None = None
     straight = abs(target_xy[1]) <= 0.04 and abs(turn_rad) <= 0.12
@@ -2596,6 +2597,7 @@ def compile_command(
     waypoint_release: bool = False,
     g1_plus_flow: bool = False,
     g1_plus_flow_stance: bool = False,
+    g1_plus_flow_turn_preserve: bool = False,
 ) -> CompiledTrajectory:
     """Compile a high-level ``Sparse5Command`` from live ``OnlineStartState`` into a 50 Hz trajectory."""
     t_start = time.perf_counter()
@@ -2633,6 +2635,23 @@ def compile_command(
                 offset = start.palm_pose_O(side)[0] - start.sparse5_pos_O[0]
                 carry = replace(hand, waypoints=[PalmWaypoint(offset)])
                 cmd = replace(cmd, hands={**cmd.hands, side: carry})
+
+    g1_plus_safety_preserved = g1_plus_motion or g1_plus_flow
+    if (
+        g1_plus_flow
+        and g1_plus_flow_turn_preserve
+        and cmd.base_move is not None
+        and cmd.base_move.footsteps is None
+        and cmd.base_move.target_xy is not None
+        and float(np.linalg.norm(cmd.base_move.target_xy)) > 0.25
+        and abs(float(cmd.base_move.turn_deg)) > 10.0
+    ):
+        # On combined long translation + substantial turn (e.g. diagonal walk + 25 deg
+        # turn), fall back to the standard G1+ gait while preserving loaded-foot restart
+        # and sole-spacing guards, keeping g1_plus_flow intact on straight walks, pure
+        # turns, sidesteps, carry, and crouch.
+        g1_plus_flow = False
+        g1_plus_motion = prof.name == "unitree_g1_plus"
 
     # Explicit torso targets use a level pelvis. Reject unreachable pitch instead
     # of changing the requested pose or silently saturating the waist.
@@ -2796,6 +2815,7 @@ def compile_command(
             nom,
             g1_plus_motion=g1_plus_motion,
             g1_plus_flow=g1_plus_flow,
+            g1_plus_safety=g1_plus_safety_preserved,
             retreat_rise=retreat_rise,
             side_time_s=cmd.duration_s * side_rate if side_rate else None,
             forward_time_s=forward_time_s,
@@ -3164,6 +3184,7 @@ class OnlineSparse5Compiler:
     waypoint_release: bool = False
     g1_plus_flow: bool = False
     g1_plus_flow_stance: bool = False
+    g1_plus_flow_turn_preserve: bool = False
 
     def compile(
         self,
@@ -3196,6 +3217,7 @@ class OnlineSparse5Compiler:
             g1_plus_motion=self.g1_plus_motion,
             g1_plus_flow=self.g1_plus_flow,
             g1_plus_flow_stance=self.g1_plus_flow_stance,
+            g1_plus_flow_turn_preserve=self.g1_plus_flow_turn_preserve,
             waypoint_release=self.waypoint_release,
         )
 

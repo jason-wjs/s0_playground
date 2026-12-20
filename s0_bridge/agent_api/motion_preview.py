@@ -122,6 +122,14 @@ def _inward_reach(hand):
     return isinstance(preset, str) and preset == "inward"
 
 
+def _inward_reach_z(hand):
+    points = hand.get("waypoints") or []
+    pos = points[0].get("pos") if points and isinstance(points[0], dict) else None
+    if isinstance(pos, (list, tuple, np.ndarray)) and len(pos) >= 3:
+        return float(pos[2])
+    return None
+
+
 def _is_pure_close_command(command):
     """True iff command only requests closing grip(s) with no body/waypoint/home/recover motion."""
     if not isinstance(command, dict):
@@ -170,11 +178,15 @@ class G1PlusPreview:
         palm_feedback=False,
         palm_offsets=None,
         palm_v2=False,
+        palm_v3=False,
     ):
+        if palm_v2 and palm_v3:
+            raise ValueError("palm_v2 and palm_v3 are mutually exclusive")
         self.odom = _StanceOdometry(model, bodies, encoders) if odometry else None
         self.wrists = None if bodies is None else np.asarray(bodies[2:4], dtype=int)
         self.palm_feedback = bool(palm_feedback and odometry)
         self.palm_v2 = bool(palm_v2 and self.palm_feedback)
+        self.palm_v3 = bool(palm_v3 and self.palm_feedback)
         self.palm_offsets = None
         if palm_offsets is not None:
             self.set_palm_offsets(palm_offsets)
@@ -277,7 +289,7 @@ class G1PlusPreview:
             self.palm_rot_corr.fill(0.)
             self.palm_still.fill(0)
             self.height_int = 0.
-            if self.palm_v2:
+            if self.palm_v2 or self.palm_v3:
                 self.osc_ema.fill(0.)
                 self.prev_est_palm_local = None
                 self.prev_palm_vel_local = None
@@ -292,16 +304,27 @@ class G1PlusPreview:
             if carry_release is not None and self.paired_reach:
                 self.rise_z = z
                 self.foot_gain += .30 * carry_release
-            self.paired_reach = (
-                self.stationary and z is not None and z < .74 and len(hands) == 2
-                and all(_inward_reach(h) for h in hands.values())
+            dual_inward = (
+                self.stationary and len(hands) == 2 and all(_inward_reach(h) for h in hands.values())
             )
-            self.paired_inward = bool(
-                self.palm_v2
-                and self.stationary
-                and len(hands) == 2
-                and all(_inward_reach(h) for h in hands.values())
-            )
+            self.paired_reach = bool(dual_inward and z is not None and z < .74)
+            if self.palm_v2:
+                self.paired_inward = bool(dual_inward)
+            elif self.palm_v3:
+                # Standing tabletop dual-hand inward clamp (e.g. put_bowl_sink T14/T15,
+                # pos.z >= 0.65 m with standing pelvis): prevent rigid-object integral
+                # windup while leaving crouched floor-level dual-inward reaches
+                # (e.g. floor_box T10..T12, pos.z < 0.65 m) bit-exact to flow_palm.
+                self.paired_inward = bool(
+                    dual_inward
+                    and (z is None or float(z) >= .74)
+                    and all(
+                        (wz is not None and wz >= .65)
+                        for wz in (_inward_reach_z(h) for h in hands.values())
+                    )
+                )
+            else:
+                self.paired_inward = False
             if self.palm_feedback and not self.paired_inward:
                 self.palm_active = np.array([
                     isinstance(hands.get(side), dict)
@@ -619,8 +642,9 @@ class G1PlusPreview:
             z_floor = .542
         dz = np.clip(self.height, min(0., z_floor - z.min()), max(0., .838 - z.max()))
         result[:, :2, 2] += dz
-        palm_suppressed = self.paired_reach or (self.palm_v2 and self.paired_inward)
-        if self.palm_v2 and self.palm_offsets is not None:
+        palm_damped = self.palm_v2 or self.palm_v3
+        palm_suppressed = self.paired_reach or (palm_damped and self.paired_inward)
+        if palm_damped and self.palm_offsets is not None:
             # Pure proprioceptive (encoder + attitude scratch-FK) pelvis-body-frame
             # palm oscillation monitor. Transforming into the pelvis body frame
             # removes both foot-odometry micro-steps and rigid-body pelvis rotation,
@@ -631,16 +655,20 @@ class G1PlusPreview:
             est_palms_local = np.empty((2, 3), dtype=float)
             vel_local = np.zeros((2, 3), dtype=float)
             g_v2 = np.ones(2, dtype=float)
+            hz_hi = .35 if self.palm_v3 else .38
+            hz_span = .06 if self.palm_v3 else .08
             for idx in (0, 1):
                 bid = int(self.wrists[idx])
                 b = 2 + idx
                 p_off = self.palm_offsets[idx]
+                z_rel = float(window[0, b, 2] - window[0, 0, 2])
                 est_palms_local[idx] = R_pel_T @ (
                     self.odom.fk.xpos[bid] + self.odom.fk.xmat[bid].reshape(3, 3) @ p_off
                 )
                 hand_monitored = (
                     not palm_suppressed
                     and not self._pure_close_hold
+                    and (not self.palm_v3 or z_rel > .25)
                     and (self.palm_active[idx] or np.any(self.palm_corr[idx]) or np.any(self.palm_rot_corr[idx]))
                 )
                 if self.prev_est_palm_local is not None:
@@ -670,10 +698,9 @@ class G1PlusPreview:
                         self.osc_ema[idx] = .75 * self.osc_ema[idx] + .25 * excess_v
                     else:
                         self.osc_ema[idx] = 0.
-                # Smooth high-Z workspace taper: full gain through shelf-grasp
-                # height (z_rel <= 0.30 m), tapering smoothly to 0 by 0.38 m.
-                z_rel = float(window[0, b, 2] - window[0, 0, 2])
-                u_hz = float(np.clip((.38 - z_rel) / .08, 0., 1.))
+                # Smooth high-Z workspace taper: v2 [0.30, 0.38] m; v3 [0.29, 0.35] m
+                # (100% gain at shelf grasp z_rel <= 0.29 m, 0.0 by high carry z_rel >= 0.35 m).
+                u_hz = float(np.clip((hz_hi - z_rel) / hz_span, 0., 1.))
                 g_high = u_hz * u_hz * (3. - 2. * u_hz)
                 u_osc = float(np.clip((.18 - self.osc_ema[idx]) / .10, 0., 1.))
                 g_osc = u_osc * u_osc * (3. - 2. * u_osc)
@@ -728,13 +755,13 @@ class G1PlusPreview:
                             gate = .60 + .40 * u_h * u_h * (3. - 2. * u_h)
                             kp_pos, max_step = .14, .0014
                             kp_rot, max_step_r = .13, .0045
-                    gv = float(g_v2[idx]) if self.palm_v2 else 1.
-                    if self.palm_v2 and gv <= 1.e-6:
+                    gv = float(g_v2[idx]) if palm_damped else 1.
+                    if palm_damped and gv <= 1.e-6:
                         continue
                     bid = int(self.wrists[idx])
                     p_off = self.palm_offsets[idx]
-                    max_pc = .036 * gv if self.palm_v2 else .036
-                    if not (self.palm_v2 and float(np.linalg.norm(self.palm_corr[idx])) > max_pc):
+                    max_pc = .036 * gv if palm_damped else .036
+                    if not (palm_damped and float(np.linalg.norm(self.palm_corr[idx])) > max_pc):
                         est_palm = rel_pelvis + self.odom.fk.xpos[bid] + self.odom.fk.xmat[bid].reshape(3, 3) @ p_off
                         ref_wrist_rel = raw_window[0, b, :3].copy()
                         ref_wrist_rel[:2] -= self.start_xy
@@ -752,8 +779,8 @@ class G1PlusPreview:
                             cand *= max_pc / cand_norm
                         self.palm_corr[idx] = cand
                     # Bounded SO(3) palm orientation residual, applied around the palm center.
-                    max_rc = .14 * gv if self.palm_v2 else .14
-                    if not (self.palm_v2 and float(np.linalg.norm(self.palm_rot_corr[idx])) > max_rc):
+                    max_rc = .14 * gv if palm_damped else .14
+                    if not (palm_damped and float(np.linalg.norm(self.palm_rot_corr[idx])) > max_rc):
                         q_err = quat_mul(raw_window[0, b, 3:], quat_conj(self.odom.fk.xquat[bid]))
                         rv = _quat_to_rotvec(q_err)
                         rn = float(np.linalg.norm(rv))
@@ -767,7 +794,7 @@ class G1PlusPreview:
                         if crn > max_rc:
                             cand_r *= max_rc / crn
                         self.palm_rot_corr[idx] = cand_r
-            if self.palm_v2 and not self._pure_close_hold:
+            if palm_damped and not self._pure_close_hold:
                 # Single per-tick rate-limited bleed applied uniformly on both
                 # active and idle ticks whenever high-Z or oscillation damping
                 # lowers the allowable envelope below the entry correction.

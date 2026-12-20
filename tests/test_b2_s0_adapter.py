@@ -1970,16 +1970,16 @@ def test_flow_palm_v2_round2_pure_close_steady_partial_taper_and_pelvis_frame():
     for tick in range(18):
         is_idle = 6 <= tick < 12  # active -> idle -> resumed
         out = p.condition(w_crouch, joints, attitude, idle=is_idle)
-        np.testing.assert_allclose(out[:, 2:4, :], expected_wrists, atol=1e-12)
-        np.testing.assert_allclose(p.balance, saved_bal, atol=0.0)
-        np.testing.assert_allclose(p.stance, saved_stance, atol=0.0)
+        np.testing.assert_array_equal(out[:, 2:4, :], expected_wrists)
+        np.testing.assert_array_equal(p.balance, saved_bal)
+        np.testing.assert_array_equal(p.stance, saved_stance)
         assert p.height == saved_h
         assert p.height_int == saved_hi
         assert p.reach_pitch == saved_rp
         assert p.wrist_pitch == saved_wp
-        np.testing.assert_allclose(p.wrist_z_follow, saved_wzf, atol=0.0)
-        np.testing.assert_allclose(p.palm_corr, saved_pc, atol=0.0)
-        np.testing.assert_allclose(p.palm_rot_corr, saved_rc, atol=0.0)
+        np.testing.assert_array_equal(p.wrist_z_follow, saved_wzf)
+        np.testing.assert_array_equal(p.palm_corr, saved_pc)
+        np.testing.assert_array_equal(p.palm_rot_corr, saved_rc)
 
     # P1-2: Partial-taper (z_rel = 0.34 m -> g_v2 = 0.5) bounds BOTH active and idle radial decay
     # to <= 0.80 mm/tick and <= 0.003 rad/tick for 30 mm / 0.10 rad initial corrections.
@@ -2253,3 +2253,249 @@ def test_hrd_verified_replay_lazy_hooks_and_find_spec_fresh_subprocesses(tmp_pat
                 )
                 proc = subprocess.run([sys.executable, "-c", run_code], env=env, capture_output=True, text=True, check=True)
                 assert "REPLAY_STATE_OK" in proc.stdout
+
+
+def test_flow_palm_v3_bit_exact_remote_floor_invariance_and_targeted_fixes(tmp_path):
+    """Gate 2.5 (flow_palm_v3): proves bit-exact 0.0 parity with frozen flow_palm on lr_remote_basket
+    and floor_box T09..T12 while fixing put_bowl_sink, high-Z [0.29, 0.35] m + z_rel>0.25 osc damper,
+    and combined walk+large-turn (T09) without affecting straight/short-turn/carry commands."""
+    from s0_bridge.agent_api.motion_preview import G1PlusPreview
+    from s0_data.agent_synth.online import OnlineSparse5Compiler, compile_command
+    from web.recording import replay_episode_headless, save_episode
+
+    t9 = _default_t9_yaml()
+    cfg_v1 = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm", policy_yaml=str(t9))
+    cfg_v3 = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm_v3", policy_yaml=str(t9))
+    assert cfg_v3.resolved_g1_plus_flow is True
+    assert cfg_v3.manifest_metadata()["s0_fingerprint"] != cfg_v1.manifest_metadata()["s0_fingerprint"]
+
+    # Positional constructor compatibility (g1_plus_flow_turn_preserve appended at end)
+    c_pos = OnlineSparse5Compiler(
+        50.0, 1.2, 4.0, 1.4, 2.0, 3.2, 10.0, True, None, False, False, False, True, False, True
+    )
+    assert c_pos.g1_plus_flow is True and c_pos.g1_plus_flow_turn_preserve is True
+
+    # 1. Mutual exclusion of palm_v2 and palm_v3
+    world = compose_world("unitree_g1_plus", "dex3_1", "empty_sandbox", 0, False, legacy_dex3=False)
+    model = world.model
+    data = mj.MjData(model)
+    mj.mj_forward(model, data)
+    spec = world.robot_spec
+    bids = [model.body(name).id for name in spec.sparse5_bodies]
+    enc = np.array([model.jnt_qposadr[model.joint(n).id] for n in spec.joint_names], dtype=int)
+    p_offs = [
+        (np.array([0.09, 0.04, 0.0]), np.array([1.0, 0.0, 0.0, 0.0])),
+        (np.array([0.09, -0.04, 0.0]), np.array([1.0, 0.0, 0.0, 0.0])),
+    ]
+    joints = data.qpos[enc].copy()
+    attitude = np.array([1.0, 0.0, 0.0, 0.0])
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        G1PlusPreview(model, bids, enc, odometry=True, palm_feedback=True, palm_offsets=p_offs, palm_v2=True, palm_v3=True)
+
+    # 2. Strict B2 enforcement
+    with pytest.raises(ValueError, match="require feedback_mode='b2' and strict_b2_contract=True"):
+        WebSimSession(
+            robot="unitree_g1_plus", hand_id="dex3_1", scene="empty_sandbox", seed=1,
+            paused=True, feedback_mode="b2", strict_b2_contract=False,
+            reference_mode="flow_palm_v3", policy_yaml=str(t9),
+        )
+
+    def _window(z_pel=0.78, z_wr=1.00, y_l=0.10, y_r=-0.10):
+        w = np.zeros((11, 6, 7), dtype=float)
+        w[:, :, 3] = 1.0
+        w[:, 0, 2] = z_pel
+        w[:, 1, 2] = z_pel + 0.044
+        w[:, 2, :3] = [0.35, y_l, z_wr]
+        w[:, 3, :3] = [0.35, y_r, z_wr]
+        w[:, 4, :3] = [0.0, 0.1185, 0.04]
+        w[:, 5, :3] = [0.0, -0.1185, 0.04]
+        return w
+
+    # 3. High-Z [0.29, 0.35] m taper, z_rel > 0.25 m osc_ema gate, paired_inward, and NO pure-close freeze
+    p3 = G1PlusPreview(model, bids, enc, odometry=True, palm_feedback=True, palm_offsets=p_offs, palm_v3=True)
+    reach_cmd = {"hands": {"right": {"frame": "O", "waypoints": [{"pos": [0.43, 0.02, 0.94], "orientation": "down"}]}}}
+    # (a) Low-height bounce (z_rel = 0.00 m <= 0.25 m): osc_ema MUST stay 0.0 (protects floor_box/remote!)
+    p3.begin(reach_cmd)
+    w_low = _window(z_pel=0.55, z_wr=0.55)
+    p3.condition(w_low, joints, attitude, idle=False)
+    p3.palm_corr[1] = np.array([0.020, 0.0, 0.0])
+    sh_idx = spec.joint_names.index("right_shoulder_pitch_joint")
+    for k in range(25):
+        j_osc = joints.copy()
+        j_osc[sh_idx] += 0.25 if (k % 2 == 0) else -0.25
+        p3.condition(w_low, j_osc, attitude, idle=True)
+    assert float(p3.osc_ema[1]) == 0.0
+    np.testing.assert_array_equal(p3.palm_corr[1], np.array([0.020, 0.0, 0.0]))
+
+    # (b) High-height reversal (z_rel = 0.28 m > 0.25 m, g_high=1.0): osc_ema triggers and bleeds!
+    p3.reset()
+    p3.begin(reach_cmd)
+    w_shelf = _window(z_pel=0.78, z_wr=1.06)  # z_rel = 0.28 m <= 0.29 m -> g_high = 1.0
+    p3.condition(w_shelf, joints, attitude, idle=False)
+    p3.palm_corr[1] = np.array([0.020, 0.0, 0.0])
+    for k in range(30):
+        j_osc = joints.copy()
+        j_osc[sh_idx] += 0.25 if (k % 2 == 0) else -0.25
+        p3.condition(w_shelf, j_osc, attitude, idle=True)
+    assert float(p3.osc_ema[1]) > 0.18
+    assert float(np.linalg.norm(p3.palm_corr[1])) < 0.015
+
+    # (c) Partial high-Z taper (z_rel = 0.32 m -> g_high = 0.5) bounds BOTH active and idle decay <= 0.8mm / 0.003rad
+    for is_idle in (False, True):
+        p3.reset()
+        p3.begin(reach_cmd)
+        w_half = _window(z_pel=0.78, z_wr=1.10)  # z_rel = 0.32 m -> u_hz = 0.5 -> g_high = 0.5
+        p3.condition(w_half, joints, attitude, idle=False)
+        p3.palm_corr[1] = np.array([0.030, 0.0, 0.0])
+        p3.palm_rot_corr[1] = np.array([0.10, 0.0, 0.0])
+        p3.condition(w_half, joints, attitude, idle=is_idle)
+        drop_pc = 0.030 - float(np.linalg.norm(p3.palm_corr[1]))
+        drop_rc = 0.10 - float(np.linalg.norm(p3.palm_rot_corr[1]))
+        assert 0.00079 <= drop_pc <= 0.0008 + 1e-12
+        assert 0.00299 <= drop_rc <= 0.003 + 1e-12
+
+    # (d) High carry z_rel = 0.36 m (e.g. C2v2 ep_12204 z_rel=0.373 m): g_high = 0.0 bleeds to 0.0
+    p3.reset()
+    p3.begin(reach_cmd)
+    w_carry = _window(z_pel=0.78, z_wr=1.14)  # z_rel = 0.36 m >= 0.35 m -> g_high = 0.0
+    p3.condition(w_carry, joints, attitude, idle=False)
+    p3.palm_corr[1] = np.array([0.020, 0.0, 0.0])
+    p3.palm_rot_corr[1] = np.array([0.06, 0.0, 0.0])
+    for _ in range(30):
+        p3.condition(w_carry, joints, attitude, idle=False)
+    assert float(np.linalg.norm(p3.palm_corr[1])) == 0.0
+    assert float(np.linalg.norm(p3.palm_rot_corr[1])) == 0.0
+
+    # (e) Standing dual-hand inward clamp (put_bowl_sink, pos.z>=0.65): zero windup;
+    #     crouched floor-level dual-hand inward reach (floor_box T12, pos.z<0.65): stays palm_active!
+    bowl_cmd = {
+        "hands": {
+            "left": {"frame": "O", "waypoints": [{"pos": [0.32, 0.07, 0.945], "orientation": "inward"}], "grip": "power"},
+            "right": {"frame": "O", "waypoints": [{"pos": [0.32, -0.01, 0.945], "orientation": "inward"}], "grip": "power"},
+        }
+    }
+    p3.reset()
+    p3.begin(bowl_cmd)
+    assert p3.paired_inward is True and p3.paired_reach is False and not p3.palm_active.any()
+    w_bowl = _window(z_pel=0.78, z_wr=0.95, y_l=0.05, y_r=-0.05)
+    for _ in range(15):
+        p3.condition(w_bowl, joints, attitude, idle=False)
+    assert float(np.linalg.norm(p3.palm_corr)) == 0.0 and float(np.linalg.norm(p3.palm_rot_corr)) == 0.0
+
+    floor_t12_cmd = {
+        "hands": {
+            "left": {"frame": "O", "waypoints": [{"pos": [0.34, 0.16, 0.42], "orientation": "inward"}], "grip": "power"},
+            "right": {"frame": "O", "waypoints": [{"pos": [0.34, -0.16, 0.42], "orientation": "inward"}], "grip": "power"},
+        }
+    }
+    p3.reset()
+    p3.begin(floor_t12_cmd)
+    assert p3.paired_inward is False and p3.paired_reach is False and bool(p3.palm_active.all())
+
+    # (f) Pure close does NOT freeze palm_corr in v3 (preserves lr_remote_basket T15 natural settle!)
+    p3.reset()
+    p3.begin(reach_cmd)
+    p3.condition(w_low, joints, attitude, idle=False)
+    p3.palm_corr[1] = np.array([0.015, 0.0, 0.010])
+    p3.begin({"hands": {"right": {"grip": "power", "grip_at": "start"}}})
+    assert p3._pure_close_hold is False
+    assert float(np.linalg.norm(p3.palm_corr[1])) == 0.0
+
+    # 4. Compiler g1_plus_flow_turn_preserve targeted scope + loaded-foot restart guard
+    #    + BIT-EXACT Web parity with flow_palm on BOTH lr_remote_basket AND floor_box!
+    rem_cmds = [
+        {"pelvis_z": 0.55, "torso_rpy_deg": [0, 25, 0], "auto_slow": True, "hands": {"right": {"frame": "O", "waypoints": [{"pos": [0.24, -0.29, 0.78], "orientation": "inward"}]}}, "duration_s": 1.3},
+        {"auto_slow": True, "hands": {"right": {"frame": "O", "waypoints": [{"pos": [0.4136, -0.2504, 0.5506], "orientation": "down"}]}}, "duration_s": 0.85},
+        {"hands": {"right": {"grip": "power", "grip_at": "start"}}, "duration_s": 0.58},
+    ]
+    floor_cmds = [
+        {"pelvis_z": 0.545, "torso_rpy_deg": [0, 25, 0], "auto_slow": True, "hands": {
+            "left": {"frame": "O", "waypoints": [{"pos": [0.34, 0.24, 0.45], "orientation": "inward"}]},
+            "right": {"frame": "O", "waypoints": [{"pos": [0.34, -0.24, 0.45], "orientation": "inward"}]},
+        }, "duration_s": 1.6},
+        {"auto_slow": True, "hands": {
+            "left": {"frame": "O", "waypoints": [{"pos": [0.34, 0.16, 0.45], "orientation": "inward"}], "grip": "power"},
+            "right": {"frame": "O", "waypoints": [{"pos": [0.34, -0.16, 0.45], "orientation": "inward"}], "grip": "power"},
+        }, "duration_s": 1.0},
+        {"pelvis_z": 0.76, "torso_rpy_deg": [0, 5, 0], "auto_slow": True, "hands": {
+            "left": {"frame": "pelvis", "grip": "power"},
+            "right": {"frame": "pelvis", "grip": "power"},
+        }, "duration_s": 1.5},
+    ]
+    qpos_rem, qpos_floor = {}, {}
+    ep_dir = tmp_path / "v3_remote_ep"
+    for rm, cfg in (("flow_palm", cfg_v1), ("flow_palm_v3", cfg_v3)):
+        with WebSimSession(
+            robot="unitree_g1_plus", hand_id="dex3_1", scene="empty_sandbox", seed=1,
+            paused=True, feedback_mode="b2", strict_b2_contract=True, b2_s0_adapter=cfg,
+        ) as s:
+            if rm == "flow_palm_v3":
+                start = s._start()
+                # Combined walk+large-turn (T09) matches baseline G1+ gait (g1_plus_motion=True, g1_plus_flow=False) bit-for-bit
+                t09 = {"base_move": {"target_xy": [0.98, 0.1959], "turn_deg": -25.3025}, "duration_s": 3.9, "wait_s": 0.3}
+                tr_v3 = compile_command(start, t09, g1_plus_motion=False, g1_plus_flow=True, g1_plus_flow_turn_preserve=True)
+                tr_base = compile_command(start, t09, g1_plus_motion=True, g1_plus_flow=False)
+                np.testing.assert_array_equal(tr_v3.sparse5_pos_O, tr_base.sparse5_pos_O)
+                np.testing.assert_array_equal(tr_v3.sparse5_quat_O, tr_base.sparse5_quat_O)
+                # Straight/diagonal turn=0 (FB_T03) and short turn (dist<0.04) stay bit-exact identical to g1_plus_flow=True
+                for kept_cmd in (
+                    {"base_move": {"target_xy": [0.9431, -0.3325], "turn_deg": 0.0}, "duration_s": 3.53, "wait_s": 0.45},
+                    {"base_move": {"target_xy": [0.5847, -0.1946], "turn_deg": -6.3}, "duration_s": 2.52, "wait_s": 0.45},
+                    {"base_move": {"target_xy": [0.036, 0.0], "turn_deg": 25.0}, "duration_s": 1.2},
+                ):
+                    ta = compile_command(start, kept_cmd, g1_plus_motion=False, g1_plus_flow=True, g1_plus_flow_turn_preserve=True)
+                    tb = compile_command(start, kept_cmd, g1_plus_motion=False, g1_plus_flow=True)
+                    np.testing.assert_array_equal(ta.sparse5_pos_O, tb.sparse5_pos_O)
+                    np.testing.assert_array_equal(ta.sparse5_quat_O, tb.sparse5_quat_O)
+                # Gate 2.5 P1 regression: loaded-foot restart guard preserved across BOTH unitree_g1_plus & unitree_g1
+                # even when turn_preserve disables g1_plus_flow (dist=0.26m > 0.25m, |turn_deg|=12 deg > 10 deg)
+                from dataclasses import replace as _dc_replace
+                from s0_data.agent_synth.online import _plan_footsteps_O
+                for robot_name in ("unitree_g1_plus", "unitree_g1"):
+                    prof_r = _dc_replace(start.profile, name=robot_name)
+                    for lat_shift, turn_deg, expected_first in ((0.070, 12.0, "right"), (-0.070, -12.0, "left")):
+                        pos_asym = start.sparse5_pos_O.copy()
+                        pos_asym[4, :2] = [0.0, start.nominal_pose.half_stance_y - lat_shift]
+                        pos_asym[5, :2] = [0.0, -start.nominal_pose.half_stance_y - lat_shift]
+                        st_asym = _dc_replace(start, sparse5_pos_O=pos_asym, profile=prof_r)
+                        cmd_asym = {"base_move": {"target_xy": [0.26, 0.0], "turn_deg": turn_deg}, "duration_s": 2.0, "auto_slow": False}
+                        tr_asym = compile_command(
+                            st_asym, cmd_asym, g1_plus_motion=False, g1_plus_flow=True, g1_plus_flow_turn_preserve=True
+                        )
+                        assert abs((len(tr_asym.sparse5_pos_O) - 1) / tr_asym.fps - 2.0) < 1e-6
+                        # First moving ankle must be the unloaded foot, not the loaded foot
+                        l_move = np.linalg.norm(tr_asym.sparse5_pos_O[:, 4, :2] - pos_asym[4, :2], axis=1)
+                        r_move = np.linalg.norm(tr_asym.sparse5_pos_O[:, 5, :2] - pos_asym[5, :2], axis=1)
+                        t_l = int(np.argmax(l_move > 0.005))
+                        t_r = int(np.argmax(r_move > 0.005))
+                        actual_first = "left" if t_l < t_r else "right"
+                        assert actual_first == expected_first
+                        # Verify planner directly matches frozen flow lead foot
+                        from s0_data.agent_synth.online import parse_command as _parse_cmd
+                        bm = _parse_cmd(cmd_asym).base_move
+                        steps_v3, _, _ = _plan_footsteps_O(
+                            st_asym, bm, prof_r, start.nominal_pose,
+                            g1_plus_motion=(robot_name == "unitree_g1_plus"), g1_plus_flow=False, g1_plus_safety=True,
+                        )
+                        assert steps_v3[0][0] == expected_first
+            for c in rem_cmds:
+                res = s.execute(c, observe=False)
+                assert res["status"] == "ok"
+            qpos_rem[rm] = np.array([fr["qpos"] for fr in s.frames])
+            if rm == "flow_palm_v3":
+                save_episode(s, ep_dir)
+        with WebSimSession(
+            robot="unitree_g1_plus", hand_id="dex3_1", scene="empty_sandbox", seed=1,
+            paused=True, feedback_mode="b2", strict_b2_contract=True, b2_s0_adapter=cfg,
+        ) as s_fl:
+            for c in floor_cmds:
+                res = s_fl.execute(c, observe=False)
+                assert res["status"] == "ok"
+            qpos_floor[rm] = np.array([fr["qpos"] for fr in s_fl.frames])
+    # Bit-exact 0.0 trajectory parity with frozen flow_palm on BOTH lr_remote_basket AND floor_box!
+    np.testing.assert_array_equal(qpos_rem["flow_palm_v3"], qpos_rem["flow_palm"])
+    np.testing.assert_array_equal(qpos_floor["flow_palm_v3"], qpos_floor["flow_palm"])
+    rep = replay_episode_headless(ep_dir)
+    assert rep["max_qpos_diff"] == 0.0
+    man = json.loads((ep_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert man["reference_mode"] == "flow_palm_v3" and man["g1_plus_flow"] is True
