@@ -505,15 +505,15 @@ class G1PlusPreview:
                             s = min(1., self.palm_still[idx] / 5.)
                             calm = s * s * (3. - 2. * s)
                             gate = 1.
-                            kp_pos = .13 * (1. - calm) + .08 * calm
-                            max_step = .0010 * (1. - calm) + .00030 * calm
-                            kp_rot = .12 * (1. - calm) + .07 * calm
-                            max_step_r = .0035 * (1. - calm) + .0014 * calm
+                            kp_pos = .14 * (1. - calm) + .08 * calm
+                            max_step = .0011 * (1. - calm) + .00030 * calm
+                            kp_rot = .13 * (1. - calm) + .07 * calm
+                            max_step_r = .0038 * (1. - calm) + .0014 * calm
                         else:
                             u_h = float(np.clip((.50 - hand_speed) / .42, 0., 1.))
                             gate = .60 + .40 * u_h * u_h * (3. - 2. * u_h)
-                            kp_pos, max_step = .13, .0013
-                            kp_rot, max_step_r = .12, .0042
+                            kp_pos, max_step = .14, .0014
+                            kp_rot, max_step_r = .13, .0045
                     bid = int(self.wrists[idx])
                     p_off = self.palm_offsets[idx]
                     est_palm = est_pelvis + self.odom.fk.xpos[bid] + self.odom.fk.xmat[bid].reshape(3, 3) @ p_off
@@ -527,8 +527,8 @@ class G1PlusPreview:
                         step_vec *= max_step / step_norm
                     cand = self.palm_corr[idx] + step_vec
                     cand_norm = float(np.linalg.norm(cand))
-                    if cand_norm > .032:
-                        cand *= .032 / cand_norm
+                    if cand_norm > .036:
+                        cand *= .036 / cand_norm
                     self.palm_corr[idx] = cand
                     # Bounded SO(3) palm orientation residual, applied around the palm center.
                     q_err = quat_mul(window[0, b, 3:], quat_conj(self.odom.fk.xquat[bid]))
