@@ -117,7 +117,7 @@ class ComposedWorld:
 
 def compose_world(
     robot="unitree_g1", hand_id="none", scene="empty_sandbox", seed=0, closed_chain=None,
-    *, legacy_dex3=False, neck_mode="neutral_pd",
+    *, legacy_dex3=False, neck_mode="neutral_pd", release_mode="legacy",
 ):
     spec = robot_spec(robot)
     if closed_chain is None:
@@ -153,7 +153,9 @@ def compose_world(
 
         audit.update(verify_attached_hand_invariants(model, spec, hand_id, meta))
         audit["distal_mass_kg"] = {side: row["mass_kg"] for side, row in audit["sides"].items()}
-        controller = HandController(model, hand_id, meta, legacy_dex3=legacy_dex3)
+        controller = HandController(
+            model, hand_id, meta, legacy_dex3=legacy_dex3, release_mode=release_mode
+        )
     return ComposedWorld(
         model, spec, hand_id, closed_chain, scene, "web_head_cam", joints, controller, audit, seed, legacy_dex3, neck_mode
     )

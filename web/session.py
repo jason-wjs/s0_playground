@@ -32,18 +32,22 @@ from s0_bridge.agent_api.governor import AgentCommandGovernor, GovernorConfig
 from s0_bridge.agent_api.odometry import G1Odometry
 from s0_bridge.agent_api.schema import Sparse5Frame
 from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig, Sparse5RuntimePolicy
-from s0_data.agent_synth.core.geometry import quat_from_yaw
+from s0_data.agent_synth.core.geometry import quat_continuity_wxyz, quat_from_yaw, quat_rotate_vec
 from s0_data.agent_synth.online import (
     CommandRejectedError,
     ObsFrameO,
     OnlineSparse5Compiler,
     OnlineStartState,
     Sparse5Command,
+    _measure_peak_speeds,
+    _shoulder_offset_in_torso,
     palm_axes_from_quat,
     parse_command,
     pelvis_z_bounds,
+    quat_angle_rad,
     resolve_measured_waypoints,
     se2_from_pelvis,
+    wrist_reach_limit,
     wrist_to_palm_pose,
     yaw_from_quat_wxyz,
 )
@@ -298,6 +302,53 @@ def _validate_strict_b2_command(command, gaze_capability):
         raise CommandRejectedError("INVALID_SCHEMA", f"Invalid strict B2 command: {exc}") from exc
 
 
+def _min_jerk(u: np.ndarray) -> np.ndarray:
+    u = np.clip(u, 0.0, 1.0)
+    return u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+
+
+def _quat_slerp_vec_wxyz(q0: np.ndarray, q1: np.ndarray, u: np.ndarray) -> np.ndarray:
+    """Vectorized unit-quaternion slerp over array u of shape (N,) -> (N, 4)."""
+    q0 = np.asarray(q0, dtype=np.float64)
+    q1 = np.asarray(q1, dtype=np.float64)
+    q0 = q0 / max(1e-12, float(np.linalg.norm(q0)))
+    q1 = q1 / max(1e-12, float(np.linalg.norm(q1)))
+    dot = float(np.dot(q0, q1))
+    if dot < 0.0:
+        q1 = -q1
+        dot = -dot
+    u_col = np.asarray(u, dtype=np.float64)[:, None]
+    if dot > 0.9995:
+        out = (1.0 - u_col) * q0[None, :] + u_col * q1[None, :]
+        return out / np.maximum(1e-12, np.linalg.norm(out, axis=-1, keepdims=True))
+    theta = math.acos(min(1.0, max(-1.0, dot)))
+    return (np.sin((1.0 - u_col) * theta) * q0[None, :] + np.sin(u_col * theta) * q1[None, :]) / math.sin(theta)
+
+
+def _is_pure_grip_command(body, *, waypoint_release: bool = False) -> bool:
+    """True iff the canonical parsed Sparse5Command only changes grip in place."""
+    if not isinstance(body, (dict, Sparse5Command)):
+        return False
+    try:
+        cmd = parse_command(body, waypoint_release=waypoint_release)
+    except (ValueError, TypeError):
+        return False
+    if (
+        cmd.base_move is not None
+        or cmd.pelvis_z is not None
+        or cmd.torso_rpy_deg is not None
+        or cmd.ankles is not None
+        or cmd.recover
+        or cmd.arm_mode != "auto"
+        or not cmd.hands
+    ):
+        return False
+    return all(
+        (not hand.waypoints) and (not hand.home) and (hand.grip is not None)
+        for hand in cmd.hands.values()
+    )
+
+
 def _stationary(command, grip):
     if command.get("arm_mode", "auto") != "auto" or any(command.get(k) for k in ("base_move", "ankles", "recover")):
         return False
@@ -433,14 +484,23 @@ class WebSimSession:
         strict_b2_contract: bool = False,
         sim_time_budget_s: float | None = None,
         waypoint_release: bool | None = None,
+        release_mode: str | None = None,
     ):
         if world is not None and neck_mode is not None and world.neck_mode != neck_mode:
             raise ValueError("Requested neck mode differs from the composed world")
+        if release_mode is not None and release_mode not in ("legacy", "v6"):
+            raise ValueError(f"Unknown release_mode {release_mode!r}; expected 'legacy' or 'v6'")
+        resolved_release = ("v6" if strict_b2_contract else "legacy") if release_mode is None else release_mode
         if gaze_capability is None:
             gaze_capability = "stabilize" if strict_b2_contract else "full"
         self.world = world or compose_world(
-            robot, hand_id, scene, seed or 0, closed_chain, legacy_dex3=legacy_dex3, neck_mode=neck_mode or "neutral_pd"
+            robot, hand_id, scene, seed or 0, closed_chain,
+            legacy_dex3=legacy_dex3, neck_mode=neck_mode or "neutral_pd",
+            release_mode=resolved_release,
         )
+        self.release_mode = resolved_release
+        if world is not None and hasattr(self.world.hand_controller, "set_release_mode"):
+            self.world.hand_controller.set_release_mode(resolved_release)
         self.model = self.world.model
         self.spec = self.world.robot_spec
         self.robot = self.spec.name
@@ -1077,6 +1137,166 @@ class WebSimSession:
                         continue
             raise CommandRejectedError("STALE_MEASUREMENT", "Surface changed or out of view. Measure again.")
 
+    def _smooth_pure_grip_trajectory(self, traj, body, start):
+        """Rewrite a pure-grip trajectory smoothly from post-anchor governed pose to compiled rest.
+
+        Runs BEFORE `control_intervals(stop)` so exact motion/wait counts, finger_schedule,
+        observe_at / pause_after_observe truncation, compiler speed limits, auto_slow stretching,
+        spherical wrist reachability, and both O-frame and W-frame coordinates stay 100% consistent.
+        Pure / side-effect free (never mutates self._anchor).
+        """
+        comp = self.compiler
+        fps = float(comp.fps)
+        cmd = parse_command(body, waypoint_release=comp.waypoint_release)
+        use_auto_slow = comp.auto_slow if cmd.auto_slow is None else bool(cmd.auto_slow)
+        p0_w = self.governor._last_safe_frame.astype(np.float64)
+        p1_pos_w = traj.sparse5_pos_W[-1].astype(np.float64)
+        p1_quat_w = traj.sparse5_quat_W[-1].astype(np.float64)
+        n_wait = int(round(cmd.wait_s * fps)) if cmd.wait_s > 0.0 else 0
+        wait_dur_s = n_wait / fps
+        n_motion = max(2, len(traj.sparse5_pos_W) - n_wait)
+        motion_dur_s = (n_motion - 1) / fps
+        max_motion_dur = comp.max_duration_s - wait_dur_s
+        stretched = bool(traj.notes.get("stretched", False))
+        stretched_duration_s = traj.notes.get("stretched_duration_s")
+
+        for _iter in range(7):
+            u = np.linspace(0.0, 1.0, n_motion, dtype=np.float64)
+            s_u = _min_jerk(u)
+            pos_m_w = np.empty((n_motion, 6, 3), dtype=np.float64)
+            quat_m_w = np.empty((n_motion, 6, 4), dtype=np.float64)
+            for idx in range(6):
+                pos_m_w[:, idx, :] = p0_w[idx, :3][None, :] + s_u[:, None] * (p1_pos_w[idx] - p0_w[idx, :3])[None, :]
+                quat_m_w[:, idx, :] = _quat_slerp_vec_wxyz(p0_w[idx, 3:], p1_quat_w[idx], s_u)
+            quat_m_w = quat_continuity_wxyz(quat_m_w)
+            pos_m_O, quat_m_O = start.obs_frame.world_to_O_pose(pos_m_w, quat_m_w)
+            quat_m_O = quat_continuity_wxyz(quat_m_O)
+
+            speeds, _, _ = _measure_peak_speeds(pos_m_O, quat_m_O, cmd, fps)
+            # Enforce BOTH pelvis-relative (from _measure_peak_speeds) AND world-frame wrist speeds.
+            for w_idx in (2, 3):
+                w_lin_w = float(np.linalg.norm(np.diff(pos_m_O[:, w_idx], axis=0), axis=-1).max() * fps)
+                w_ang_w = float(quat_angle_rad(quat_m_O[:-1, w_idx], quat_m_O[1:, w_idx]).max() * fps)
+                speeds["max_wrist_speed_mps"] = max(speeds["max_wrist_speed_mps"], w_lin_w)
+                speeds["max_wrist_ang_speed_radps"] = max(speeds["max_wrist_ang_speed_radps"], w_ang_w)
+
+            ratio = max(
+                speeds["max_wrist_speed_mps"] / max(comp.max_wrist_speed_mps, 1e-6),
+                speeds["max_wrist_ang_speed_radps"] / max(comp.max_wrist_ang_speed_radps, 1e-6),
+                speeds["max_base_speed_mps"] / max(comp.max_base_speed_mps, 1e-6),
+                speeds["max_base_yaw_speed_radps"] / max(comp.max_base_yaw_speed_radps, 1e-6),
+                speeds["max_ankle_speed_mps"] / max(comp.max_ankle_speed_mps, 1e-6),
+            )
+            if ratio <= 1.0 + 1e-3:
+                break
+
+            raw_needed = motion_dur_s * ratio
+            needed_dur = max(motion_dur_s, raw_needed * 1.03)
+            if needed_dur > max_motion_dur + 1e-6 and raw_needed <= max_motion_dur + 1e-6:
+                needed_dur = max_motion_dur
+            if not use_auto_slow or _iter == 6 or needed_dur > max_motion_dur + 1e-6:
+                raise CommandRejectedError(
+                    "SPEED_LIMIT",
+                    f"Pure-grip smooth transition exceeds compiler velocity limits ("
+                    f"wrist={speeds['max_wrist_speed_mps']:.2f}/{comp.max_wrist_speed_mps:.2f} m/s, "
+                    f"wrist_ang={speeds['max_wrist_ang_speed_radps']:.2f}/{comp.max_wrist_ang_speed_radps:.2f} rad/s, "
+                    f"base={speeds['max_base_speed_mps']:.2f}/{comp.max_base_speed_mps:.2f} m/s, "
+                    f"base_yaw={speeds['max_base_yaw_speed_radps']:.2f}/{comp.max_base_yaw_speed_radps:.2f} rad/s, "
+                    f"ankle={speeds['max_ankle_speed_mps']:.2f}/{comp.max_ankle_speed_mps:.2f} m/s; "
+                    f"needs {needed_dur:.2f} s, budget={max_motion_dur:.2f} s, auto_slow={use_auto_slow}).",
+                    {
+                        **{k: round(v, 4) for k, v in speeds.items()},
+                        "needed_duration_s": round(needed_dur, 4),
+                        "max_motion_dur_s": round(max_motion_dur, 4),
+                        "auto_slow": use_auto_slow,
+                    },
+                )
+            n_motion = max(n_motion + 1, int(math.ceil(needed_dur * fps)) + 1)
+            if (n_motion - 1) / fps > max_motion_dur + 1e-6:
+                n_motion = max(2, int(math.floor(max_motion_dur * fps + 1e-6)) + 1)
+            motion_dur_s = (n_motion - 1) / fps
+            stretched = True
+            stretched_duration_s = round(motion_dur_s, 4)
+
+        if motion_dur_s + wait_dur_s > comp.max_duration_s + 1e-6:
+            raise CommandRejectedError(
+                "DURATION_LIMIT",
+                f"Compiled duration {motion_dur_s + wait_dur_s:.2f} s exceeds max_duration_s={comp.max_duration_s:.2f} s.",
+                {"motion_duration_s": round(motion_dur_s, 4), "wait_s": round(wait_dur_s, 4), "max_duration_s": round(comp.max_duration_s, 4)},
+            )
+
+        # Validate spherical arm reachability for BOTH rewritten wrists along the smoothed path
+        # (allow existing pre-anchor start offset without letting smoothing move either wrist further beyond max_reach).
+        prof = start.profile
+        max_reach = wrist_reach_limit(prof)
+        torso_pos = pos_m_O[:, 1]
+        torso_quat = quat_m_O[:, 1]
+        for side, w_idx in (("left", 2), ("right", 3)):
+            sh_local = np.broadcast_to(_shoulder_offset_in_torso(prof, side), (n_motion, 3))
+            shoulder_pos = torso_pos + quat_rotate_vec(torso_quat, sh_local)
+            dists = np.linalg.norm(pos_m_O[:, w_idx] - shoulder_pos, axis=-1)
+            allowed = max(max_reach, float(dists[0]) + 1e-4)
+            worst_idx = int(np.argmax(dists))
+            if float(dists[worst_idx]) > allowed:
+                raise CommandRejectedError(
+                    "UNREACHABLE_WRIST",
+                    f"{side} wrist at smoothed frame {worst_idx} is {dists[worst_idx]:.3f} m from shoulder "
+                    f"(limit {allowed:.3f} m).",
+                    {"side": side, "frame_index": worst_idx, "dist_m": round(float(dists[worst_idx]), 4), "max_reach_m": round(max_reach, 4)},
+                )
+
+        # Rebuild finger_schedule aligned with exact final n_motion (start=0, end=n_motion-1)
+        finger_schedule: list[tuple[int, str, str]] = []
+        for side in SIDES:
+            hcmd = cmd.hands.get(side)
+            if hcmd is not None and hcmd.grip is not None:
+                f_idx = 0 if hcmd.grip_at == "start" else (n_motion - 1)
+                finger_schedule.append((f_idx, side, hcmd.grip))
+        finger_schedule.sort(key=lambda item: (item[0], item[1]))
+
+        if n_wait > 0:
+            pos_w = np.concatenate([pos_m_w, np.repeat(pos_m_w[-1:], n_wait, axis=0)], axis=0)
+            quat_w = np.concatenate([quat_m_w, np.repeat(quat_m_w[-1:], n_wait, axis=0)], axis=0)
+            pos_O = np.concatenate([pos_m_O, np.repeat(pos_m_O[-1:], n_wait, axis=0)], axis=0)
+            quat_O = np.concatenate([quat_m_O, np.repeat(quat_m_O[-1:], n_wait, axis=0)], axis=0)
+        else:
+            pos_w, quat_w, pos_O, quat_O = pos_m_w, quat_m_w, pos_m_O, quat_m_O
+
+        palm_pos_w = {}
+        palm_quat_w = {}
+        for i, side in enumerate(SIDES, 2):
+            pp, pq = wrist_to_palm_pose(pos_w[:, i, :], quat_w[:, i, :], *self._offsets[i - 2])
+            palm_pos_w[side] = pp.astype(np.float32)
+            palm_quat_w[side] = quat_continuity_wxyz(pq).astype(np.float32)
+
+        n_total = pos_w.shape[0]
+        notes = {
+            **traj.notes,
+            "duration_s": round((n_total - 1) / fps, 4),
+            "motion_duration_s": round(motion_dur_s, 4),
+            "wait_s": round(n_wait / fps, 4),
+            "stretched": stretched,
+            "stretched_duration_s": stretched_duration_s,
+            "num_frames": n_total,
+            "max_wrist_speed_mps": round(speeds["max_wrist_speed_mps"], 4),
+            "max_wrist_ang_speed_radps": round(speeds["max_wrist_ang_speed_radps"], 4),
+            "max_base_speed_mps": round(speeds["max_base_speed_mps"], 4),
+            "max_base_yaw_speed_radps": round(speeds["max_base_yaw_speed_radps"], 4),
+            "max_ankle_speed_mps": round(speeds["max_ankle_speed_mps"], 4),
+            "pure_grip_smooth": True,
+        }
+        return replace(
+            traj,
+            sparse5_pos_W=pos_w.astype(np.float32),
+            sparse5_quat_W=quat_w.astype(np.float32),
+            sparse5_pos_O=pos_O.astype(np.float32),
+            sparse5_quat_O=quat_O.astype(np.float32),
+            palm_target_pos_W=palm_pos_w,
+            palm_target_quat_W=palm_quat_w,
+            finger_schedule=finger_schedule,
+            notes=notes,
+        )
+
     def _compile(self, command, observation_id=None, frame=None, *, agent=False):
         if observation_id is not None:
             if observation_id not in self._obs or (
@@ -1131,6 +1351,14 @@ class WebSimSession:
                 raise CommandRejectedError(
                     "INVALID_GRIP", "Bare wrists cannot grasp. Select a hand in Session Setup and reset."
                 )
+        if (
+            self.release_mode == "v6"
+            and self.feedback_mode == "b2"
+            and traj.notes["motion_duration_s"] > 0
+            and self.governor._last_safe_frame is not None
+            and _is_pure_grip_command(body, waypoint_release=self.compiler.waypoint_release)
+        ):
+            traj = self._smooth_pure_grip_trajectory(traj, body, start)
         if self.feedback_mode == "b2":
             fractions = command.get("observe_at", [])
             if not fractions and ("observe_at" in command or command.get("pause_after_observe")):
@@ -1296,7 +1524,11 @@ class WebSimSession:
         for t in range(limit):
             if self._cancel.is_set() or self._closed.is_set():
                 break
-            if t == 0 and self.feedback_mode == "b2" and traj.notes["motion_duration_s"]:
+            if t == 0 and self.feedback_mode == "b2" and traj.notes.get("pure_grip_smooth"):
+                # The smooth pure-grip trajectory already starts at the post-anchor
+                # governed pose; clear the stale pre-release anchor without stepping.
+                self._anchor = None
+            elif t == 0 and self.feedback_mode == "b2" and traj.notes["motion_duration_s"]:
                 # With no hand instruction, a rising step can leave both
                 # empty palms extended. Track their compiled contact-height
                 # endpoints, never override a pelvis-relative carry or grip.

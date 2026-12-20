@@ -217,15 +217,43 @@ class _GripRamp:
     release_pose: np.ndarray | None
 
 
+def _min_jerk(u: np.ndarray | float) -> np.ndarray | float:
+    u = np.clip(u, 0.0, 1.0)
+    return u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
+
+
+# Dex3 wide-open thumb_1 retraction (rad, well within +/-0.7243 hardware limit,
+# zero self-collision) prevents the thumb from closing back into wide objects
+# (e.g. 64 mm cans/books) during open.
+_DEX3_V6_OPEN_THUMB1_RAD = 0.65
+# Distal-first opening schedule within the 0.24 s post-unload extension phase
+# for joint order [thumb_0, thumb_1, thumb_2, middle_0, middle_1, index_0, index_1].
+_DEX3_V6_OPEN_START_S = np.array([0.03, 0.00, 0.00, 0.03, 0.00, 0.03, 0.00], dtype=np.float64)
+_DEX3_V6_OPEN_SPAN_S = np.array([0.21, 0.20, 0.14, 0.21, 0.14, 0.21, 0.14], dtype=np.float64)
+_DEX3_V6_RELEASE_MODES = ("legacy", "v6")
+
+
 class HandController:
     """Independent left and right joint-space PD, with torque limits in N m."""
 
-    def __init__(self, model: mj.MjModel, hand_id: str, attach_meta: dict, *, legacy_dex3=False, joint_prefix=""):
+    def __init__(
+        self,
+        model: mj.MjModel,
+        hand_id: str,
+        attach_meta: dict,
+        *,
+        legacy_dex3=False,
+        joint_prefix="",
+        release_mode: str = "legacy",
+    ):
         if attach_meta["hand_id"] != hand_id:
             raise ValueError("Attachment metadata does not match the requested hand")
+        if release_mode not in _DEX3_V6_RELEASE_MODES:
+            raise ValueError(f"Unknown release_mode {release_mode!r}; expected {_DEX3_V6_RELEASE_MODES}")
         self.model = model
         self.hand = load_hand_manifest(hand_id)
         self.smooth_grip = hand_id == "dex3_1" and not legacy_dex3
+        self.release_mode = release_mode
         if self.smooth_grip:
             from harness.env_adapter import DEX3_JOINT_SUFFIXES, DEX3_PRESETS
 
@@ -263,11 +291,45 @@ class HandController:
             self._mounts[side] = _subtree(model, model.body_parentid[root])
         self._q = model.jnt_qposadr[joints]
         self._v = model.jnt_dofadr[joints]
+        self._jnt_range = model.jnt_range[joints].copy()
         self._act = np.asarray(actuators)
         self._target = np.zeros(len(joints))
         self._modes: dict[str, str] = {}
         self._ramps: dict[str, _GripRamp] = {}
+        self._base_open = {side: self._targets[side]["open"].copy() for side in _SIDES}
+        self.set_release_mode(release_mode)
+
+    def set_release_mode(self, mode: str) -> None:
+        if mode not in _DEX3_V6_RELEASE_MODES:
+            raise ValueError(f"Unknown release_mode {mode!r}; expected {_DEX3_V6_RELEASE_MODES}")
+        self.release_mode = mode
+        for side in _SIDES:
+            open_target = self._base_open[side].copy()
+            if self.smooth_grip and mode == "v6":
+                # Index 1 is {side}_hand_thumb_1_joint (+ opens right, - opens left).
+                open_target[1] = _DEX3_V6_OPEN_THUMB1_RAD if side == "right" else -_DEX3_V6_OPEN_THUMB1_RAD
+            self._targets[side]["open"] = open_target
         self.reset()
+
+    def _monotonic_open_target(self, side: str, release_pose: np.ndarray) -> np.ndarray:
+        """Compute v6 wide-open target while guaranteeing no joint drives in the closing direction."""
+        sl = self._slices[side]
+        lo = self._jnt_range[sl, 0]
+        hi = self._jnt_range[sl, 1]
+        tgt = self._targets[side]["open"].copy()
+        if side == "right":
+            # Right hand: thumb_1/thumb_2 open +, middle/index open -
+            tgt[1] = min(float(hi[1]), max(float(release_pose[1]), float(tgt[1])))
+            tgt[2] = min(float(hi[2]), max(float(release_pose[2]), float(tgt[2])))
+            for k in (3, 4, 5, 6):
+                tgt[k] = max(float(lo[k]), min(float(release_pose[k]), float(tgt[k])))
+        else:
+            # Left hand: thumb_1/thumb_2 open -, middle/index open +
+            tgt[1] = max(float(lo[1]), min(float(release_pose[1]), float(tgt[1])))
+            tgt[2] = max(float(lo[2]), min(float(release_pose[2]), float(tgt[2])))
+            for k in (3, 4, 5, 6):
+                tgt[k] = min(float(hi[k]), max(float(release_pose[k]), float(tgt[k])))
+        return np.clip(tgt, lo, hi)
 
     def reset(self) -> None:
         self._ramps.clear()
@@ -291,7 +353,12 @@ class HandController:
             self._target[self._slices[side]] = self._targets[side][mode]
 
     def proprioception(self, data: mj.MjData, side: str, grip: str) -> dict:
-        """Finger encoders relative to the requested preset, independent of scene contacts."""
+        """Finger encoders relative to the nominal requested preset, independent of scene contacts.
+
+        Note: In v6 mode, if a wide object pushes thumb_1 past the nominal +/-0.65 rad open target,
+        post-unload monotonic extension holds the measured angle (within hardware limits) while
+        finger_tracking_err_rad remains preset-relative against nominal open (+/-0.65 rad).
+        """
         q = data.qpos[self._q[self._slices[side]]]
         target = self._targets[side][self._preset(side, grip)]
         closure = 0.0 if grip == "open" else float(q @ target / max(target @ target, 1e-6))
@@ -322,29 +389,49 @@ class HandController:
             self._modes[side] = mode
             self._ramps[side] = _GripRamp(
                 data.time, self._target[sl].copy(),
-                data.qpos[self._q[sl]] if mode == "open" else None,
+                data.qpos[self._q[sl]].copy() if mode == "open" else None,
             )
 
         for side in tuple(self._ramps):
             ramp = self._ramps[side]
+            sl = self._slices[side]
             dt = data.time - ramp.start_s + self.model.opt.timestep
             initial = ramp.initial
             target = self._targets[side][self._modes[side]]
             duration = 0.30
             if ramp.release_pose is not None:
+                if self.release_mode == "v6" and self.smooth_grip:
+                    # Phase 1 (0..60 ms): smoothly ramp the position reference from the prior
+                    # commanded target to the captured release pose (avoiding a reference step
+                    # while actual PD torque depends on live joint position and velocity).
+                    if dt < 0.06:
+                        alpha = float(_min_jerk(dt / 0.06))
+                        self._target[sl] = initial + (ramp.release_pose - initial) * alpha
+                        continue
+                    # Phase 2 (60..300 ms): post-unload distal-first monotonic wide-open extension.
+                    dt_open = dt - 0.06
+                    dur_open = duration - 0.06
+                    v6_target = self._monotonic_open_target(side, ramp.release_pose)
+                    if dt_open >= dur_open - 1e-12:
+                        self._target[sl] = v6_target
+                        del self._ramps[side]
+                    else:
+                        u = _min_jerk((dt_open - _DEX3_V6_OPEN_START_S) / _DEX3_V6_OPEN_SPAN_S)
+                        self._target[sl] = ramp.release_pose + (v6_target - ramp.release_pose) * u
+                    continue
                 # Unload the PD error against a blocked finger before extending it.
                 # Starting directly from the measured angle would step the torque.
                 if dt < 0.06:
-                    self._target[self._slices[side]] = initial + (ramp.release_pose - initial) * dt / 0.06
+                    self._target[sl] = initial + (ramp.release_pose - initial) * dt / 0.06
                     continue
                 initial = ramp.release_pose
                 dt -= 0.06
                 duration -= 0.06
             if dt >= duration - 1e-12:
-                self._target[self._slices[side]] = target
+                self._target[sl] = target
                 del self._ramps[side]
             else:
-                self._target[self._slices[side]] = initial + (target - initial) * (dt / duration)
+                self._target[sl] = initial + (target - initial) * (dt / duration)
         self.compute_pd_torques(data)
 
     def get_finger_contact_force(self, data: mj.MjData, side: str, exclude_body_ids=None) -> float:

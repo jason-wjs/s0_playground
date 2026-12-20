@@ -62,6 +62,7 @@ def _snapshot(session):
         "strict_b2_contract": bool(getattr(session, "strict_b2_contract", False)),
         "sim_time_budget_s": getattr(session, "sim_time_budget_s", None),
         "waypoint_release": bool(session.compiler.waypoint_release),
+        "release_mode": getattr(session, "release_mode", "legacy"),
         "runtime_meta": session.runtime_meta,
         "gaze_capability": session.gaze_capability,
         "neck_locked": session.body.neck_locked,
@@ -138,6 +139,7 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
         strict_b2_contract=manifest.get("strict_b2_contract", False),
         sim_time_budget_s=manifest.get("sim_time_budget_s"),
         waypoint_release=manifest.get("waypoint_release"),
+        release_mode=manifest.get("release_mode", "legacy"),
         gaze_capability=(
             "full" if manifest.get("neck_mode") in ("sweep", "step") and not manifest.get("neck_locked")
             else manifest.get("gaze_capability", "full")

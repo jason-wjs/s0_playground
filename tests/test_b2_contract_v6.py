@@ -599,3 +599,337 @@ def test_live_capture_strict_b2_and_false_pause_rejection(tmp_path):
     assert hrd_res["passed"] is True, hrd_res
     assert audit_exposure_fk(turns, replay_dir)["passed"] is True
     assert replay_episode_headless(replay_dir, policy_yaml=POLICY)["max_qpos_diff"] == 0.0
+
+
+def test_v6_dex3_wide_open_monotonic_and_distal_first():
+    import mujoco as mj
+    from web.composer import compose_world
+
+    with pytest.raises(ValueError, match="release_mode"):
+        compose_world(hand_id="dex3_1", release_mode="invalid")
+
+    world = compose_world(hand_id="dex3_1", release_mode="v6")
+    hc = world.hand_controller
+    data = mj.MjData(world.model)
+    left, right = hc._slices["left"], hc._slices["right"]
+
+    # Wide-open thumb_1 target (+/-0.65 rad) without mutating source manifest presets
+    assert hc._targets["right"]["open"][1] == pytest.approx(0.65)
+    assert hc._targets["left"]["open"][1] == pytest.approx(-0.65)
+    assert hc.hand.presets["open"]["right"]["right_hand_thumb_1_joint"] == 0.0
+    assert hc.hand.presets["open"]["left"]["left_hand_thumb_1_joint"] == 0.0
+
+    # Zero self-collision at v6 wide-open posture & truthful proprioception
+    data.qpos[hc._q[right]] = hc._targets["right"]["open"]
+    data.qpos[hc._q[left]] = hc._targets["left"]["open"]
+    mj.mj_forward(world.model, data)
+    hand_colls = [
+        c for c in data.contact
+        if "hand_" in world.model.body(world.model.geom_bodyid[c.geom1]).name
+        or "hand_" in world.model.body(world.model.geom_bodyid[c.geom2]).name
+    ]
+    assert hand_colls == []
+    prop_r = hc.proprioception(data, "right", "open")
+    assert prop_r["finger_closure"] == 0.0
+    assert prop_r["finger_tracking_err_rad"] == 0.0
+
+    # Close into power grasp, then simulate wide can pushing right thumb_1 to +0.20 (and left to -0.70)
+    hc.apply(data, {"right": "power", "left": "power"})
+    data.time = 0.30
+    hc.apply(data, {})
+    data.qpos[hc._q[right]] = np.array([0.0, 0.20, -0.95, 1.1, 1.2, 1.1, 1.2])
+    data.qpos[hc._q[left]] = np.array([0.0, -0.70, 0.95, -1.1, -1.2, -1.1, -1.2])
+
+    # Trigger open: verify monotonic unload + distal-first opening + never closing back!
+    data.time = 0.32
+    hc.apply(data, {"right": "open", "left": "open"})
+    # Mid-open (dt = 0.14 s -> dt_open = 0.08 s): distal joints (2,4,6) lead proximal (3,5)
+    data.time = 0.458
+    hc.apply(data, {})
+    r_mid = hc._target[right].copy()
+    # thumb_1 MUST move strictly in opening (+) direction from +0.20 -> +0.65 (never toward 0!)
+    assert r_mid[1] > 0.20
+    # Distal progress ratio on index_1 (idx 6) must exceed proximal index_0 (idx 5)
+    prog_distal = (1.2 - r_mid[6]) / 1.2
+    prog_prox = (1.1 - r_mid[5]) / 1.1
+    assert prog_distal > prog_prox + 0.15
+
+    # Completion at dt = 0.30 s: left thumb_1 (pushed to -0.70 past -0.65) stays at -0.70 (monotonic!)
+    data.time = 0.62
+    hc.apply(data, {})
+    assert hc._target[right][1] == pytest.approx(0.65)
+    assert hc._target[left][1] == pytest.approx(-0.70)
+    assert np.max(np.abs(data.ctrl[hc._act])) <= hc.hand.torque_limit + 1e-9
+
+
+def test_v6_pure_grip_smooth_purity_replay_and_strict_b2(tmp_path):
+    _require_module("hrd.verify.obs_audit")
+    _require_t9()
+
+    with pytest.raises(ValueError, match="release_mode"):
+        _strict_b2_session(seed=11, release_mode="unknown")
+
+    for mode in ("v6", "legacy"):
+        rec_dir = tmp_path / f"run_{mode}"
+        with _strict_b2_session(seed=11, release_mode=mode) as s:
+            assert s.release_mode == mode
+            assert s.world.hand_controller.release_mode == mode
+            broker = RobotBroker(s, rec_dir)
+            obs0 = broker.handle_request("observe", {})
+            assert obs0["status"] == "ok"
+            # Step 1: reach + close to establish an active _WristAnchor
+            palm = obs0["hands"]["right"]["palm_pos_O"]
+            target = [round(palm[0] + 0.06, 3), round(palm[1], 3), round(palm[2] + 0.04, 3)]
+            r1 = broker.handle_request(
+                "execute",
+                {
+                    "observation_id": obs0["observation_id"],
+                    "command": {
+                        "duration_s": 0.6,
+                        "wait_s": 0.2,
+                        "hands": {
+                            "right": {
+                                "frame": "O",
+                                "grip": "power",
+                                "grip_at": "end",
+                                "waypoints": [{"pos": target, "t_frac": 1.0}],
+                            }
+                        },
+                    },
+                },
+            )
+            assert r1["status"] == "ok"
+            oid1 = r1["observation"]["observation_id"]
+
+            # Preview of a pure-open command MUST be side-effect free on _anchor!
+            anchor_before = s._anchor
+            assert anchor_before is not None
+            gov_pre = s.governor._last_safe_frame[:, :3].copy()
+            open_cmd = {
+                "duration_s": 0.5,
+                "wait_s": 0.2,
+                "hands": {"right": {"frame": "O", "grip": "open", "grip_at": "start"}},
+            }
+            prev = s.preview_command(open_cmd, oid1)
+            assert prev["status"] == "ok"
+            assert s._anchor is anchor_before
+            if mode == "v6":
+                # Smooth min-jerk starts continuously from post-anchor governed pose (frame 1 <= 1 mm, zero spike)
+                assert float(np.linalg.norm(prev["positions"][0] - gov_pre, axis=-1).max()) < 0.002
+                assert prev["compile_ms"] < 50.0  # non-flaky under shared-host CPU load (unloaded P95 ~2-3 ms)
+
+            # Execute pure-open command
+            r2 = broker.handle_request("execute", {"observation_id": oid1, "command": open_cmd})
+            assert r2["status"] == "ok"
+            if mode == "v6":
+                assert s._anchor is None
+            assert r2["proprio_receipt"]["grip"]["right"] == "open"
+            assert r2["proprio_receipt"]["right_finger_closure"] == 0.0
+            assert r2["proprio_receipt"]["right_finger_tracking_err_rad"] < 0.08
+
+            fin = broker.handle_request("finish", {"status": "failed", "summary": f"Release mode {mode} test."})
+            assert fin["finished"] is True
+            runtime_meta = s.runtime_meta
+            replay_dir = s.save_episode(tmp_path / f"replay_{mode}")
+
+        manifest = json.loads((replay_dir / "manifest.json").read_text())
+        assert manifest["release_mode"] == mode
+        turns = [json.loads(l) for l in (rec_dir / "agent_turns.jsonl").read_text().splitlines() if l.strip()]
+        assert audit_turns_zero_leakage(rec_dir / "agent_turns.jsonl", rec_dir, feedback_mode="b2") == []
+        hrd_res = audit_hrd_iter8_b2(turns, runtime_meta)
+        assert hrd_res["passed"] is True, hrd_res
+        fk_res = audit_exposure_fk(turns, replay_dir)
+        assert fk_res["passed"] is True, fk_res
+        rep = replay_episode_headless(replay_dir, policy_yaml=POLICY)
+        assert rep["max_qpos_diff"] <= 1e-12, rep
+
+
+def test_v6_pure_grip_smooth_speed_limits_observe_at_and_ow_consistency():
+    """Gate B regression: enforce compiler speed limits, observe_at smoothing, exact motion ticks, and O/W match."""
+    from s0_data.agent_synth.online import quat_angle_rad
+
+    _require_t9()
+
+    # 1. Exact P1 repro: 1.7s reach with flipped wrist quat [0,0,1,0], then 0.4s pure open auto_slow=False -> SPEED_LIMIT!
+    with _strict_b2_session(seed=11, release_mode="v6") as s:
+        obs0 = s.observe()
+        r1 = s.execute(
+            {
+                "duration_s": 1.7,
+                "hands": {
+                    "right": {
+                        "frame": "O",
+                        "grip": "power",
+                        "grip_at": "end",
+                        "waypoints": [{"pos": [0.25, -0.2, 0.8], "quat_wxyz": [0.0, 0.0, 1.0, 0.0], "t_frac": 1.0}],
+                    }
+                },
+            },
+            obs0["observation_id"],
+        )
+        assert r1["status"] == "ok"
+        oid1 = r1["observation"]["observation_id"]
+
+        # With auto_slow=False, huge orientation gap MUST be rejected with SPEED_LIMIT (never bypass 4.0 rad/s!)
+        # Explicit home=False and frame="pelvis" (without body motion) MUST behave identically to omitting home / frame="O"!
+        for extra_hand in ({}, {"home": False}, {"frame": "pelvis"}):
+            bad_fast = s.execute(
+                {
+                    "duration_s": 0.4,
+                    "auto_slow": False,
+                    "hands": {"right": {"frame": "O", "grip": "open", "grip_at": "start", **extra_hand}},
+                },
+                oid1,
+            )
+            assert bad_fast["status"] == "rejected" and bad_fast["reason"] == "SPEED_LIMIT", (extra_hand, bad_fast)
+
+            # With auto_slow=True, compiler stretches duration so BOTH rewritten & reported peak angular speed <= 4.0 rad/s!
+            gov_pre = s.governor._last_safe_frame[:, :3].copy()
+            obs_frame, traj_stretch, _ = s._call(
+                lambda eh=extra_hand: s._compile(
+                    {
+                        "duration_s": 0.4,
+                        "auto_slow": True,
+                        "hands": {"right": {"frame": "O", "grip": "open", "grip_at": "start", **eh}},
+                    },
+                    oid1,
+                    agent=True,
+                )
+            )
+            assert traj_stretch.notes["pure_grip_smooth"] is True
+            assert traj_stretch.notes["stretched"] is True
+            assert traj_stretch.notes["max_wrist_ang_speed_radps"] <= 4.005
+            assert float(np.linalg.norm(traj_stretch.sparse5_pos_W[0] - gov_pre, axis=-1).max()) < 0.002
+            actual_ang_peak = float(
+                quat_angle_rad(traj_stretch.sparse5_quat_W[:-1, 3], traj_stretch.sparse5_quat_W[1:, 3]).max() * 50.0
+            )
+            assert actual_ang_peak <= 4.005, actual_ang_peak
+            assert abs(traj_stretch.notes["max_wrist_ang_speed_radps"] - actual_ang_peak) < 0.25
+
+        # Valid 500-tick boundary duration (6.011 + 3.989 = 10.000 s -> 301 + 199 = 500 ticks) MUST NOT falsely reject!
+        _, traj_500, _ = s._call(
+            lambda: s._compile(
+                {
+                    "duration_s": 6.011,
+                    "wait_s": 3.989,
+                    "auto_slow": False,
+                    "hands": {"right": {"frame": "O", "grip": "open", "grip_at": "start"}},
+                },
+                oid1,
+                agent=True,
+            )
+        )
+        assert traj_500.notes["pure_grip_smooth"] is True
+        assert len(traj_500.sparse5_pos_W) == 500
+
+        # 2. Exact motion sampling for duration_s=0.42999 & 0.47 with grip_at="end" and wait_s=0.2, plus O/W match!
+        for dur in (0.42999, 0.47):
+            cmd_end = {
+                "duration_s": dur,
+                "wait_s": 0.2,
+                "auto_slow": True,
+                "hands": {"right": {"frame": "O", "grip": "open", "grip_at": "end"}},
+            }
+            of, tr, _ = s._call(lambda c=cmd_end: s._compile(c, oid1, agent=True))
+            n_wait = 10
+            end_idx = tr.finger_schedule[0][0]
+            # End grip MUST align with the final motion tick right before wait_s, and wait ticks must be stationary!
+            assert end_idx == len(tr.sparse5_pos_W) - n_wait - 1, (dur, end_idx, len(tr.sparse5_pos_W))
+            np.testing.assert_allclose(
+                tr.sparse5_pos_W[end_idx:],
+                np.broadcast_to(tr.sparse5_pos_W[-1:], tr.sparse5_pos_W[end_idx:].shape),
+                atol=1e-6,
+            )
+            # Observation-frame O coordinates transformed to W MUST match W coordinates!
+            ow_pos, ow_quat = of.O_to_world_pose(tr.sparse5_pos_O, tr.sparse5_quat_O)
+            np.testing.assert_allclose(ow_pos, tr.sparse5_pos_W, atol=1e-5)
+            dots = np.abs(np.sum(ow_quat * tr.sparse5_quat_W, axis=-1))
+            assert float(np.min(dots)) > 0.99999
+
+    # 2b. Un-stretched duration_s=0.42999 & 0.47 with small reach (no auto_slow stretching)
+    with _strict_b2_session(seed=11, release_mode="v6") as s2:
+        obs0 = s2.observe()
+        palm = obs0["hands"]["right"]["palm_pos_O"]
+        r1 = s2.execute(
+            {
+                "duration_s": 0.6,
+                "hands": {
+                    "right": {
+                        "frame": "O",
+                        "grip": "power",
+                        "grip_at": "end",
+                        "waypoints": [{"pos": [round(palm[0] + 0.05, 3), round(palm[1], 3), round(palm[2] + 0.03, 3)], "t_frac": 1.0}],
+                    }
+                },
+            },
+            obs0["observation_id"],
+        )
+        assert r1["status"] == "ok"
+        oid_small = r1["observation"]["observation_id"]
+        for dur in (0.42999, 0.47):
+            cmd_end = {
+                "duration_s": dur,
+                "wait_s": 0.2,
+                "auto_slow": False,
+                "hands": {"right": {"frame": "O", "grip": "open", "grip_at": "end"}},
+            }
+            of, tr, _ = s2._call(lambda c=cmd_end: s2._compile(c, oid_small, agent=True))
+            assert tr.notes["stretched"] is False
+            end_idx = tr.finger_schedule[0][0]
+            assert end_idx == len(tr.sparse5_pos_W) - 10 - 1, (dur, end_idx, len(tr.sparse5_pos_W))
+            np.testing.assert_allclose(
+                tr.sparse5_pos_W[end_idx:],
+                np.broadcast_to(tr.sparse5_pos_W[-1:], tr.sparse5_pos_W[end_idx:].shape),
+                atol=1e-6,
+            )
+            # One tick before end_idx must still be advancing (not finished early!)
+            assert float(np.linalg.norm(tr.sparse5_pos_W[end_idx - 1] - tr.sparse5_pos_W[end_idx])) > 1e-6
+
+    # 3. Non-strict B2 with gaze_capability="full" + observe_at / pause_after_observe MUST still smooth smoothly!
+    with WebSimSession(
+        robot=ROBOT,
+        hand_id="dex3_1",
+        scene="empty_sandbox",
+        seed=11,
+        policy_yaml=POLICY,
+        paused=True,
+        feedback_mode="b2",
+        gaze_capability="full",
+        neck_mode="neutral_pd",
+        pd_source="robot",
+        effort_source="robot",
+        governor_drift_feedback=False,
+        neck_rotation_only=True,
+        release_mode="v6",
+    ) as s_full:
+        obs0 = s_full.observe()
+        palm = obs0["hands"]["right"]["palm_pos_O"]
+        r1 = s_full.execute(
+            {
+                "duration_s": 0.6,
+                "wait_s": 0.2,
+                "hands": {
+                    "right": {
+                        "frame": "O",
+                        "grip": "power",
+                        "grip_at": "end",
+                        "waypoints": [{"pos": [round(palm[0] + 0.08, 3), round(palm[1], 3), round(palm[2] + 0.05, 3)], "t_frac": 1.0}],
+                    }
+                },
+            },
+            obs0["observation_id"],
+        )
+        assert r1["status"] == "ok"
+        oid1 = r1["observation"]["observation_id"]
+        gov_pre = s_full.governor._last_safe_frame[:, :3].copy()
+        for extra in ({"observe_at": [0.25]}, {"observe_at": [0.25], "pause_after_observe": True}):
+            cmd_obs = {
+                "duration_s": 0.5,
+                "wait_s": 0.2,
+                "hands": {"right": {"frame": "O", "grip": "open", "grip_at": "start"}},
+                **extra,
+            }
+            _, tr_obs, _ = s_full._call(lambda c=cmd_obs: s_full._compile(c, oid1, agent=True))
+            assert tr_obs.notes["pure_grip_smooth"] is True
+            # First executed tick must start continuously from gov_pre (no 5 mm step jump!)
+            assert float(np.linalg.norm(tr_obs.sparse5_pos_W[0] - gov_pre, axis=-1).max()) < 0.002
