@@ -371,7 +371,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--neck", choices=("neutral_pd", "sweep"), default="neutral_pd")
-    parser.add_argument("--reference", choices=("baseline", "flow", "flow_odom"), default="baseline")
+    parser.add_argument("--reference", choices=("baseline", "flow", "flow_odom", "flow_palm"), default="baseline")
     parser.add_argument("--traces", action="store_true")
     parser.add_argument("--fixed", type=Path, help="Directory of recorded post-governor NPZ windows")
     parser.add_argument("--limits", type=Path, help="Frozen event thresholds, required for final/transfer")

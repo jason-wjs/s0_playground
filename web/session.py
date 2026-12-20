@@ -191,15 +191,20 @@ class WebSimSession:
             self.window = self.policy.W
             self.body.configure(self.policy)
         low, high = np.degrees(self.model.joint("waist_pitch_joint").range)
-        if reference_mode not in ("baseline", "flow", "flow_odom"):
+        if reference_mode not in ("baseline", "flow", "flow_odom", "flow_palm"):
             raise ValueError(f"Unknown reference mode {reference_mode}")
+        self.reference_mode = reference_mode
         self.preview = None
         if reference_mode != "baseline":
             if self.robot != "unitree_g1_plus" or self.window != 10:
                 raise ValueError("Flow requires G1+ with a ten-tick preview")
             from s0_bridge.agent_api.motion_preview import G1PlusPreview
 
-            self.preview = G1PlusPreview(self.model, self.bids, self.body.q, odometry=reference_mode == "flow_odom")
+            self.preview = G1PlusPreview(
+                self.model, self.bids, self.body.q,
+                odometry=reference_mode in ("flow_odom", "flow_palm"),
+                palm_feedback=reference_mode == "flow_palm",
+            )
         self.compiler = OnlineSparse5Compiler(
             waist_pitch_bounds_deg=(max(-15.0, float(low)), min(45.0, float(high))),
             g1_plus_flow=self.preview is not None,
@@ -389,6 +394,8 @@ class WebSimSession:
         self.governor.reset(self.sparse5_ref, now_s=self.data.time)
         start = self._start()
         self._offsets = [start.palm_offset_for_side(s) for s in SIDES]
+        if self.preview is not None and self.preview.palm_feedback:
+            self.preview.set_palm_offsets(self._offsets)
         self._publish(0.0, False)
 
     def _start(self, frame=None):

@@ -984,3 +984,48 @@ def test_flow_replay_and_governor_without_world_position(tmp_path, monkeypatch):
         assert not baseline.compiler.g1_plus_flow and baseline.preview is None
         replay = baseline._call(lambda: _episode(baseline, case, None, tmp_path))
         assert replay == original
+
+
+def test_palm_feedback_is_bounded_phase_gated_and_freezes_on_idle(session):
+    from s0_bridge.agent_api.motion_preview import G1PlusPreview
+
+    def probe():
+        p = G1PlusPreview(
+            session.model, session.bids, session.body.q,
+            odometry=True, palm_feedback=True, palm_offsets=session._offsets,
+        )
+        joints = session.data.qpos[session.body.q].copy()
+        poses = np.repeat(session.sparse5_meas[None], 11, axis=0)
+        attitude = poses[0, 0, 3:].copy()
+        # Shift left wrist reference +40 mm forward to create a persistent palm residual.
+        shifted = poses.copy()
+        shifted[:, 2, 0] += 0.04
+        cmd = {"hands": {"left": {"frame": "O", "waypoints": [{"pos": [0.35, 0.2, 0.85]}]}}}
+        p.begin(cmd)
+        first = p.condition(shifted, joints, attitude, idle=False)
+        np.testing.assert_allclose(p.palm_corr, 0.0, atol=1e-9)
+        prev_corr = p.palm_corr.copy()
+        for _ in range(80):
+            out = p.condition(shifted, joints, attitude, idle=False)
+            step = np.linalg.norm(p.palm_corr[0] - prev_corr[0])
+            assert step <= 0.0012 + 1e-9
+            prev_corr = p.palm_corr.copy()
+        # Bounded at 32 mm, right inactive hand stays untouched, and idle freezes correction.
+        assert 0.025 < np.linalg.norm(p.palm_corr[0]) <= 0.032 + 1e-9
+        np.testing.assert_allclose(p.palm_corr[1], 0.0, atol=1e-9)
+        np.testing.assert_allclose(out[:, 3, :3], shifted[:, 3, :3], atol=1e-6)
+        frozen = p.palm_corr.copy()
+        for _ in range(20):
+            p.condition(shifted, joints, attitude, idle=True)
+        np.testing.assert_allclose(p.palm_corr, frozen, atol=1e-9)
+        # During a fast walk, base speed phase gate suppresses palm feedback.
+        p.reset()
+        moving = shifted.copy()
+        moving[:, 0, 0] += np.linspace(0.0, 0.10, 11)  # 0.5 m/s > 0.22 m/s
+        p.begin({"base_move": {"target_xy": [0.6, 0.0]}, **cmd})
+        p.condition(moving, joints, attitude, idle=False)
+        for _ in range(10):
+            p.condition(moving, joints, attitude, idle=False)
+        np.testing.assert_allclose(p.palm_corr, 0.0, atol=1e-9)
+
+    session._call(probe)

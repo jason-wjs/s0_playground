@@ -51,7 +51,7 @@ def low_stage_failed(stage):
 
 def read_run(path):
     header = json.loads((path / "manifest.json").read_text())
-    if header.get("schema") != "s0.stability.v5" or header.get("reference") not in {"baseline", "flow", "flow_odom"}:
+    if header.get("schema") != "s0.stability.v5" or header.get("reference") not in {"baseline", "flow", "flow_odom", "flow_palm"}:
         raise ValueError(f"Unsupported run schema or reference mode: {path}")
     cases = header.pop("cases")
     result = json.loads((path / "result.json").read_text())

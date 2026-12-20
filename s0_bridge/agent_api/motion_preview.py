@@ -96,11 +96,19 @@ def _inward_reach(hand):
 class G1PlusPreview:
     """Causal command handoff and optional drift correction upstream of the safety governor."""
 
-    def __init__(self, model, bodies, encoders, *, odometry):
+    def __init__(self, model, bodies, encoders, *, odometry, palm_feedback=False, palm_offsets=None):
         self.odom = _StanceOdometry(model, bodies, encoders) if odometry else None
+        self.wrists = None if bodies is None else np.asarray(bodies[2:4], dtype=int)
+        self.palm_feedback = bool(palm_feedback and odometry)
+        self.palm_offsets = None
+        if palm_offsets is not None:
+            self.set_palm_offsets(palm_offsets)
         self.weights = np.linspace(.08, 1., 11)[:-1, None, None]
         self.future_s = np.arange(1, 11)[:, None, None] / 50
         self.reset()
+
+    def set_palm_offsets(self, offsets):
+        self.palm_offsets = np.asarray([p for p, _ in offsets], dtype=float).reshape(2, 3)
 
     def reset(self):
         if self.odom is not None:
@@ -109,6 +117,8 @@ class G1PlusPreview:
         self.velocity = np.zeros(2)
         self.stance = np.zeros((2, 2))
         self.balance = np.zeros(2)
+        self.palm_corr = np.zeros((2, 3))
+        self.palm_active = np.zeros(2, dtype=bool)
         self.height = 0.
         self.reach_pitch = 0.
         self.wrist_pitch = 0.
@@ -130,8 +140,11 @@ class G1PlusPreview:
             if self.previous is not None:
                 self.previous[:, :2, :2] += self.balance
                 self.previous[:, 4:, :2] += self.stance
+                if self.palm_feedback:
+                    self.previous[:, 2:4, :3] += self.palm_corr
             self.balance.fill(0.)
             self.stance.fill(0.)
+            self.palm_corr.fill(0.)
         self.balance_goal = self.balance.copy()
         # Only an implicit two-hand carry may follow a paired crouch this way.
         # A pure wait keeps the compensation reached by the preceding command.
@@ -147,6 +160,12 @@ class G1PlusPreview:
                 self.stationary and z is not None and z < .74 and len(hands) == 2
                 and all(_inward_reach(h) for h in hands.values())
             )
+            self.palm_active = np.array([
+                isinstance(hands.get(side), dict)
+                and hands[side].get("frame", "O") == "O"
+                and bool(hands[side].get("waypoints"))
+                for side in ("left", "right")
+            ], dtype=bool)
         self.low = None if z is None else z < .70
         self.retreat_rise = retreat_rise
         self.side = None
@@ -397,5 +416,47 @@ class G1PlusPreview:
         z = window[:, 0, 2]
         dz = np.clip(self.height, min(0., .542 - z.min()), max(0., .838 - z.max()))
         result[:, :2, 2] += dz
-        result[:, 2:4, 2] += .45 * dz
+        if self.palm_feedback and self.palm_offsets is not None and not self.paired_reach:
+            for idx in (0, 1):
+                b = 2 + idx
+                if not (self.palm_active[idx] and window[0, b, 2] < window[0, 0, 2] + .02):
+                    result[:, b, 2] += .45 * dz
+            if not (first or idle or resuming) and self.palm_active.any():
+                est_pelvis = np.array([
+                    self.start_xy[0] + position[0] - self.start_odometry[0],
+                    self.start_xy[1] + position[1] - self.start_odometry[1],
+                    position[2],
+                ])
+                if self.move:
+                    base_speed = float(np.linalg.norm(window[-1, 0, :2] - window[0, 0, :2])) / .20
+                    u_b = float(np.clip((.22 - base_speed) / .16, 0., 1.))
+                    g_base = u_b * u_b * (3. - 2. * u_b)
+                else:
+                    g_base = 1.
+                for idx in (0, 1):
+                    if not self.palm_active[idx]:
+                        continue
+                    b = 2 + idx
+                    hand_speed = float(np.linalg.norm(window[-1, b, :3] - window[0, b, :3])) / .20
+                    u_h = float(np.clip((.35 - hand_speed) / .28, 0., 1.))
+                    gate = g_base * (.25 + .75 * u_h * u_h * (3. - 2. * u_h))
+                    bid = int(self.wrists[idx])
+                    p_off = self.palm_offsets[idx]
+                    est_palm = est_pelvis + self.odom.fk.xpos[bid] + self.odom.fk.xmat[bid].reshape(3, 3) @ p_off
+                    ref_palm = window[0, b, :3] + quat_to_mat(window[0, b, 3:]) @ p_off
+                    err = ref_palm - est_palm
+                    norm = float(np.linalg.norm(err))
+                    eff = err * ((norm - .0025) / norm) if norm > .0025 else np.zeros(3)
+                    step_vec = gate * .14 * eff - .005 * self.palm_corr[idx]
+                    step_norm = float(np.linalg.norm(step_vec))
+                    if step_norm > .0012:
+                        step_vec *= .0012 / step_norm
+                    cand = self.palm_corr[idx] + step_vec
+                    cand_norm = float(np.linalg.norm(cand))
+                    if cand_norm > .032:
+                        cand *= .032 / cand_norm
+                    self.palm_corr[idx] = cand
+            result[:, 2:4, :3] += self.palm_corr
+        else:
+            result[:, 2:4, 2] += .45 * dz
         return result

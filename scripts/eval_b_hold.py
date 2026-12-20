@@ -391,7 +391,7 @@ def main(argv=None):
     parser.add_argument("--mode", choices=("fast", "full"), default="fast")
     add_control_args(parser)
     parser.add_argument("--robot", choices=("unitree_g1", "unitree_g1_plus"), default="unitree_g1")
-    parser.add_argument("--reference", dest="reference_mode", choices=("baseline", "flow", "flow_odom"), default="baseline")
+    parser.add_argument("--reference", dest="reference_mode", choices=("baseline", "flow", "flow_odom", "flow_palm"), default="baseline")
     parser.add_argument("--online-com-guard", action="store_true")
     parser.add_argument(
         "--skip-latency",
