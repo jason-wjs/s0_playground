@@ -5,7 +5,27 @@ from __future__ import annotations
 import mujoco as mj
 import numpy as np
 
-from s0_bridge.runtime.math_utils import quat_mul, quat_to_mat, yaw_mat
+from s0_bridge.runtime.math_utils import quat_conj, quat_mul, quat_to_mat, yaw_mat
+
+
+def _rotvec_to_quat(rv):
+    angle = float(np.linalg.norm(rv))
+    if angle < 1.e-8:
+        return np.array([1., 0., 0., 0.])
+    half = .5 * angle
+    s = np.sin(half) / angle
+    return np.array([np.cos(half), rv[0] * s, rv[1] * s, rv[2] * s])
+
+
+def _quat_to_rotvec(q):
+    q = np.asarray(q, dtype=float)
+    if q[0] < 0.:
+        q = -q
+    v = q[1:]
+    n = float(np.linalg.norm(v))
+    if n < 1.e-8:
+        return np.zeros(3)
+    return (2. * np.arctan2(n, float(q[0])) / n) * v
 
 
 def _sole_points(model, foot):
@@ -118,8 +138,10 @@ class G1PlusPreview:
         self.stance = np.zeros((2, 2))
         self.balance = np.zeros(2)
         self.palm_corr = np.zeros((2, 3))
+        self.palm_rot_corr = np.zeros((2, 3))
         self.palm_active = np.zeros(2, dtype=bool)
         self.height = 0.
+        self.height_int = 0.
         self.reach_pitch = 0.
         self.wrist_pitch = 0.
         self.begin({})
@@ -140,11 +162,21 @@ class G1PlusPreview:
             if self.previous is not None:
                 self.previous[:, :2, :2] += self.balance
                 self.previous[:, 4:, :2] += self.stance
-                if self.palm_feedback:
-                    self.previous[:, 2:4, :3] += self.palm_corr
+                if self.palm_feedback and self.palm_offsets is not None:
+                    for idx in (0, 1):
+                        b = 2 + idx
+                        dq = _rotvec_to_quat(self.palm_rot_corr[idx])
+                        old_q = self.previous[:, b, 3:].copy()
+                        new_q = quat_mul(dq[None], old_q)
+                        p_off = self.palm_offsets[idx]
+                        pivot = (quat_to_mat(old_q) - quat_to_mat(new_q)) @ p_off
+                        self.previous[:, b, :3] += pivot + self.palm_corr[idx]
+                        self.previous[:, b, 3:] = new_q
             self.balance.fill(0.)
             self.stance.fill(0.)
             self.palm_corr.fill(0.)
+            self.palm_rot_corr.fill(0.)
+            self.height_int = 0.
         self.balance_goal = self.balance.copy()
         # Only an implicit two-hand carry may follow a paired crouch this way.
         # A pure wait keeps the compensation reached by the preceding command.
@@ -391,7 +423,17 @@ class G1PlusPreview:
             raised = np.clip((window[0, 2:4, 2].min() - z) / .08, 0., 1.) if self.paired_reach else 0.
             target = 0.
             if self.low or raised:
-                target = np.clip((2.5 + 5.5 * raised) * (z - position[2]), -.045 * (1 + raised), .045)
+                if self.palm_feedback and self.low and not self.paired_reach:
+                    ez = z - position[2]
+                    if not (first or idle):
+                        eff_z = ez - np.sign(ez) * .003 if abs(ez) > .003 else 0.
+                        self.height_int = float(np.clip(
+                            self.height_int + np.clip(.12 * eff_z - .005 * self.height_int, -.001, .001),
+                            -.032, .015,
+                        ))
+                    target = np.clip(4.5 * ez + self.height_int, -.072, .045)
+                else:
+                    target = np.clip((2.5 + 5.5 * raised) * (z - position[2]), -.045 * (1 + raised), .045)
             self.height += np.clip(.14 * (target - self.height), -.0024, .0024)
             pitch = raised * np.clip((.75 - z) / .08, 0., 1.) if raised else 0.
             if self.rise_bias:
@@ -414,7 +456,8 @@ class G1PlusPreview:
             result[:, 2:4, 3:] = quat_mul(result[:, 2:4, 3:], [np.cos(half), 0., np.sin(half), 0.])
         result[:, 4:, :2] += self.stance
         z = window[:, 0, 2]
-        dz = np.clip(self.height, min(0., .542 - z.min()), max(0., .838 - z.max()))
+        z_floor = .505 if (self.palm_feedback and self.low and not self.paired_reach) else .542
+        dz = np.clip(self.height, min(0., z_floor - z.min()), max(0., .838 - z.max()))
         result[:, :2, 2] += dz
         if self.palm_feedback and self.palm_offsets is not None and not self.paired_reach:
             for idx in (0, 1):
@@ -429,7 +472,7 @@ class G1PlusPreview:
                 ])
                 if self.move:
                     base_speed = float(np.linalg.norm(window[-1, 0, :2] - window[0, 0, :2])) / .20
-                    u_b = float(np.clip((.22 - base_speed) / .16, 0., 1.))
+                    u_b = float(np.clip((.36 - base_speed) / .28, 0., 1.))
                     g_base = u_b * u_b * (3. - 2. * u_b)
                 else:
                     g_base = 1.
@@ -438,7 +481,7 @@ class G1PlusPreview:
                         continue
                     b = 2 + idx
                     hand_speed = float(np.linalg.norm(window[-1, b, :3] - window[0, b, :3])) / .20
-                    u_h = float(np.clip((.35 - hand_speed) / .28, 0., 1.))
+                    u_h = float(np.clip((.38 - hand_speed) / .30, 0., 1.))
                     gate = g_base * (.25 + .75 * u_h * u_h * (3. - 2. * u_h))
                     bid = int(self.wrists[idx])
                     p_off = self.palm_offsets[idx]
@@ -446,17 +489,40 @@ class G1PlusPreview:
                     ref_palm = window[0, b, :3] + quat_to_mat(window[0, b, 3:]) @ p_off
                     err = ref_palm - est_palm
                     norm = float(np.linalg.norm(err))
-                    eff = err * ((norm - .0025) / norm) if norm > .0025 else np.zeros(3)
-                    step_vec = gate * .14 * eff - .005 * self.palm_corr[idx]
+                    eff = err * ((norm - .0020) / norm) if norm > .0020 else np.zeros(3)
+                    step_vec = gate * .16 * eff - .005 * self.palm_corr[idx]
                     step_norm = float(np.linalg.norm(step_vec))
-                    if step_norm > .0012:
-                        step_vec *= .0012 / step_norm
+                    if step_norm > .0018:
+                        step_vec *= .0018 / step_norm
                     cand = self.palm_corr[idx] + step_vec
                     cand_norm = float(np.linalg.norm(cand))
-                    if cand_norm > .032:
-                        cand *= .032 / cand_norm
+                    if cand_norm > .036:
+                        cand *= .036 / cand_norm
                     self.palm_corr[idx] = cand
-            result[:, 2:4, :3] += self.palm_corr
+                    # Bounded SO(3) palm orientation residual, applied around the palm center.
+                    q_err = quat_mul(window[0, b, 3:], quat_conj(self.odom.fk.xquat[bid]))
+                    rv = _quat_to_rotvec(q_err)
+                    rn = float(np.linalg.norm(rv))
+                    eff_r = rv * ((rn - .026) / rn) if rn > .026 else np.zeros(3)
+                    step_r = gate * .14 * eff_r - .005 * self.palm_rot_corr[idx]
+                    srn = float(np.linalg.norm(step_r))
+                    if srn > .006:
+                        step_r *= .006 / srn
+                    cand_r = self.palm_rot_corr[idx] + step_r
+                    crn = float(np.linalg.norm(cand_r))
+                    if crn > .14:
+                        cand_r *= .14 / crn
+                    self.palm_rot_corr[idx] = cand_r
+            for idx in (0, 1):
+                b = 2 + idx
+                if np.any(self.palm_rot_corr[idx]):
+                    dq = _rotvec_to_quat(self.palm_rot_corr[idx])
+                    old_q = result[:, b, 3:].copy()
+                    new_q = quat_mul(dq[None], old_q)
+                    pivot = (quat_to_mat(old_q) - quat_to_mat(new_q)) @ self.palm_offsets[idx]
+                    result[:, b, :3] += pivot
+                    result[:, b, 3:] = new_q
+                result[:, b, :3] += self.palm_corr[idx]
         else:
             result[:, 2:4, 2] += .45 * dz
         return result

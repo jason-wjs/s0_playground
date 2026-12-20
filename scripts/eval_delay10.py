@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Fixed transport-delay (e.g. 10 ms = 5x 2 ms physics substeps) evaluation wrapper for s0_dev.stability.
+
+Reuses the exact 500 Hz target-hold transport semantics from delay544/fixed644:
+- 50 Hz policy targets (29 body joints) arrive after ``delay_ms`` (must be a multiple of 2 ms).
+- Last warmup target is held until the first delayed target arrives.
+- Commands, clocks, scoring deadlines, and frozen limits stay unchanged.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import multiprocessing
+import platform
+import sys
+import time
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
+from functools import partial
+from pathlib import Path
+from unittest.mock import patch
+
+import mujoco as mj
+import numpy as np
+import onnxruntime as ort
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from s0_dev import stability as st
+from s0_dev.stability_cases import SPLITS, build_manifest, digest
+from s0_dev.stability_compare import summarize, summarize_op
+from s0_dev.stability_metrics import failures, load_limits
+
+_DELAY_SUBSTEPS = 5
+
+
+class FixedDelayRecorder(st._Recorder):
+    """Hold each 29-DoF target for ``_DELAY_SUBSTEPS`` x 2 ms before applying to 500 Hz PD."""
+
+    def __init__(self, session, replay):
+        super().__init__(session, replay)
+        self._direct = self._control
+        self._control = self._deliver
+        self._last = None
+        self._chosen = -1
+        self._transit = []
+        self._applied = []
+        self._issued_count = 0
+
+    @contextmanager
+    def record(self, seed):
+        def capture(data, target, grip):
+            self._last = target.copy()
+            return self._direct(data, target, grip)
+
+        with patch.object(self.s.body, "step", capture):
+            with super().record(seed):
+                assert self._last is not None and self._last.shape == (29,) and self.warmup == 25
+                yield
+        assert len(self._applied) == 10 * len(self.actions) == len(self.vel)
+
+    def _deliver(self, data, target, grip, *, on_substep):
+        j = self._issued_count
+        self._issued_count += 1
+        self._transit.append((j, 10 * j + _DELAY_SUBSTEPS, target.copy()))
+        buf = target.copy()
+
+        def set_target(k):
+            pending = []
+            for seq, due, x in self._transit:
+                if seq <= self._chosen:
+                    continue
+                if due <= k:
+                    self._chosen = seq
+                    self._last = x
+                else:
+                    pending.append((seq, due, x))
+            self._transit = pending
+            buf[:] = self._last
+            self._applied.append(self._chosen)
+
+        set_target(10 * j)
+
+        def after(d):
+            on_substep(d)
+            t = len(self._applied)
+            if t % 10:
+                set_target(t)
+
+        return self._direct(data, buf, grip, on_substep=after)
+
+
+def _start_delayed(options, delay_substeps):
+    global _DELAY_SUBSTEPS
+    _DELAY_SUBSTEPS = int(delay_substeps)
+    st._Recorder = FixedDelayRecorder
+    st._start(options)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--policy", type=Path, required=True)
+    parser.add_argument("--split", choices=SPLITS, required=True)
+    parser.add_argument("--reference", choices=("baseline", "flow", "flow_odom", "flow_palm"), default="flow_palm")
+    parser.add_argument("--neck", choices=("neutral_pd", "sweep"), default="neutral_pd")
+    parser.add_argument("--delay-ms", type=int, choices=(0, 8, 10), default=10)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--limits", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+
+    delay_substeps = args.delay_ms // 2
+    limits = load_limits(args.limits, split=args.split)
+    cases = build_manifest(args.split)
+    out = args.out
+    out.mkdir(parents=True, exist_ok=False)
+
+    options = dict(
+        policy_yaml=args.policy.resolve(strict=True),
+        robot="unitree_g1_plus",
+        neck_mode=args.neck,
+        reference_mode=args.reference,
+    )
+    header = dict(
+        schema="s0.stability.delay.v1",
+        delay_ms=args.delay_ms,
+        split=args.split,
+        manifest_sha256=digest(cases),
+        mode="end_to_end_delayed",
+        neck=args.neck,
+        feedback="b2",
+        reference=args.reference,
+        policy=str(args.policy),
+        versions=[platform.python_version(), mj.__version__, ort.__version__, np.__version__],
+        limits=limits,
+    )
+    (out / "manifest.json").write_text(json.dumps({**header, "cases": cases}, indent=2) + "\n")
+
+    start = time.monotonic()
+    evaluate = partial(st._evaluate, traces=None, fixed=None)
+    rows = []
+    init_fn = partial(_start_delayed, delay_substeps=delay_substeps) if delay_substeps > 0 else st._start
+    with ProcessPoolExecutor(
+        max_workers=args.workers,
+        initializer=init_fn,
+        initargs=(options,),
+        mp_context=multiprocessing.get_context("spawn"),
+    ) as pool:
+        with (out / "episodes.jsonl").open("x") as store:
+            for row in pool.map(evaluate, cases):
+                row["failed"] = failures(row, limits)
+                print(json.dumps(row, allow_nan=False), file=store, flush=True)
+                rows.append(row)
+                if len(rows) % 16 == 0:
+                    print(f"{len(rows)}/{len(cases)} in {time.monotonic()-start:.1f}s", flush=True)
+    s = summarize(rows)
+    op = summarize_op(rows, cases)
+    summary = dict(
+        **header,
+        onnx=rows[0]["onnx"],
+        yaml=rows[0]["yaml"],
+        wall_s=time.monotonic() - start,
+        episodes_sha256=digest(rows),
+        n=len(rows),
+        completed=s["completed"],
+        passed=s["passed"],
+        smcr=s["smcr"],
+        dynamics_passed=s["dynamics_passed"],
+        motion_passed=s["motion_passed"],
+        failed=dict(s["failed"]),
+        op_precision=op,
+    )
+    (out / "result.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+    print(
+        f"delay={args.delay_ms}ms {out}: SMCR={s['passed']}/{s['n']} ({s['smcr']*100:.2f}%) "
+        f"dyn={s['dynamics_passed']} Op15_sust={op['op_smcr15_passed']}/{s['n']} ({op['op_smcr15']*100:.2f}%) "
+        f"low_fail={op['low_failed']}/{op['low_stages']} wall={summary['wall_s']:.1f}s"
+    )
+
+
+if __name__ == "__main__":
+    main()
