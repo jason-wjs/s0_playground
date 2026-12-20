@@ -1054,13 +1054,13 @@ def test_op_smcr15_sustained_window_and_failed_low_denominator():
     # Case 1: passes both deadline and wait window -> passes.
     # Case 2: fell before finishing a low stage -> its low stage must remain in denominator as failed.
     cases = [
-        {"stages": [{"kind": "low"}]},
-        {"stages": [{"kind": "low"}]},
-        {"stages": [{"kind": "low"}]},
+        {"case_id": "a0", "stages": [{"kind": "low"}]},
+        {"case_id": "a1", "stages": [{"kind": "low"}]},
+        {"case_id": "a2", "stages": [{"kind": "low"}]},
     ]
     rows = [
         {
-            "family": "low_reach", "status": "completed", "failed": [],
+            "case_id": "a0", "family": "low_reach", "status": "completed", "failed": [],
             "stages": [{
                 "kind": "low", "has_palm_target": True, "progress": 0.98,
                 "base_mm": 12.0, "yaw_deg": 2.0, "torso_deg": 3.0,
@@ -1069,7 +1069,7 @@ def test_op_smcr15_sustained_window_and_failed_low_denominator():
             }],
         },
         {
-            "family": "low_reach", "status": "completed", "failed": [],
+            "case_id": "a1", "family": "low_reach", "status": "completed", "failed": [],
             "stages": [{
                 "kind": "low", "has_palm_target": True, "progress": 0.99,
                 "base_mm": 10.0, "yaw_deg": 1.0, "torso_deg": 2.0,
@@ -1077,7 +1077,7 @@ def test_op_smcr15_sustained_window_and_failed_low_denominator():
                 "palm_wait_max_mm": 12.0, "palm_wait_max_deg": 4.0,
             }],
         },
-        {"family": "low_reach", "status": "fell", "failed": ["fell"], "stages": []},
+        {"case_id": "a2", "family": "low_reach", "status": "fell", "failed": ["fell"], "stages": []},
     ]
     op = summarize_op(rows, cases)
     assert op["sustained_available"] is True
@@ -1138,6 +1138,12 @@ def test_op_smcr15_sustained_window_and_failed_low_denominator():
     assert summarize_op([r0, r1], [c0, c1])["low_failed"] == 1
     rev_op = summarize_op([r0, r1], [c1, c0])
     assert rev_op["low_stages"] is None and rev_op["low_failed"] is None
+    # Missing case_id with conflicting digest OR completely unverifiable incomplete rows -> None.
+    no_id_case = {"stages": [{"kind": "low"}]}
+    r_bad_sha = {"case_sha256": "deadbeef", "family": "low_reach", "status": "fell", "failed": ["fell"], "stages": []}
+    assert summarize_op([r_bad_sha], [no_id_case])["low_failed"] is None
+    r_unverifiable = {"family": "low_reach", "status": "fell", "failed": ["fell"], "stages": []}
+    assert summarize_op([r_unverifiable], [no_id_case])["low_failed"] is None
 
 
 def _standalone_g1_plus_preview(palm_feedback=True):
@@ -1199,6 +1205,25 @@ def test_palm_feedback_translation_invariance_handoff_resume_and_so3():
     rel0 = govs[0][:, :, :3] - govs[0][:1, :1, :3]
     rel1 = govs[1][:, :, :3] - govs[1][:1, :1, :3]
     np.testing.assert_allclose(rel0, rel1, atol=1e-6)
+
+    # P1 (frame reconciliation): 6 successive 40 mm command shifts accumulate 200 mm origin_shift,
+    # yet governed[:, :, :2] - origin_shift matches simulator-world wrist positions to 0 mm.
+    p_seq, poses_seq, joints_seq, att_seq = _standalone_g1_plus_preview(palm_feedback=True)
+    gov_seq = AgentCommandGovernor(GovernorConfig(window_steps=10, control_dt=0.02))
+    gov_seq.reset(poses_seq[0], now_s=0.0)
+    t_seq = 0.02
+    for step_idx in range(6):
+        shifted_seq = poses_seq.copy()
+        shifted_seq[:, :, 0] += 0.04 * step_idx
+        p_seq.begin(cmd)
+        w_seq = p_seq.condition(shifted_seq, joints_seq, att_seq, idle=False)
+        gov_seq.ingest(Sparse5Frame(keypoints=w_seq[0], future_keypoints=w_seq), now_s=t_seq)
+        g_seq = gov_seq.step(None, now_s=t_seq)
+        t_seq += 0.02
+    assert abs(p_seq.origin_shift[0] + 0.20) < 1e-9
+    reconciled = g_seq[0, :, :3].copy()
+    reconciled[:, :2] -= p_seq.origin_shift
+    np.testing.assert_allclose(reconciled[2:4], shifted_seq[0, 2:4, :3], atol=1e-5)
 
     # P1-3: deep_low -> recovery handoff must smoothly slew wrist height (no 24.7 mm jump).
     p, poses, joints, att = _standalone_g1_plus_preview(palm_feedback=True)

@@ -171,12 +171,22 @@ def summarize_op(rows, cases=None):
     op15_rate, op15_n = family_rate(lambda r: op_passed(r, kinds=OP_REACH_KINDS, sustained=True))
     op15_dl_rate, op15_dl_n = family_rate(lambda r: op_passed(r, kinds=OP_REACH_KINDS, sustained=False))
     all15_rate, all15_n = family_rate(lambda r: op_passed(r, kinds=None, sustained=False))
+    def _row_matches_case(r, c):
+        has_id = "case_id" in r and "case_id" in c
+        has_sha = "case_sha256" in r
+        if not (has_id or has_sha):
+            return False
+        if has_id and r["case_id"] != c["case_id"]:
+            return False
+        if has_sha and r["case_sha256"] != digest(c):
+            return False
+        return True
+
     low_total, low_fails = 0, 0
     has_incomplete = any(r["status"] != "completed" for r in rows)
-    cases_match = cases is not None and len(cases) == len(rows) and all(
-        ("case_id" not in r or "case_id" not in c or r["case_id"] == c["case_id"])
-        and ("case_sha256" not in r or "case_id" not in c or r["case_sha256"] == digest(c))
-        for r, c in zip(rows, cases)
+    cases_match = (
+        cases is not None and len(cases) == len(rows)
+        and all(_row_matches_case(r, c) for r, c in zip(rows, cases))
     )
     low_complete = not has_incomplete or cases_match
     if low_complete:

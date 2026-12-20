@@ -41,8 +41,8 @@ _DELAY_SUBSTEPS = 5
 class FixedDelayRecorder(st._Recorder):
     """Hold each 29-DoF target for ``_DELAY_SUBSTEPS`` x 2 ms before applying to 500 Hz PD."""
 
-    def __init__(self, session, replay):
-        super().__init__(session, replay)
+    def __init__(self, session, replay, replay_shifts=None):
+        super().__init__(session, replay, replay_shifts=replay_shifts)
         self._direct = self._control
         self._control = self._deliver
         self._last = None

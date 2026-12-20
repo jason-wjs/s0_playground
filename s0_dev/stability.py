@@ -67,9 +67,9 @@ def _payload(session, kg):
 class _Recorder:
     """Intercept B2 at reset, too. Replay from the same seeded state, including warmup."""
 
-    def __init__(self, s, replay):
-        self.s, self.replay = s, replay
-        self.windows, self.actions, self.vel, self.sat, self.slip = [], [], [], [], []
+    def __init__(self, s, replay, replay_shifts=None):
+        self.s, self.replay, self.replay_shifts = s, replay, replay_shifts
+        self.windows, self.shifts, self.actions, self.vel, self.sat, self.slip = [], [], [], [], [], []
         self._control, self._govern = s.body.step, s.governor.step
         b = s.body
         if b.chains or len(b.direct) != 29 or abs(s.model.opt.timestep*PHYSICS_HZ-1) > 1.e-8:
@@ -84,9 +84,13 @@ class _Recorder:
         # Precision-Mini B2. Neither live tracking nor warmup sees simulator XY.
         if self.replay is None:
             win = self._govern(None, now_s=now_s)
+            shift = np.zeros(2) if self.s.preview is None else np.asarray(self.s.preview.origin_shift, dtype=float).copy()
         else:
-            win = self.replay[len(self.windows)]
+            idx = len(self.windows)
+            win = self.replay[idx]
+            shift = np.zeros(2) if self.replay_shifts is None else np.asarray(self.replay_shifts[idx], dtype=float).copy()
         self.windows.append(win.copy())
+        self.shifts.append(shift)
         return win
 
     @contextmanager
@@ -254,10 +258,12 @@ def _issue(s, stage):
                 start=start, end=len(s.frames), budget=budget)
 
 
-def _reference_sha256(windows, compiled, meta):
+def _reference_sha256(windows, compiled, meta, shifts=None):
     h = hashlib.sha256(windows.tobytes())
     h.update(compiled.tobytes())
     h.update(digest(meta).encode())
+    if shifts is not None and np.any(shifts):
+        h.update(np.asarray(shifts, dtype=np.float64).tobytes())
     return h.hexdigest()
 
 
@@ -266,7 +272,7 @@ def _episode(s, case, traces, fixed):
     row.update(status="completed", stages=[], case_sha256=digest(case))
     geometry = digest({k: case[k] for k in ("seed", "family", "stages")})
     row["geometry_sha256"] = geometry
-    replay, meta = None, []
+    replay, replay_shifts, meta = None, None, []
     if fixed:
         row["status"] = "missing_reference"
         path = fixed / (case["case_id"]+".npz")
@@ -278,16 +284,18 @@ def _episode(s, case, traces, fixed):
                 return row
             meta = json.loads(str(tape["meta"]))
             replay, warmup, compiled = tape["windows"], int(tape["warmup"]), tape["compiled"]
+            replay_shifts = tape["origin_shifts"] if "origin_shifts" in tape else None
             initial = str(tape["initial_sha256"])
         if (len(meta) != len(case["stages"]) or compiled.shape != (meta[-1]["end"] + 2*HZ, 6, 7)
                 or not np.isfinite(compiled).all()
-                or replay.shape != (warmup + len(compiled), s.window+1, 6, 7) or not np.isfinite(replay).all()):
+                or replay.shape != (warmup + len(compiled), s.window+1, 6, 7) or not np.isfinite(replay).all()
+                or (replay_shifts is not None and (replay_shifts.shape != (len(replay), 2) or not np.isfinite(replay_shifts).all()))):
             return row
         # Hash the entire input before rollout, even when the tested policy falls early.
-        row["reference_sha256"] = _reference_sha256(replay, compiled, meta)
+        row["reference_sha256"] = _reference_sha256(replay, compiled, meta, replay_shifts)
         row["status"] = "completed"
     with _payload(s, case["kg"]):
-        rec = _Recorder(s, replay)
+        rec = _Recorder(s, replay, replay_shifts=replay_shifts)
         with rec.record(case["seed"]):
             try:
                 _check(s)
@@ -315,12 +323,16 @@ def _episode(s, case, traces, fixed):
             _route_drift(s.frames, case["stages"], meta[0], row["stages"])
         if not s.frames or row["status"] == "non_finite":
             return row
-        windows, actions, vel = map(np.asarray, (rec.windows, rec.actions, rec.vel))
+        windows, shifts, actions, vel = map(np.asarray, (rec.windows, rec.shifts, rec.actions, rec.vel))
         measured = np.asarray([f["sparse5_meas_pos"] for f in s.frames])
         raw = np.asarray([np.column_stack((f["sparse5_ref_pos"], f["sparse5_ref_quat"])) for f in s.frames])
-        governed = windows[rec.warmup:, 0, :, :3]
+        # Reconcile rebased flow_palm governor outputs back into the command/world
+        # frame before comparing against simulator-world raw/measured positions.
+        governed = windows[rec.warmup:, 0, :, :3].copy()
+        if np.any(shifts):
+            governed[:, :, :2] -= shifts[rec.warmup:, None, :]
         if replay is None:
-            row["reference_sha256"] = _reference_sha256(windows, raw, meta)
+            row["reference_sha256"] = _reference_sha256(windows, raw, meta, shifts)
         collisions = np.array([f["self_coll"] for f in s.frames])
         row["collision_ms"] = 1000*longest(collisions[:, None])/HZ
         row["collision_pct"] = float(100*collisions.mean())
@@ -338,8 +350,9 @@ def _episode(s, case, traces, fixed):
             np.savez_compressed(
                 traces / (case["case_id"]+".npz"), case_sha256=row["case_sha256"], meta=json.dumps(meta),
                 geometry_sha256=geometry, neck=s.body.neck_mode, initial_sha256=rec.initial_sha256,
-                windows=windows, warmup=rec.warmup, actions=actions, vel=vel.astype("f"), compiled=raw,
-                measured=measured, qpos=np.asarray([f["qpos"] for f in s.frames]), sat=rec.sat, slip=rec.slip,
+                windows=windows, origin_shifts=shifts, warmup=rec.warmup, actions=actions, vel=vel.astype("f"),
+                compiled=raw, measured=measured, qpos=np.asarray([f["qpos"] for f in s.frames]),
+                sat=rec.sat, slip=rec.slip,
             )
     return row
 
