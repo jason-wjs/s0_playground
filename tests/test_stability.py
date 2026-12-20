@@ -26,13 +26,14 @@ def test_precision_does_not_label_flow_as_simulator_xy_feedback():
 
 def test_geometry_pairing_and_no_shared_mutation():
     seeds = set()
-    for name, count in (("smoke", 32), ("dev", 256), ("final", 960), ("transfer", 240)):
+    for name, count in (("smoke", 32), ("dev", 256), ("final", 960), ("transfer", 240),
+                        ("final_v2", 960), ("transfer_v2", 240)):
         cases = build_manifest(name)
         assert len(cases) == len({r["case_id"] for r in cases}) == count
         current = {r["seed"] for r in cases}
         assert seeds.isdisjoint(current)
         seeds.update(current)
-        for family in TRANSFER if name == "transfer" else FAMILIES:
+        for family in TRANSFER if name in {"transfer", "transfer_v2"} else FAMILIES:
             group = [r for r in cases if r["family"] == family]
             assert {r["load"] for r in group} == set(range(4))
             assert group[0]["stages"] == group[1]["stages"]
@@ -96,7 +97,7 @@ def test_duration_progress_and_invalid_thresholds(tmp_path):
     # Matching limits on both sides alone cannot certify a relaxed final comparison.
     path.write_text(json.dumps({"thresholds": {**LIMITS, "wrist_peak_mm": 250}}))
     assert load_limits(path, split="dev")["wrist_peak_mm"] == 250
-    for split in ("final", "transfer"):
+    for split in ("final", "transfer", "final_v2", "transfer_v2"):
         with pytest.raises(ValueError, match="Changed acceptance thresholds"):
             load_limits(path, split=split)
 
@@ -247,7 +248,7 @@ def test_paired_interval_resamples_whole_geometry_and_checks_identity():
     assert diff["geometries"] == 16 and diff["ci95"] == [.25, .25]
 
 
-@pytest.mark.parametrize("split", ["final", "transfer"])
+@pytest.mark.parametrize("split", ["final", "transfer", "final_v2", "transfer_v2"])
 def test_acceptance_reader_rejects_fixed_inputs(tmp_path, split):
     from s0_dev.stability_cases import digest
     from s0_dev.stability_compare import read_run

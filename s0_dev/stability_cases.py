@@ -17,7 +17,8 @@ TRANSFER = (
 # Left and right in kg, in addition to the mounted Dex3 hands.
 LOADS = ((0., 0.), (0., 0.5), (0.5, 0.), (0.5, 0.5))
 SPLITS = {"smoke": (310000, 2), "dev": (320000, 8), "final": (330000, 30), "transfer": (340000, 10),
-          "onset": (350000, 16), "handoff": (360000, 12), "return": (370000, 12)}
+          "onset": (350000, 16), "handoff": (360000, 12), "return": (370000, 12),
+          "final_v2": (430000, 30), "transfer_v2": (440000, 10)}
 
 
 def digest(obj):
@@ -177,7 +178,7 @@ def build_manifest(split):
                     rows.append(dict(case_id=f"onset_{seed}_p{percent}_L{load}", seed=seed,
                                      family="interrupt", load=load, kg=list(kg), stages=deepcopy(stages)))
         return rows
-    families = {"transfer": TRANSFER, "return": ("return",)}.get(split, FAMILIES)
+    families = {"transfer": TRANSFER, "transfer_v2": TRANSFER, "return": ("return",)}.get(split, FAMILIES)
     rows = []
     for j, family in enumerate(families):
         for i in range(n):

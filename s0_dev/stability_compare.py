@@ -11,10 +11,42 @@ from pathlib import Path
 import numpy as np
 
 from s0_dev.stability_cases import build_manifest, digest
-from s0_dev.stability_metrics import check_limits, failures
+from s0_dev.stability_metrics import ACCEPTANCE_SPLITS, check_limits, failures
 
 EVALUATOR_FAULTS = {"error", "missing_reference"}
 TASK_FAILURES = {"base", "reach", "torso", "timeout", "wrist_peak_mm"}
+OP_REACH_KINDS = frozenset({"desk", "high", "low"})
+
+
+def _op_stage_ok(stage, *, mm=15.0, deg=8.0, sustained=False):
+    if not stage.get("has_palm_target"):
+        return True
+    if stage["palm_mm"] > mm or stage["palm_deg"] > deg:
+        return False
+    if sustained and stage.get("palm_wait_max_mm") is not None:
+        if stage["palm_wait_max_mm"] > mm or stage["palm_wait_max_deg"] > deg:
+            return False
+    return True
+
+
+def op_passed(row, *, kinds=OP_REACH_KINDS, mm=15.0, deg=8.0, sustained=True):
+    if row["status"] != "completed" or row["failed"]:
+        return False
+    return all(
+        _op_stage_ok(s, mm=mm, deg=deg, sustained=sustained)
+        for s in row.get("stages", ())
+        if kinds is None or s["kind"] in kinds
+    )
+
+
+def low_stage_failed(stage):
+    return (
+        stage["progress"] < .90
+        or stage["base_mm"] > 50
+        or stage["yaw_deg"] > 15
+        or stage["torso_deg"] > 15
+        or not _op_stage_ok(stage, mm=15.0, deg=8.0, sustained=True)
+    )
 
 
 def read_run(path):
@@ -25,7 +57,7 @@ def read_run(path):
     result = json.loads((path / "result.json").read_text())
     if any(result.get(k) != v for k, v in header.items()) or header["manifest_sha256"] != digest(cases):
         raise ValueError(f"Invalid provenance: {path}")
-    if header["split"] in {"transfer", "final"}:
+    if header["split"] in ACCEPTANCE_SPLITS:
         if header.get("mode") != "end_to_end":
             raise ValueError("Acceptance requires end-to-end runs")
         if cases != build_manifest(header["split"]):
@@ -76,15 +108,16 @@ def summarize(rows):
                 status=Counter(r["status"] for r in rows), failed=Counter(k for r in rows for k in r["failed"]))
 
 
-def paired(rows_a, rows_b, *, seed=71123, draws=10000):
+def paired(rows_a, rows_b, *, seed=71123, draws=10000, predicate=None):
     """Stratify by family; resample each geometry with all four loads kept together."""
+    ok = (lambda r: not r["failed"]) if predicate is None else predicate
     strata = defaultdict(lambda: defaultdict(list))
     for a, b in zip(rows_a, rows_b, strict=True):
         if a["case_id"] != b["case_id"] or a["case_sha256"] != b["case_sha256"]:
             raise ValueError("Unpaired requests")
         if "initial_sha256" in a and "initial_sha256" in b and a["initial_sha256"] != b["initial_sha256"]:
             raise ValueError("Different initial states")
-        strata[a["family"]][a["seed"]].append(int(not b["failed"]) - int(not a["failed"]))
+        strata[a["family"]][a["seed"]].append(int(bool(ok(b))) - int(bool(ok(a))))
     rng = np.random.default_rng(seed)
     bootstrap = np.zeros(draws)
     deltas = []
@@ -108,6 +141,44 @@ def meaningful(rate, delta, lower):
     return dict(required_gain=target, supported=bool(delta + 1e-12 >= target and lower > 0))
 
 
+def summarize_op(rows, cases=None):
+    def family_rate(pred):
+        by_fam = defaultdict(list)
+        for r in rows:
+            by_fam[r["family"]].append(int(bool(pred(r))))
+        frac = sum(Fraction(sum(v), len(v)) for v in by_fam.values()) / len(by_fam)
+        return float(frac), sum(sum(v) for v in by_fam.values())
+
+    op15_rate, op15_n = family_rate(lambda r: op_passed(r, kinds=OP_REACH_KINDS, sustained=True))
+    op15_dl_rate, op15_dl_n = family_rate(lambda r: op_passed(r, kinds=OP_REACH_KINDS, sustained=False))
+    all15_rate, all15_n = family_rate(lambda r: op_passed(r, kinds=None, sustained=False))
+    low_total, low_fails = 0, 0
+    use_cases = cases is not None and len(cases) == len(rows)
+    for idx, r in enumerate(rows):
+        if r["status"] == "completed":
+            lows = [s for s in r.get("stages", ()) if s["kind"] == "low"]
+            low_total += len(lows)
+            low_fails += sum(low_stage_failed(s) for s in lows)
+        elif use_cases:
+            n_low = sum(1 for s in cases[idx]["stages"] if s["kind"] == "low")
+            low_total += n_low
+            low_fails += n_low
+    b_jumps = [
+        p["jump_rad"]
+        for r in rows
+        for p in r.get("boundary_peaks", ())
+        if "shoulder" in p.get("jump_joint", "") or "elbow" in p.get("jump_joint", "") or "wrist" in p.get("jump_joint", "")
+    ]
+    return dict(
+        op_smcr15=op15_rate, op_smcr15_passed=op15_n,
+        op_smcr15_deadline=op15_dl_rate, op_smcr15_deadline_passed=op15_dl_n,
+        all_strict15=all15_rate, all_strict15_passed=all15_n,
+        low_stages=low_total, low_failed=low_fails,
+        low_fail_rate=(low_fails / low_total) if low_total else None,
+        boundary_arm_jump_max=max(b_jumps) if b_jumps else 0.0,
+    )
+
+
 def compare(parent, candidate):
     left, a = read_run(parent)
     right, b = read_run(candidate)
@@ -126,8 +197,21 @@ def compare(parent, candidate):
     valid = not any(r["status"] in EVALUATOR_FAULTS for r in a + b)
     gain = meaningful(base["smcr"], change["delta"], change["ci95"][0])
     gain["supported"] &= valid
+    cases = build_manifest(left["split"]) if left["split"] in {"smoke", "dev", "final", "transfer", "onset", "handoff", "return", "final_v2", "transfer_v2"} else None
+    op_a, op_b = summarize_op(a, cases), summarize_op(b, cases)
+    op_paired = paired(a, b, predicate=lambda r: op_passed(r, kinds=OP_REACH_KINDS, sustained=True))
+    all15_paired = paired(a, b, predicate=lambda r: op_passed(r, kinds=None, sustained=False))
+    op_precision = dict(
+        parent=op_a, candidate=op_b,
+        op_smcr15_paired=op_paired,
+        all_strict15_paired=all15_paired,
+        op_smcr15_gain=dict(
+            required_gain=0.30 * (1.0 - op_a["op_smcr15"]),
+            supported=bool(valid and op_paired["ci95"][0] > 0 and op_paired["delta"] + 1e-12 >= 0.30 * (1.0 - op_a["op_smcr15"])),
+        ),
+    )
     return dict(parent=base, candidate=test, paired=change, valid=valid, split=left["split"], mode=left["mode"],
-                gain=gain, references=[left["reference"], right["reference"]],
+                gain=gain, op_precision=op_precision, references=[left["reference"], right["reference"]],
                 manifest_sha256=left["manifest_sha256"], policies=[left["onnx"], right["onnx"]])
 
 

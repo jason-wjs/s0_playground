@@ -27,7 +27,7 @@ from s0_dev.precision_v2 import (
 )
 from s0_dev.stability_cases import SPLITS, build_manifest, digest
 from s0_dev.stability_metrics import (
-    PHYSICS_HZ, dynamics, failures, load_limits, longest, phase_metrics, slip_mm, tail_metrics,
+    ACCEPTANCE_SPLITS, PHYSICS_HZ, dynamics, failures, load_limits, longest, phase_metrics, slip_mm, tail_metrics,
 )
 
 
@@ -171,6 +171,12 @@ def _score_stage(s, stage, meta):
         progress = np.degrees(heading[-1]-heading[0]) / yaw
     elif abs(dz) >= .08:
         progress = (measured[0, 2]-origin[2]) / dz
+    palm_wait_mm, palm_wait_deg = None, None
+    if active:
+        win_lo = max(start, deadline - HZ // 5)
+        wait_scores = [_arrival(goal, _measured(s, t), active) for t in range(win_lo, deadline)]
+        palm_wait_mm = max(ws["world_palm_err_mm"] for ws in wait_scores)
+        palm_wait_deg = max(ws["world_palm_ori_deg"] for ws in wait_scores)
     out = dict(
         kind=stage["kind"], start=start, end=end, scored_at=deadline,
         requested_ticks=requested, duration_ratio=(end-start-idle)/requested, progress=float(progress),
@@ -179,6 +185,9 @@ def _score_stage(s, stage, meta):
         has_palm_target=bool(active),
         palm_mm=score["world_palm_err_mm"] if active else None,
         palm_deg=score["world_palm_ori_deg"] if active else None,
+        pelvis_local_palm_mm=score["pelvis_local_palm_err_mm"] if active else None,
+        palm_wait_max_mm=palm_wait_mm,
+        palm_wait_max_deg=palm_wait_deg,
     )
     if idle:
         out["interrupt_tick"] = start + _prefix_ticks(stage, meta["budget"])
@@ -370,7 +379,7 @@ def main():
     args = parser.parse_args()
     if args.fixed and args.reference != "baseline":
         parser.error("Fixed replay bypasses reference generation")
-    if args.split in ("final", "transfer") and (not args.limits or args.mass != .5 or args.fixed):
+    if args.split in ACCEPTANCE_SPLITS and (not args.limits or args.mass != .5 or args.fixed):
         parser.error("Final/transfer require limits and standard closed-loop conditions")
     limits = load_limits(args.limits, split=args.split) if args.limits else None
     cases = build_manifest(args.split)
