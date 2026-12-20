@@ -539,7 +539,7 @@ class WebSimSession:
         if resolved_ref_mode not in REFERENCE_MODES:
             raise ValueError(f"Unknown reference_mode {resolved_ref_mode!r}; expected {REFERENCE_MODES}")
         resolved_g1_plus_flow = (
-            (resolved_ref_mode in ("flow", "flow_odom", "flow_palm", "flow_palm_v3"))
+            (resolved_ref_mode in ("flow", "flow_odom", "flow_palm", "flow_palm_v3", "flow_palm_v4"))
             if g1_plus_flow is None
             else bool(g1_plus_flow)
         )
@@ -703,6 +703,7 @@ class WebSimSession:
             g1_plus_flow=self.g1_plus_flow,
             g1_plus_flow_stance=self.reference_mode == "flow_palm_v2",
             g1_plus_flow_turn_preserve=self.reference_mode == "flow_palm_v3",
+            g1_plus_flow_diag_preserve=self.reference_mode == "flow_palm_v4",
             enable_com_balance=feedback_mode == "b2",
             waypoint_release=allow_waypoint_release,
         )

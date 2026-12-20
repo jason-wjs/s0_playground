@@ -126,7 +126,11 @@ def _inward_reach_z(hand):
     points = hand.get("waypoints") or []
     pos = points[0].get("pos") if points and isinstance(points[0], dict) else None
     if isinstance(pos, (list, tuple, np.ndarray)) and len(pos) >= 3:
-        return float(pos[2])
+        try:
+            val = float(pos[2])
+        except (TypeError, ValueError):
+            return None
+        return val if np.isfinite(val) else None
     return None
 
 
@@ -179,14 +183,16 @@ class G1PlusPreview:
         palm_offsets=None,
         palm_v2=False,
         palm_v3=False,
+        palm_v4=False,
     ):
-        if palm_v2 and palm_v3:
-            raise ValueError("palm_v2 and palm_v3 are mutually exclusive")
+        if sum((bool(palm_v2), bool(palm_v3), bool(palm_v4))) > 1:
+            raise ValueError("palm_v2, palm_v3, and palm_v4 are mutually exclusive")
         self.odom = _StanceOdometry(model, bodies, encoders) if odometry else None
         self.wrists = None if bodies is None else np.asarray(bodies[2:4], dtype=int)
         self.palm_feedback = bool(palm_feedback and odometry)
         self.palm_v2 = bool(palm_v2 and self.palm_feedback)
         self.palm_v3 = bool(palm_v3 and self.palm_feedback)
+        self.palm_v4 = bool(palm_v4 and self.palm_feedback)
         self.palm_offsets = None
         if palm_offsets is not None:
             self.set_palm_offsets(palm_offsets)
@@ -242,8 +248,13 @@ class G1PlusPreview:
         self.move = command.get("base_move") or {}
         z = command.get("pelvis_z")
         step = command.get("base_move") is not None or command.get("ankles") is not None
+        standing_prev = bool(
+            self.previous is not None
+            and np.isfinite(self.previous[0, 0, 2])
+            and float(self.previous[0, 0, 2]) >= .70
+        )
         pure_close = (
-            self.palm_v2
+            (self.palm_v2 or (self.palm_v4 and standing_prev))
             and preserve_palm_corr
             and self.previous is not None
             and _is_pure_close_command(command)
@@ -289,7 +300,7 @@ class G1PlusPreview:
             self.palm_rot_corr.fill(0.)
             self.palm_still.fill(0)
             self.height_int = 0.
-            if self.palm_v2 or self.palm_v3:
+            if self.palm_v2 or self.palm_v3 or self.palm_v4:
                 self.osc_ema.fill(0.)
                 self.prev_est_palm_local = None
                 self.prev_palm_vel_local = None
@@ -310,7 +321,7 @@ class G1PlusPreview:
             self.paired_reach = bool(dual_inward and z is not None and z < .74)
             if self.palm_v2:
                 self.paired_inward = bool(dual_inward)
-            elif self.palm_v3:
+            elif self.palm_v3 or self.palm_v4:
                 # Standing tabletop dual-hand inward clamp (e.g. put_bowl_sink T14/T15,
                 # pos.z >= 0.65 m with standing pelvis): prevent rigid-object integral
                 # windup while leaving crouched floor-level dual-inward reaches
@@ -642,7 +653,8 @@ class G1PlusPreview:
             z_floor = .542
         dz = np.clip(self.height, min(0., z_floor - z.min()), max(0., .838 - z.max()))
         result[:, :2, 2] += dz
-        palm_damped = self.palm_v2 or self.palm_v3
+        palm_v3_plus = self.palm_v3 or self.palm_v4
+        palm_damped = self.palm_v2 or palm_v3_plus
         palm_suppressed = self.paired_reach or (palm_damped and self.paired_inward)
         if palm_damped and self.palm_offsets is not None:
             # Pure proprioceptive (encoder + attitude scratch-FK) pelvis-body-frame
@@ -655,8 +667,8 @@ class G1PlusPreview:
             est_palms_local = np.empty((2, 3), dtype=float)
             vel_local = np.zeros((2, 3), dtype=float)
             g_v2 = np.ones(2, dtype=float)
-            hz_hi = .35 if self.palm_v3 else .38
-            hz_span = .06 if self.palm_v3 else .08
+            hz_hi = .35 if palm_v3_plus else .38
+            hz_span = .06 if palm_v3_plus else .08
             for idx in (0, 1):
                 bid = int(self.wrists[idx])
                 b = 2 + idx
@@ -668,7 +680,7 @@ class G1PlusPreview:
                 hand_monitored = (
                     not palm_suppressed
                     and not self._pure_close_hold
-                    and (not self.palm_v3 or z_rel > .25)
+                    and (not palm_v3_plus or z_rel > .25)
                     and (self.palm_active[idx] or np.any(self.palm_corr[idx]) or np.any(self.palm_rot_corr[idx]))
                 )
                 if self.prev_est_palm_local is not None:

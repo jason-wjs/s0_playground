@@ -2499,3 +2499,259 @@ def test_flow_palm_v3_bit_exact_remote_floor_invariance_and_targeted_fixes(tmp_p
     assert rep["max_qpos_diff"] == 0.0
     man = json.loads((ep_dir / "manifest.json").read_text(encoding="utf-8"))
     assert man["reference_mode"] == "flow_palm_v3" and man["g1_plus_flow"] is True
+
+
+def test_flow_palm_v4_diagonal_walk_and_standing_only_pure_close(tmp_path):
+    """Gate 2.6 (flow_palm_v4): proves diagonal/curved walk preservation (|y|>0.12 or |turn|>10),
+    standing-only _pure_close_hold (z_prev >= 0.70 m) orthogonal to crouched lr_remote_basket T15,
+    defensive _inward_reach_z parsing, HRD wiring, and bit-exact 0.0 parity on remote/floor."""
+    from dataclasses import replace as _dc_replace
+    from s0_bridge.agent_api.motion_preview import G1PlusPreview, _inward_reach_z
+    from s0_data.agent_synth.online import OnlineSparse5Compiler, _plan_footsteps_O, compile_command, parse_command
+    from web.recording import replay_episode_headless, save_episode
+
+    t9 = _default_t9_yaml()
+    cfg_v1 = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm", policy_yaml=str(t9))
+    cfg_v3 = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm_v3", policy_yaml=str(t9))
+    cfg_v4 = B2S0AdapterConfig(release_mode_variant="v6.2", reference_mode="flow_palm_v4", policy_yaml=str(t9))
+    assert cfg_v4.resolved_g1_plus_flow is True
+    assert len({
+        cfg_v1.manifest_metadata()["s0_fingerprint"],
+        cfg_v3.manifest_metadata()["s0_fingerprint"],
+        cfg_v4.manifest_metadata()["s0_fingerprint"],
+    }) == 3
+
+    # Positional constructor compatibility (g1_plus_flow_diag_preserve appended at end)
+    c_pos = OnlineSparse5Compiler(
+        50.0, 1.2, 4.0, 1.4, 2.0, 3.2, 10.0, True, None, False, False, False, True, False, False, True
+    )
+    assert c_pos.g1_plus_flow is True and c_pos.g1_plus_flow_diag_preserve is True
+
+    # Defensive _inward_reach_z non-numeric/NaN handling (closes Gate 2.5 P2-2)
+    assert _inward_reach_z({"waypoints": [{"pos": [0.3, 0.0, "bad"]}]}) is None
+    assert _inward_reach_z({"waypoints": [{"pos": [0.3, 0.0, None]}]}) is None
+    assert _inward_reach_z({"waypoints": [{"pos": [0.3, 0.0, float("nan")]}]}) is None
+    assert _inward_reach_z({"waypoints": [{"pos": [0.3, 0.0, 0.85]}]}) == 0.85
+
+    # Mutual exclusivity across all v2/v3/v4 pairs and triple
+    world = compose_world("unitree_g1_plus", "dex3_1", "empty_sandbox", 0, False, legacy_dex3=False)
+    model = world.model
+    data = mj.MjData(model)
+    mj.mj_forward(model, data)
+    spec = world.robot_spec
+    bids = [model.body(name).id for name in spec.sparse5_bodies]
+    enc = np.array([model.jnt_qposadr[model.joint(n).id] for n in spec.joint_names], dtype=int)
+    p_offs = [
+        (np.array([0.09, 0.04, 0.0]), np.array([1.0, 0.0, 0.0, 0.0])),
+        (np.array([0.09, -0.04, 0.0]), np.array([1.0, 0.0, 0.0, 0.0])),
+    ]
+    joints = data.qpos[enc].copy()
+    attitude = np.array([1.0, 0.0, 0.0, 0.0])
+    for kw in (
+        dict(palm_v2=True, palm_v3=True),
+        dict(palm_v2=True, palm_v4=True),
+        dict(palm_v3=True, palm_v4=True),
+        dict(palm_v2=True, palm_v3=True, palm_v4=True),
+    ):
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            G1PlusPreview(model, bids, enc, odometry=True, palm_feedback=True, palm_offsets=p_offs, **kw)
+
+    # Strict B2 enforcement
+    with pytest.raises(ValueError, match="require feedback_mode='b2' and strict_b2_contract=True"):
+        WebSimSession(
+            robot="unitree_g1_plus", hand_id="dex3_1", scene="empty_sandbox", seed=1,
+            paused=True, feedback_mode="b2", strict_b2_contract=False,
+            reference_mode="flow_palm_v4", policy_yaml=str(t9),
+        )
+
+    def _window(z_pel=0.78, z_wr=1.00, y_l=0.10, y_r=-0.10):
+        w = np.zeros((11, 6, 7), dtype=float)
+        w[:, :, 3] = 1.0
+        w[:, 0, 2] = z_pel
+        w[:, 1, 2] = z_pel + 0.044
+        w[:, 2, :3] = [0.35, y_l, z_wr]
+        w[:, 3, :3] = [0.35, y_r, z_wr]
+        w[:, 4, :3] = [0.0, 0.1185, 0.04]
+        w[:, 5, :3] = [0.0, -0.1185, 0.04]
+        return w
+
+    # 1. Standing-only _pure_close_hold (z_prev >= 0.70 m -> hold steady; z_prev < 0.70 m -> release to settle)
+    p4 = G1PlusPreview(model, bids, enc, odometry=True, palm_feedback=True, palm_offsets=p_offs, palm_v4=True)
+    reach_cmd = {"hands": {"right": {"frame": "O", "waypoints": [{"pos": [0.43, 0.02, 0.94], "orientation": "down"}]}}}
+    close_cmd = {"hands": {"right": {"grip": "power", "grip_at": "start"}}}
+
+    # (a) Standing grasp (lr_book_basket T17 / R06 T11, z_pel=0.78): holds byte-exact steady across active/idle/resumed
+    p4.begin(reach_cmd)
+    w_stand = _window(z_pel=0.78, z_wr=1.02)
+    p4.condition(w_stand, joints, attitude, idle=False)
+    p4.palm_corr[1] = np.array([0.014, -0.006, 0.009])
+    p4.palm_rot_corr[1] = np.array([0.03, -0.02, 0.01])
+    p4.balance[:] = np.array([0.008, -0.005])
+    p4.height = 0.012
+    p4.begin(close_cmd)
+    assert p4._pure_close_hold is True
+    saved_pc = p4.palm_corr.copy()
+    saved_rc = p4.palm_rot_corr.copy()
+    saved_bal = p4.balance.copy()
+    saved_h = float(p4.height)
+    ref_out = None
+    for is_idle in ([False] * 6 + [True] * 6 + [False] * 6):
+        out = p4.condition(w_stand, joints, attitude, idle=is_idle)
+        if ref_out is None:
+            ref_out = out[0, 3].copy()
+        np.testing.assert_array_equal(out[0, 3], ref_out)
+        np.testing.assert_array_equal(p4.palm_corr, saved_pc)
+        np.testing.assert_array_equal(p4.palm_rot_corr, saved_rc)
+        np.testing.assert_array_equal(p4.balance, saved_bal)
+        assert float(p4.height) == saved_h
+
+    # (b) Crouched grasp (lr_remote_basket T15, z_pel=0.56 < 0.70, even after pelvis_z=None reach): NO pure-close hold!
+    p4.reset()
+    p4.begin(reach_cmd)
+    w_crouch = _window(z_pel=0.56, z_wr=0.55)
+    p4.condition(w_crouch, joints, attitude, idle=False)
+    p4.palm_corr[1] = np.array([0.015, 0.0, 0.010])
+    p4.begin(close_cmd)
+    assert p4._pure_close_hold is False
+    assert float(np.linalg.norm(p4.palm_corr[1])) == 0.0
+
+    # (c) Standing tabletop paired_inward + high-Z [0.29, 0.35] m + z_rel > 0.25 m osc_ema inherited from v3
+    p4.reset()
+    p4.begin({
+        "hands": {
+            "left": {"frame": "O", "waypoints": [{"pos": [0.32, 0.07, 0.945], "orientation": "inward"}], "grip": "power"},
+            "right": {"frame": "O", "waypoints": [{"pos": [0.32, -0.01, 0.945], "orientation": "inward"}], "grip": "power"},
+        }
+    })
+    assert p4.paired_inward is True and not p4.palm_active.any()
+    p4.reset()
+    p4.begin({
+        "hands": {
+            "left": {"frame": "O", "waypoints": [{"pos": [0.34, 0.16, 0.42], "orientation": "inward"}], "grip": "power"},
+            "right": {"frame": "O", "waypoints": [{"pos": [0.34, -0.16, 0.42], "orientation": "inward"}], "grip": "power"},
+        }
+    })
+    assert p4.paired_inward is False and bool(p4.palm_active.all())
+
+    # 2. Compiler g1_plus_flow_diag_preserve: diagonal & curved long walks match baseline G1+ bit-for-bit,
+    #    straight/pure-turn/short steps stay bit-exact to g1_plus_flow=True, and loaded-foot guard preserved.
+    rem_cmds = [
+        {"pelvis_z": 0.55, "torso_rpy_deg": [0, 25, 0], "auto_slow": True, "hands": {"right": {"frame": "O", "waypoints": [{"pos": [0.24, -0.29, 0.78], "orientation": "inward"}]}}, "duration_s": 1.3},
+        {"auto_slow": True, "hands": {"right": {"frame": "O", "waypoints": [{"pos": [0.4136, -0.2504, 0.5506], "orientation": "down"}]}}, "duration_s": 0.85},
+        {"hands": {"right": {"grip": "power", "grip_at": "start"}}, "duration_s": 0.58},
+    ]
+    floor_cmds = [
+        {"pelvis_z": 0.545, "torso_rpy_deg": [0, 25, 0], "auto_slow": True, "hands": {
+            "left": {"frame": "O", "waypoints": [{"pos": [0.34, 0.24, 0.45], "orientation": "inward"}]},
+            "right": {"frame": "O", "waypoints": [{"pos": [0.34, -0.24, 0.45], "orientation": "inward"}]},
+        }, "duration_s": 1.6},
+        {"auto_slow": True, "hands": {
+            "left": {"frame": "O", "waypoints": [{"pos": [0.34, 0.16, 0.45], "orientation": "inward"}], "grip": "power"},
+            "right": {"frame": "O", "waypoints": [{"pos": [0.34, -0.16, 0.45], "orientation": "inward"}], "grip": "power"},
+        }, "duration_s": 1.0},
+        {"pelvis_z": 0.76, "torso_rpy_deg": [0, 5, 0], "auto_slow": True, "hands": {
+            "left": {"frame": "pelvis", "grip": "power"},
+            "right": {"frame": "pelvis", "grip": "power"},
+        }, "duration_s": 1.5},
+    ]
+    qpos_rem, qpos_floor = {}, {}
+    ep_dir = tmp_path / "v4_remote_ep"
+    for rm, cfg in (("flow_palm", cfg_v1), ("flow_palm_v4", cfg_v4)):
+        with WebSimSession(
+            robot="unitree_g1_plus", hand_id="dex3_1", scene="empty_sandbox", seed=1,
+            paused=True, feedback_mode="b2", strict_b2_contract=True, b2_s0_adapter=cfg,
+        ) as s:
+            if rm == "flow_palm_v4":
+                start = s._start()
+                # Diagonal zero-turn walks (put_bowl_sink T07, lr_book_basket T06/T12, floor_box T03) + curved T09
+                # MUST match standard G1+ gait (g1_plus_motion=True, g1_plus_flow=False) bit-for-bit!
+                for fallback_cmd in (
+                    {"base_move": {"target_xy": [0.58, -0.46], "turn_deg": 0.0}, "duration_s": 3.0, "wait_s": 0.3},
+                    {"base_move": {"target_xy": [0.26, 0.59], "turn_deg": 0.0}, "duration_s": 3.0, "wait_s": 0.3},
+                    {"base_move": {"target_xy": [0.95, 0.20], "turn_deg": 0.0}, "duration_s": 3.5, "wait_s": 0.3},
+                    {"base_move": {"target_xy": [0.9431, -0.3325], "turn_deg": 0.0}, "duration_s": 3.53, "wait_s": 0.45},
+                    {"base_move": {"target_xy": [0.98, 0.1959], "turn_deg": -25.3025}, "duration_s": 3.9, "wait_s": 0.3},
+                ):
+                    tr_v4 = compile_command(start, fallback_cmd, g1_plus_motion=False, g1_plus_flow=True, g1_plus_flow_diag_preserve=True)
+                    tr_base = compile_command(start, fallback_cmd, g1_plus_motion=True, g1_plus_flow=False)
+                    np.testing.assert_array_equal(tr_v4.sparse5_pos_O, tr_base.sparse5_pos_O)
+                    np.testing.assert_array_equal(tr_v4.sparse5_quat_O, tr_base.sparse5_quat_O)
+                # Straight walks (R06), small-y walks (|y|<=0.12), pure turns, short diagonal (dist<=0.25), short turns
+                # MUST stay bit-exact identical to g1_plus_flow=True!
+                for kept_cmd in (
+                    {"base_move": {"target_xy": [0.70, 0.0], "turn_deg": 0.0}, "duration_s": 2.6, "wait_s": 0.3},
+                    {"base_move": {"target_xy": [0.60, -0.10], "turn_deg": -5.0}, "duration_s": 2.5, "wait_s": 0.3},
+                    {"base_move": {"target_xy": [0.0, 0.0], "turn_deg": 35.0}, "duration_s": 1.6},
+                    {"base_move": {"target_xy": [0.15, 0.15], "turn_deg": 0.0}, "duration_s": 1.4},
+                    {"base_move": {"target_xy": [0.036, 0.0], "turn_deg": 25.0}, "duration_s": 1.2},
+                ):
+                    ta = compile_command(start, kept_cmd, g1_plus_motion=False, g1_plus_flow=True, g1_plus_flow_diag_preserve=True)
+                    tb = compile_command(start, kept_cmd, g1_plus_motion=False, g1_plus_flow=True)
+                    np.testing.assert_array_equal(ta.sparse5_pos_O, tb.sparse5_pos_O)
+                    np.testing.assert_array_equal(ta.sparse5_quat_O, tb.sparse5_quat_O)
+                # Loaded-foot restart guard preserved across BOTH unitree_g1_plus & unitree_g1 on diagonal & curved fallback
+                for robot_name in ("unitree_g1_plus", "unitree_g1"):
+                    prof_r = _dc_replace(start.profile, name=robot_name)
+                    for lat_shift, turn_deg, expected_first in ((0.070, 12.0, "right"), (-0.070, -12.0, "left")):
+                        pos_asym = start.sparse5_pos_O.copy()
+                        pos_asym[4, :2] = [0.0, start.nominal_pose.half_stance_y - lat_shift]
+                        pos_asym[5, :2] = [0.0, -start.nominal_pose.half_stance_y - lat_shift]
+                        st_asym = _dc_replace(start, sparse5_pos_O=pos_asym, profile=prof_r)
+                        cmd_asym = {"base_move": {"target_xy": [0.26, 0.0], "turn_deg": turn_deg}, "duration_s": 2.0, "auto_slow": False}
+                        tr_asym = compile_command(
+                            st_asym, cmd_asym, g1_plus_motion=False, g1_plus_flow=True, g1_plus_flow_diag_preserve=True
+                        )
+                        assert abs((len(tr_asym.sparse5_pos_O) - 1) / tr_asym.fps - 2.0) < 1e-6
+                        bm = parse_command(cmd_asym).base_move
+                        steps_v4, _, _ = _plan_footsteps_O(
+                            st_asym, bm, prof_r, start.nominal_pose,
+                            g1_plus_motion=(robot_name == "unitree_g1_plus"), g1_plus_flow=False, g1_plus_safety=True,
+                        )
+                        assert steps_v4[0][0] == expected_first
+            for c in rem_cmds:
+                res = s.execute(c, observe=False)
+                assert res["status"] == "ok"
+            qpos_rem[rm] = np.array([fr["qpos"] for fr in s.frames])
+            if rm == "flow_palm_v4":
+                save_episode(s, ep_dir)
+        with WebSimSession(
+            robot="unitree_g1_plus", hand_id="dex3_1", scene="empty_sandbox", seed=1,
+            paused=True, feedback_mode="b2", strict_b2_contract=True, b2_s0_adapter=cfg,
+        ) as s_fl:
+            for c in floor_cmds:
+                res = s_fl.execute(c, observe=False)
+                assert res["status"] == "ok"
+            qpos_floor[rm] = np.array([fr["qpos"] for fr in s_fl.frames])
+    # Bit-exact 0.0 trajectory parity with frozen flow_palm on BOTH crouched remote AND floor crouch/lift!
+    np.testing.assert_array_equal(qpos_rem["flow_palm_v4"], qpos_rem["flow_palm"])
+    np.testing.assert_array_equal(qpos_floor["flow_palm_v4"], qpos_floor["flow_palm"])
+    rep = replay_episode_headless(ep_dir)
+    assert rep["max_qpos_diff"] == 0.0
+    man = json.loads((ep_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert man["reference_mode"] == "flow_palm_v4" and man["g1_plus_flow"] is True
+
+    # 3. Verify HRD adapter wiring for flow_palm_v4 (compiler flags + preview.palm_v4)
+    from s0_bridge.runtime.b2_s0_adapter import build_g1_plus_preview
+    prev_v4 = build_g1_plus_preview(
+        model, bids, enc, reference_mode="flow_palm_v4", window=10, palm_offsets=p_offs
+    )
+    assert prev_v4 is not None and prev_v4.palm_v4 is True and prev_v4.palm_v3 is False and prev_v4.palm_v2 is False
+    # Diagonal zero-turn loaded-foot restart check (|y|=0.13 > 0.12, dist=0.327 > 0.25, turn=0, not lateral)
+    for robot_name in ("unitree_g1_plus", "unitree_g1"):
+        prof_r = _dc_replace(start.profile, name=robot_name)
+        for lat_shift, dy, expected_first in ((0.070, -0.13, "right"), (-0.070, 0.13, "left")):
+            pos_asym = start.sparse5_pos_O.copy()
+            pos_asym[4, :2] = [0.0, start.nominal_pose.half_stance_y - lat_shift]
+            pos_asym[5, :2] = [0.0, -start.nominal_pose.half_stance_y - lat_shift]
+            st_asym = _dc_replace(start, sparse5_pos_O=pos_asym, profile=prof_r)
+            cmd_diag = {"base_move": {"target_xy": [0.30, dy], "turn_deg": 0.0}, "duration_s": 2.0, "auto_slow": False}
+            tr_d = compile_command(
+                st_asym, cmd_diag, g1_plus_motion=False, g1_plus_flow=True, g1_plus_flow_diag_preserve=True
+            )
+            assert abs((len(tr_d.sparse5_pos_O) - 1) / tr_d.fps - 2.0) < 1e-6
+            l_move = np.linalg.norm(tr_d.sparse5_pos_O[:, 4, :2] - pos_asym[4, :2], axis=1)
+            r_move = np.linalg.norm(tr_d.sparse5_pos_O[:, 5, :2] - pos_asym[5, :2], axis=1)
+            assert ("left" if int(np.argmax(l_move > 0.005)) < int(np.argmax(r_move > 0.005)) else "right") == expected_first
+            if robot_name == "unitree_g1_plus":
+                tr_ref = compile_command(st_asym, cmd_diag, g1_plus_motion=True, g1_plus_flow=False)
+                np.testing.assert_array_equal(tr_d.sparse5_pos_O, tr_ref.sparse5_pos_O)
