@@ -326,14 +326,14 @@ def _sample_targeted(family, rng, side, sign):
     if family == "decoupled_crouch_hold":
         # SuperSONIC-inspired upper/lower decoupling: keep palm(s) fixed in O while lowering and raising the pelvis.
         both = rng.random() < .55
-        x, y, h = u(.30, .39), u(.16, .24), u(.66, .82)
+        x, y, h = u(.29, .37), u(.16, .24), u(.70, .82)
         hands = {side: reach(x, sign * y, h)}
         if both:
             hands[other] = reach(x, -sign * y, h)
         else:
             hands[other] = {"home": True}
-        z_low = u(.57, .64)
-        p_low = u(18., 27.)
+        z_low = u(.61, .67)
+        p_low = u(14., 23.)
         return [
             {"duration_s": u(1.0, 1.4), "wait_s": u(.2, .4), "pelvis_z": .76, "torso_rpy_deg": [0, u(4, 10), 0], "hands": deepcopy(hands)},
             {"duration_s": u(1.3, 1.8), "wait_s": u(.35, .8), "pelvis_z": z_low, "torso_rpy_deg": [0, p_low, 0], "hands": deepcopy(hands)},
