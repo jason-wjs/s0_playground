@@ -224,12 +224,13 @@ def _min_jerk(u: np.ndarray | float) -> np.ndarray | float:
 
 # Dex3 wide-open thumb_1 retraction (rad, well within +/-0.7243 hardware limit,
 # zero self-collision) prevents the thumb from closing back into wide objects
-# (e.g. 64 mm cans/books) during open.
-_DEX3_V6_OPEN_THUMB1_RAD = 0.65
-# Distal-first opening schedule within the 0.24 s post-unload extension phase
-# for joint order [thumb_0, thumb_1, thumb_2, middle_0, middle_1, index_0, index_1].
-_DEX3_V6_OPEN_START_S = np.array([0.03, 0.00, 0.00, 0.03, 0.00, 0.03, 0.00], dtype=np.float64)
-_DEX3_V6_OPEN_SPAN_S = np.array([0.21, 0.20, 0.14, 0.21, 0.14, 0.21, 0.14], dtype=np.float64)
+# (e.g. 64 mm cans/books) during open without whipping slender objects (markers).
+_DEX3_V6_OPEN_THUMB1_RAD = 0.45
+# Symmetric simultaneous opening schedule across the 0.24 s post-unload extension
+# phase for joint order [thumb_0, thumb_1, thumb_2, middle_0, middle_1, index_0, index_1].
+# Symmetric timing avoids asymmetric tipping impulses on slender upright objects.
+_DEX3_V6_OPEN_START_S = np.zeros(7, dtype=np.float64)
+_DEX3_V6_OPEN_SPAN_S = np.full(7, 0.24, dtype=np.float64)
 _DEX3_V6_RELEASE_MODES = ("legacy", "v6")
 
 
@@ -355,9 +356,9 @@ class HandController:
     def proprioception(self, data: mj.MjData, side: str, grip: str) -> dict:
         """Finger encoders relative to the nominal requested preset, independent of scene contacts.
 
-        Note: In v6 mode, if a wide object pushes thumb_1 past the nominal +/-0.65 rad open target,
+        Note: In v6 mode, if a wide object pushes thumb_1 past the nominal +/-0.45 rad open target,
         post-unload monotonic extension holds the measured angle (within hardware limits) while
-        finger_tracking_err_rad remains preset-relative against nominal open (+/-0.65 rad).
+        finger_tracking_err_rad remains preset-relative against nominal open (+/-0.45 rad).
         """
         q = data.qpos[self._q[self._slices[side]]]
         target = self._targets[side][self._preset(side, grip)]
@@ -408,7 +409,7 @@ class HandController:
                         alpha = float(_min_jerk(dt / 0.06))
                         self._target[sl] = initial + (ramp.release_pose - initial) * alpha
                         continue
-                    # Phase 2 (60..300 ms): post-unload distal-first monotonic wide-open extension.
+                    # Phase 2 (60..300 ms): post-unload symmetric monotonic wide-open extension.
                     dt_open = dt - 0.06
                     dur_open = duration - 0.06
                     v6_target = self._monotonic_open_target(side, ramp.release_pose)

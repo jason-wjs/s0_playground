@@ -601,7 +601,7 @@ def test_live_capture_strict_b2_and_false_pause_rejection(tmp_path):
     assert replay_episode_headless(replay_dir, policy_yaml=POLICY)["max_qpos_diff"] == 0.0
 
 
-def test_v6_dex3_wide_open_monotonic_and_distal_first():
+def test_v6_dex3_wide_open_monotonic_and_symmetric():
     import mujoco as mj
     from web.composer import compose_world
 
@@ -613,9 +613,9 @@ def test_v6_dex3_wide_open_monotonic_and_distal_first():
     data = mj.MjData(world.model)
     left, right = hc._slices["left"], hc._slices["right"]
 
-    # Wide-open thumb_1 target (+/-0.65 rad) without mutating source manifest presets
-    assert hc._targets["right"]["open"][1] == pytest.approx(0.65)
-    assert hc._targets["left"]["open"][1] == pytest.approx(-0.65)
+    # Wide-open thumb_1 target (+/-0.45 rad) without mutating source manifest presets
+    assert hc._targets["right"]["open"][1] == pytest.approx(0.45)
+    assert hc._targets["left"]["open"][1] == pytest.approx(-0.45)
     assert hc.hand.presets["open"]["right"]["right_hand_thumb_1_joint"] == 0.0
     assert hc.hand.presets["open"]["left"]["left_hand_thumb_1_joint"] == 0.0
 
@@ -640,24 +640,30 @@ def test_v6_dex3_wide_open_monotonic_and_distal_first():
     data.qpos[hc._q[right]] = np.array([0.0, 0.20, -0.95, 1.1, 1.2, 1.1, 1.2])
     data.qpos[hc._q[left]] = np.array([0.0, -0.70, 0.95, -1.1, -1.2, -1.1, -1.2])
 
-    # Trigger open: verify monotonic unload + distal-first opening + never closing back!
+    # Trigger open: verify monotonic unload + symmetric opening across ALL moving joints + never closing back!
     data.time = 0.32
     hc.apply(data, {"right": "open", "left": "open"})
-    # Mid-open (dt = 0.14 s -> dt_open = 0.08 s): distal joints (2,4,6) lead proximal (3,5)
-    data.time = 0.458
-    hc.apply(data, {})
-    r_mid = hc._target[right].copy()
-    # thumb_1 MUST move strictly in opening (+) direction from +0.20 -> +0.65 (never toward 0!)
-    assert r_mid[1] > 0.20
-    # Distal progress ratio on index_1 (idx 6) must exceed proximal index_0 (idx 5)
-    prog_distal = (1.2 - r_mid[6]) / 1.2
-    prog_prox = (1.1 - r_mid[5]) / 1.1
-    assert prog_distal > prog_prox + 0.15
+    rel_r = np.array([0.0, 0.20, -0.95, 1.1, 1.2, 1.1, 1.2])
+    end_r = np.array([0.0, 0.45, 0.0, 0.0, 0.0, 0.0, 0.0])
+    # Check multiple Phase-2 timestamps (dt = 0.10 s, 0.16 s, 0.24 s -> dt_open = 0.04, 0.10, 0.18 s)
+    prev_prog = 0.0
+    for t_sample in (0.418, 0.478, 0.558):
+        data.time = t_sample
+        hc.apply(data, {})
+        r_cur = hc._target[right].copy()
+        # thumb_1 MUST move strictly in opening (+) direction from +0.20 -> +0.45 (never toward 0!)
+        assert r_cur[1] > 0.20
+        # Every moving joint (1..6) must share identical symmetric normalized progress
+        progs = [(r_cur[j] - rel_r[j]) / (end_r[j] - rel_r[j]) for j in range(1, 7)]
+        for p in progs[1:]:
+            assert p == pytest.approx(progs[0], abs=1e-6)
+        assert prev_prog < progs[0] < 1.0
+        prev_prog = progs[0]
 
-    # Completion at dt = 0.30 s: left thumb_1 (pushed to -0.70 past -0.65) stays at -0.70 (monotonic!)
+    # Completion at dt = 0.30 s: left thumb_1 (pushed to -0.70 past -0.45) stays at -0.70 (monotonic!)
     data.time = 0.62
     hc.apply(data, {})
-    assert hc._target[right][1] == pytest.approx(0.65)
+    assert hc._target[right][1] == pytest.approx(0.45)
     assert hc._target[left][1] == pytest.approx(-0.70)
     assert np.max(np.abs(data.ctrl[hc._act])) <= hc.hand.torque_limit + 1e-9
 
