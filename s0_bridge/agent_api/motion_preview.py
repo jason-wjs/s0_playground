@@ -140,6 +140,8 @@ class G1PlusPreview:
         self.palm_corr = np.zeros((2, 3))
         self.palm_rot_corr = np.zeros((2, 3))
         self.palm_active = np.zeros(2, dtype=bool)
+        self.palm_still = np.zeros(2, dtype=int)
+        self.deep_low = False
         self.height = 0.
         self.height_int = 0.
         self.reach_pitch = 0.
@@ -176,6 +178,7 @@ class G1PlusPreview:
             self.stance.fill(0.)
             self.palm_corr.fill(0.)
             self.palm_rot_corr.fill(0.)
+            self.palm_still.fill(0)
             self.height_int = 0.
         self.balance_goal = self.balance.copy()
         # Only an implicit two-hand carry may follow a paired crouch this way.
@@ -198,6 +201,14 @@ class G1PlusPreview:
                 and bool(hands[side].get("waypoints"))
                 for side in ("left", "right")
             ], dtype=bool)
+            self.deep_low = bool(
+                self.stationary and not self.paired_reach and z is not None and z < .65
+                and any(
+                    self.palm_active[idx]
+                    and hands[side]["waypoints"][-1]["pos"][2] < z + .02
+                    for idx, side in enumerate(("left", "right"))
+                )
+            )
         self.low = None if z is None else z < .70
         self.retreat_rise = retreat_rise
         self.side = None
@@ -423,12 +434,13 @@ class G1PlusPreview:
             raised = np.clip((window[0, 2:4, 2].min() - z) / .08, 0., 1.) if self.paired_reach else 0.
             target = 0.
             if self.low or raised:
-                if self.palm_feedback and self.low and not self.paired_reach:
+                if self.palm_feedback and self.deep_low and not self.paired_reach:
                     ez = z - position[2]
                     if not (first or idle):
                         eff_z = ez - np.sign(ez) * .003 if abs(ez) > .003 else 0.
+                        z_step = .0004 if self.palm_still.max() > 4 else .001
                         self.height_int = float(np.clip(
-                            self.height_int + np.clip(.12 * eff_z - .005 * self.height_int, -.001, .001),
+                            self.height_int + np.clip(.12 * eff_z - .005 * self.height_int, -z_step, z_step),
                             -.032, .015,
                         ))
                     target = np.clip(4.5 * ez + self.height_int, -.072, .045)
@@ -456,7 +468,7 @@ class G1PlusPreview:
             result[:, 2:4, 3:] = quat_mul(result[:, 2:4, 3:], [np.cos(half), 0., np.sin(half), 0.])
         result[:, 4:, :2] += self.stance
         z = window[:, 0, 2]
-        z_floor = .505 if (self.palm_feedback and self.low and not self.paired_reach) else .542
+        z_floor = .505 if (self.palm_feedback and self.deep_low and not self.paired_reach) else .542
         dz = np.clip(self.height, min(0., z_floor - z.min()), max(0., .838 - z.max()))
         result[:, :2, 2] += dz
         if self.palm_feedback and self.palm_offsets is not None and not self.paired_reach:
@@ -481,8 +493,27 @@ class G1PlusPreview:
                         continue
                     b = 2 + idx
                     hand_speed = float(np.linalg.norm(window[-1, b, :3] - window[0, b, :3])) / .20
-                    u_h = float(np.clip((.38 - hand_speed) / .30, 0., 1.))
-                    gate = g_base * (.25 + .75 * u_h * u_h * (3. - 2. * u_h))
+                    if self.move:
+                        self.palm_still[idx] = 0
+                        u_h = float(np.clip((.38 - hand_speed) / .30, 0., 1.))
+                        gate = g_base * (.25 + .75 * u_h * u_h * (3. - 2. * u_h))
+                        kp_pos, max_step = .16, .0018
+                        kp_rot, max_step_r = .14, .0055
+                    else:
+                        self.palm_still[idx] = int(self.palm_still[idx]) + 1 if hand_speed < .015 else 0
+                        if self.palm_still[idx] > 0:
+                            s = min(1., self.palm_still[idx] / 8.)
+                            calm = s * s * (3. - 2. * s)
+                            gate = 1.
+                            kp_pos = .14 * (1. - calm) + .09 * calm
+                            max_step = .0012 * (1. - calm) + .00035 * calm
+                            kp_rot = .13 * (1. - calm) + .08 * calm
+                            max_step_r = .0040 * (1. - calm) + .0015 * calm
+                        else:
+                            u_h = float(np.clip((.50 - hand_speed) / .42, 0., 1.))
+                            gate = .60 + .40 * u_h * u_h * (3. - 2. * u_h)
+                            kp_pos, max_step = .14, .0014
+                            kp_rot, max_step_r = .13, .0045
                     bid = int(self.wrists[idx])
                     p_off = self.palm_offsets[idx]
                     est_palm = est_pelvis + self.odom.fk.xpos[bid] + self.odom.fk.xmat[bid].reshape(3, 3) @ p_off
@@ -490,10 +521,10 @@ class G1PlusPreview:
                     err = ref_palm - est_palm
                     norm = float(np.linalg.norm(err))
                     eff = err * ((norm - .0020) / norm) if norm > .0020 else np.zeros(3)
-                    step_vec = gate * .16 * eff - .005 * self.palm_corr[idx]
+                    step_vec = gate * kp_pos * eff - .005 * self.palm_corr[idx]
                     step_norm = float(np.linalg.norm(step_vec))
-                    if step_norm > .0018:
-                        step_vec *= .0018 / step_norm
+                    if step_norm > max_step:
+                        step_vec *= max_step / step_norm
                     cand = self.palm_corr[idx] + step_vec
                     cand_norm = float(np.linalg.norm(cand))
                     if cand_norm > .036:
@@ -504,10 +535,10 @@ class G1PlusPreview:
                     rv = _quat_to_rotvec(q_err)
                     rn = float(np.linalg.norm(rv))
                     eff_r = rv * ((rn - .026) / rn) if rn > .026 else np.zeros(3)
-                    step_r = gate * .14 * eff_r - .005 * self.palm_rot_corr[idx]
+                    step_r = gate * kp_rot * eff_r - .005 * self.palm_rot_corr[idx]
                     srn = float(np.linalg.norm(step_r))
-                    if srn > .006:
-                        step_r *= .006 / srn
+                    if srn > max_step_r:
+                        step_r *= max_step_r / srn
                     cand_r = self.palm_rot_corr[idx] + step_r
                     crn = float(np.linalg.norm(cand_r))
                     if crn > .14:
