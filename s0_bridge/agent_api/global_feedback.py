@@ -539,6 +539,7 @@ class GlobalFeedbackController:
         self._root_vel = np.zeros(2, dtype=np.float64)
 
         # Channel 2 state (wrist integral correction + stepping pelvis-lag anchor + delayed nominal history)
+        self._was_stepping: bool = False
         self._base_anchor_xy = np.zeros(2, dtype=np.float64)
         self._wrist_pos_corr = np.zeros((2, 3), dtype=np.float64)
         self._wrist_rot_corr = np.zeros((2, 3), dtype=np.float64)
@@ -768,6 +769,7 @@ class GlobalFeedbackController:
         loc_packet: LocalizationPacket,
         sim_time_s: float = 0.0,
         q_des_prev: np.ndarray | None = None,
+        nominal_window: np.ndarray | None = None,
     ) -> np.ndarray:
         """Apply global root and/or anti-windup global wrist feedback using only `loc_packet`."""
         self.stats["ticks"] += 1
@@ -779,19 +781,21 @@ class GlobalFeedbackController:
         )
 
         raw = np.asarray(window, dtype=np.float64)
+        nom = raw if nominal_window is None else np.asarray(nominal_window, dtype=np.float64)
+        has_upstream_anchor = nominal_window is not None
         result = raw.copy()
 
         # Bind command anchor on first tick of command (or episode init hold)
         if self._needs_cmd_anchor or self._cmd_ref_origin_xy is None or self._cmd_loc_origin_xy is None:
-            self._cmd_ref_origin_xy = raw[0, 0, :2].copy()
+            self._cmd_ref_origin_xy = nom[0, 0, :2].copy()
             if self._cmd_loc_origin_xy is None:
                 self._cmd_loc_origin_xy = fused_pos[:2].copy()
             self._needs_cmd_anchor = False
 
-        foot_step_xy = float(np.linalg.norm(raw[-1, 4:, :2] - raw[0, 4:, :2], axis=-1).max())
+        foot_step_xy = float(np.linalg.norm(nom[-1, 4:, :2] - nom[0, 4:, :2], axis=-1).max())
         is_stepping = bool((not idle) and foot_step_xy > 0.0025)
 
-        ref_delta_xy = raw[0, 0, :2] - self._cmd_ref_origin_xy
+        ref_delta_xy = nom[0, 0, :2] - self._cmd_ref_origin_xy
         loc_delta_xy = fused_pos[:2] - self._cmd_loc_origin_xy
         e_root_xy = ref_delta_xy - loc_delta_xy
 
@@ -828,12 +832,15 @@ class GlobalFeedbackController:
         # Channel 2: Global Wrist/Palm Closed-Loop Feedback (Anti-Windup)
         # ------------------------------------------------------------------
         if self.cfg.enable_wrist_feedback and self.palm_offsets is not None:
-            self._ref_history.append(raw[0].copy())
+            self._ref_history.append(nom[0].copy())
             delay_idx = min(self.cfg.wrist_delay_ticks, len(self._ref_history) - 1)
-            ref_delayed = self._ref_history[-(delay_idx + 1)] if (not idle and not is_stepping) else raw[0]
+            ref_delayed = self._ref_history[-(delay_idx + 1)] if (not idle and not is_stepping) else nom[0]
 
-            # Pelvis-lag feedforward ONLY during stepping; smoothly hand off to `_wrist_pos_corr` at touchdown
-            if self._loc_fresh and is_stepping and not self._is_pure_open:
+            # Pelvis-lag feedforward ONLY when no upstream `_WristAnchor` is present (e.g. HRD Dojo);
+            # bumplessly transfer `_base_anchor_xy` into `_wrist_pos_corr` at touchdown so arrival never dips.
+            if has_upstream_anchor:
+                self._base_anchor_xy.fill(0.0)
+            elif self._loc_fresh and is_stepping and not self._is_pure_open:
                 tgt_anchor = self.cfg.wrist_base_anchor_gain * e_root_xy
                 an = float(np.linalg.norm(tgt_anchor))
                 if an > self.cfg.wrist_base_anchor_limit_m:
@@ -844,7 +851,19 @@ class GlobalFeedbackController:
                     d_anc *= self.cfg.wrist_base_anchor_slew_m / dn
                 self._base_anchor_xy += d_anc
             else:
-                self._base_anchor_xy = _bleed_norm(self._base_anchor_xy, 0.0, 0.0020)
+                if self._was_stepping and np.any(self._base_anchor_xy):
+                    for idx in (0, 1):
+                        if self._o_frame_hands[idx] and self._active_hands[idx]:
+                            cand = self._wrist_pos_corr[idx].copy()
+                            cand[:2] += self._base_anchor_xy
+                            cn = float(np.linalg.norm(cand))
+                            if cn > self.cfg.wrist_pos_limit_m:
+                                cand *= self.cfg.wrist_pos_limit_m / cn
+                            self._wrist_pos_corr[idx] = cand
+                    self._base_anchor_xy.fill(0.0)
+                else:
+                    self._base_anchor_xy = _bleed_norm(self._base_anchor_xy, 0.0, 0.0020)
+            self._was_stepping = is_stepping
 
             # Build SuperOdom-estimated global palm pose via pelvis + fused yaw error + arm FK
             R_yaw_err = _rot2d(fused_yaw_err)
@@ -955,7 +974,7 @@ class GlobalFeedbackController:
                     u_osc = float(np.clip((0.18 - self._osc_ema[idx]) / 0.10, 0.0, 1.0))
                     g_osc = u_osc * u_osc * (3.0 - 2.0 * u_osc)
 
-                    hand_ref_speed = float(np.linalg.norm(raw[-1, b, :3] - raw[0, b, :3])) / (len(raw) * DT)
+                    hand_ref_speed = float(np.linalg.norm(nom[-1, b, :3] - nom[0, b, :3])) / (len(nom) * DT)
                     holding = idle or hand_ref_speed < 0.02
                     gain_p = self.cfg.wrist_gain_hold if holding else self.cfg.wrist_gain_move
                     gain_r = self.cfg.wrist_rot_gain_hold if holding else self.cfg.wrist_rot_gain_move

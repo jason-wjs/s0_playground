@@ -1147,9 +1147,10 @@ class WebSimSession:
         d, b = self.data, self.body
         self.sparse5_ref = window[0].copy()
         pose = self._control_pose
+        nominal_window = window
         if self.preview is not None and not settle:
             window = self.preview.condition(window, d.qpos[b.q], pose[0, 3:], idle=idle)
-        elif self._anchor is not None and (self.global_fb is None or not self.global_fb.cfg.enable_wrist_feedback):
+        elif self._anchor is not None:
             window = self._anchor.apply(window, pose)
         if self.global_fb is not None and self.loc_feed is not None and not settle:
             ep_frame = self._episode_world_frame
@@ -1172,6 +1173,7 @@ class WebSimSession:
                 loc_packet=pkt,
                 sim_time_s=float(d.time),
                 q_des_prev=self._last_policy_target,
+                nominal_window=nominal_window,
             )
         self._seq += 1
         self.governor.ingest(

@@ -160,7 +160,24 @@ def test_packet_only_boundary_anti_windup_delay_fusion_and_jump_reanchor():
     assert ctrl_aw.stats["anti_windup_ticks"] <= ctrl_aw.stats["ticks"]
     assert float(np.linalg.norm(ctrl_aw._wrist_pos_corr[1])) < corr_before
 
-    # 4. Slew clamp on moderate 20 mm error & smooth SE(2) re-anchor + bounded yaw on severe 50 mm jump
+    # Pure-open / v6.2 pure-grip smoothing resets wrist bias via preserve_wrist_corr=False
+    ctrl_aw._wrist_pos_corr[1] = np.array([0.012, -0.005, 0.004])
+    ctrl_aw.begin({"hands": {"right": {"grip": "open"}}}, preserve_wrist_corr=False)
+    assert float(np.linalg.norm(ctrl_aw._wrist_pos_corr)) == 0.0
+
+    # Pure-gaze command preserves prior pure_open / pure_close grip phase flags
+    ctrl_aw.begin({"hands": {"right": {"grip": "power"}}}, preserve_wrist_corr=True)
+    assert ctrl_aw._is_pure_close is True
+    ctrl_aw.begin({"gaze": {"yaw_deg": 20.0, "pitch_deg": 10.0}})
+    assert ctrl_aw._is_pure_close is True
+
+    # Inactive hand bleeds bias smoothly even while stepping
+    ctrl_aw.begin({"base_move": {"target_xy": [0.3, 0.0]}, "hands": {"right": {"frame": "O", "waypoints": [{"pos": [0.35, -0.20, 0.85]}]}}})
+    ctrl_aw._wrist_pos_corr[0] = np.array([0.010, 0.0, 0.0])
+    win_step = win.copy()
+    win_step[-1, 4, 0] += 0.05  # triggers is_stepping=True
+    ctrl_aw.condition(win_step, q0, att, idle=False, loc_packet=LocalizationPacket(np.array([0.0, 0.0, 0.78]), 0.0, True, 0.0, 50, 1.0), sim_time_s=1.0)
+    assert float(np.linalg.norm(ctrl_aw._wrist_pos_corr[0])) < 0.010
     cfg_j = route_a_arm_config("A4_jump")
     ctrl_j = GlobalFeedbackController(model, bids, encoders, config=cfg_j, palm_offsets=offsets)
     ctrl_j.condition(win, q0, att, idle=True, loc_packet=LocalizationPacket(np.array([0.0, 0.0, 0.78]), 0.0, True, 0.0, 1, 0.0), sim_time_s=0.0)

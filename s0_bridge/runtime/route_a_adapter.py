@@ -341,7 +341,7 @@ def activate_route_a_hrd_adapter(config: B2S0AdapterConfig) -> Iterator[B2S0Adap
         def patched_prepare_motion(self, command_dict, observation_id, *, preview=False):
             # Capture V7's _b2_s0_last_compiled before orig_prepare_motion clears it in finally!
             saved_meta: list[Any] = []
-            compiler = getattr(self, "_compiler", None)
+            compiler = getattr(self, "compiler", None)
             orig_compile = getattr(compiler, "compile", None) if (compiler is not None and not preview) else None
             if orig_compile is not None:
                 def capture_compile(*a, **kw):

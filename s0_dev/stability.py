@@ -378,7 +378,25 @@ def _start(options):
     global _worker
     opts = dict(options)
     gfb_cfg = opts.pop("global_feedback_config", None)
+    flow_ref = opts.pop("non_strict_flow_ref", None)
     _worker = _session(opts)
+    if flow_ref is not None:
+        from s0_bridge.runtime.b2_s0_adapter import build_g1_plus_preview
+
+        _worker.reference_mode = flow_ref
+        _worker.g1_plus_flow = True
+        if hasattr(_worker.compiler, "g1_plus_flow"):
+            _worker.compiler.g1_plus_flow = True
+        if flow_ref == "flow_palm_v4" and hasattr(_worker.compiler, "g1_plus_flow_diag_preserve"):
+            _worker.compiler.g1_plus_flow_diag_preserve = True
+        _worker.preview = build_g1_plus_preview(
+            _worker.model,
+            _worker.bids,
+            _worker.body.q,
+            reference_mode=flow_ref,
+            window=_worker.window,
+            palm_offsets=_worker._offsets,
+        )
     if gfb_cfg is not None:
         from s0_bridge.agent_api.global_feedback import build_global_feedback, build_localization_feed
 
@@ -474,26 +492,25 @@ def main():
             b2_adapter_json=args.b2_adapter_json,
         )
     eff_ref = adapter_cfg.reference_mode if adapter_cfg is not None else args.reference
-    # Op-SMCR uses non-strict B2 commands (`recover: True`); map `flow_palm_v4` (strict-only) to `flow_palm`.
-    if eff_ref == "flow_palm_v4":
-        eff_ref = "flow_palm"
     options = dict(
         policy_yaml=policy_path,
         robot="unitree_g1_plus",
         neck_mode=args.neck,
-        reference_mode=eff_ref,
+        reference_mode="baseline",
         feedback_mode="b2",
         governor_drift_feedback=False,
         neck_rotation_only=True,
         pd_source="robot",
         effort_source="robot",
     )
+    if eff_ref != "baseline":
+        options["non_strict_flow_ref"] = eff_ref
     if adapter_cfg is not None and getattr(adapter_cfg, "global_feedback", None) is not None:
         options["global_feedback_config"] = adapter_cfg.global_feedback
     source = source_hashes()
     header = dict(schema="s0.stability.v5", split=args.split, manifest_sha256=digest(cases),
                   mode="fixed" if args.fixed else "end_to_end", neck=args.neck, feedback="b2",
-                  reference=options["reference_mode"], release_mode="legacy",
+                  reference=eff_ref, release_mode="legacy",
                   strict_b2_contract=False, route_a_arm=args.route_a_arm,
                   adapter_manifest=adapter_cfg.manifest_metadata() if adapter_cfg is not None else None,
                   policy=str(args.policy), versions=[platform.python_version(), mj.__version__, ort.__version__,
