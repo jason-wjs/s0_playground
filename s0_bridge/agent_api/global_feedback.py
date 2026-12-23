@@ -840,27 +840,43 @@ class GlobalFeedbackController:
             # bumplessly transfer `_base_anchor_xy` into `_wrist_pos_corr` at touchdown so arrival never dips.
             if has_upstream_anchor:
                 self._base_anchor_xy.fill(0.0)
-            elif self._loc_fresh and is_stepping and not self._is_pure_open:
-                tgt_anchor = self.cfg.wrist_base_anchor_gain * e_root_xy
-                an = float(np.linalg.norm(tgt_anchor))
-                if an > self.cfg.wrist_base_anchor_limit_m:
-                    tgt_anchor *= self.cfg.wrist_base_anchor_limit_m / an
-                d_anc = tgt_anchor - self._base_anchor_xy
-                dn = float(np.linalg.norm(d_anc))
-                if dn > self.cfg.wrist_base_anchor_slew_m:
-                    d_anc *= self.cfg.wrist_base_anchor_slew_m / dn
-                self._base_anchor_xy += d_anc
+            elif is_stepping:
+                if self._loc_fresh and not self._is_pure_open:
+                    tgt_anchor = self.cfg.wrist_base_anchor_gain * e_root_xy
+                    an = float(np.linalg.norm(tgt_anchor))
+                    if an > self.cfg.wrist_base_anchor_limit_m:
+                        tgt_anchor *= self.cfg.wrist_base_anchor_limit_m / an
+                    d_anc = tgt_anchor - self._base_anchor_xy
+                    dn = float(np.linalg.norm(d_anc))
+                    if dn > self.cfg.wrist_base_anchor_slew_m:
+                        d_anc *= self.cfg.wrist_base_anchor_slew_m / dn
+                    self._base_anchor_xy += d_anc
+                else:
+                    # Dropout or pure-open during continued stepping: bleed smoothly, NEVER transfer mid-step
+                    self._base_anchor_xy = _bleed_norm(self._base_anchor_xy, 0.0, 0.0020)
             else:
                 if self._was_stepping and np.any(self._base_anchor_xy):
-                    for idx in (0, 1):
-                        if self._o_frame_hands[idx] and self._active_hands[idx]:
-                            cand = self._wrist_pos_corr[idx].copy()
-                            cand[:2] += self._base_anchor_xy
+                    # True stepping -> stationary touchdown: transfer bumplessly up to wrist_pos_limit_m
+                    # and retain any excess in `_base_anchor_xy` for smooth bleed (0.0 mm discontinuity).
+                    max_transfer = self._base_anchor_xy.copy()
+                    transferred_xy = np.zeros(2, dtype=np.float64)
+                    active_o = [idx for idx in (0, 1) if self._o_frame_hands[idx] and self._active_hands[idx]]
+                    if active_o:
+                        # Compute maximum common transfer that stays within wrist_pos_limit_m for all active O hands
+                        frac = 1.0
+                        for idx in active_o:
+                            cur = self._wrist_pos_corr[idx]
+                            cand = cur.copy()
+                            cand[:2] += max_transfer
                             cn = float(np.linalg.norm(cand))
-                            if cn > self.cfg.wrist_pos_limit_m:
-                                cand *= self.cfg.wrist_pos_limit_m / cn
-                            self._wrist_pos_corr[idx] = cand
-                    self._base_anchor_xy.fill(0.0)
+                            if cn > self.cfg.wrist_pos_limit_m and np.linalg.norm(max_transfer) > 1e-9:
+                                # Scale down transfer fraction conservatively so cand stays inside limit
+                                rem = max(0.0, self.cfg.wrist_pos_limit_m - float(np.linalg.norm(cur)))
+                                frac = min(frac, rem / float(np.linalg.norm(max_transfer)))
+                        transferred_xy = max_transfer * frac
+                        for idx in active_o:
+                            self._wrist_pos_corr[idx, :2] += transferred_xy
+                    self._base_anchor_xy = max_transfer - transferred_xy
                 else:
                     self._base_anchor_xy = _bleed_norm(self._base_anchor_xy, 0.0, 0.0020)
             self._was_stepping = is_stepping

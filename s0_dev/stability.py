@@ -385,6 +385,8 @@ def _start(options):
 
         _worker.reference_mode = flow_ref
         _worker.g1_plus_flow = True
+        if hasattr(_worker.compiler, "g1_plus_motion"):
+            _worker.compiler.g1_plus_motion = False
         if hasattr(_worker.compiler, "g1_plus_flow"):
             _worker.compiler.g1_plus_flow = True
         if flow_ref == "flow_palm_v4" and hasattr(_worker.compiler, "g1_plus_flow_diag_preserve"):

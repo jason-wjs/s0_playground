@@ -178,6 +178,23 @@ def test_packet_only_boundary_anti_windup_delay_fusion_and_jump_reanchor():
     win_step[-1, 4, 0] += 0.05  # triggers is_stepping=True
     ctrl_aw.condition(win_step, q0, att, idle=False, loc_packet=LocalizationPacket(np.array([0.0, 0.0, 0.78]), 0.0, True, 0.0, 50, 1.0), sim_time_s=1.0)
     assert float(np.linalg.norm(ctrl_aw._wrist_pos_corr[0])) < 0.010
+
+    # HRD path (nominal_window=None): 1-tick dropout mid-stepping must NOT transfer anchor,
+    # and a 60 mm anchor at true touchdown transfers bumplessly with 0 mm discontinuity.
+    ctrl_td = GlobalFeedbackController(model, bids, encoders, config=route_a_arm_config("A3"), palm_offsets=offsets)
+    ctrl_td.begin({"base_move": {"target_xy": [0.3, 0.0]}, "hands": {"right": {"frame": "O", "waypoints": [{"pos": [0.35, -0.20, 0.85]}]}}})
+    ctrl_td._base_anchor_xy = np.array([0.060, 0.0])
+    ctrl_td._was_stepping = True
+    # Mid-step 1-tick dropout: wrist_pos_corr[1] must stay 0 (no premature transfer!)
+    ctrl_td.condition(win_step, q0, att, idle=False, loc_packet=LocalizationPacket(np.zeros(3), 0.0, False, float("inf"), 1, 0.02), sim_time_s=0.02)
+    assert float(np.linalg.norm(ctrl_td._wrist_pos_corr[1])) == 0.0
+    # True stepping -> stationary touchdown with 60 mm anchor (> 42 mm limit): total offset preserved (0 mm jump!)
+    ctrl_td._base_anchor_xy = np.array([0.060, 0.0])
+    ctrl_td._wrist_pos_corr[1] = np.zeros(3)
+    ctrl_td._was_stepping = True
+    ctrl_td.condition(win, q0, att, idle=True, loc_packet=LocalizationPacket(np.array([0.0, 0.0, 0.78]), 0.0, True, 0.0, 2, 0.04), sim_time_s=0.04)
+    total_x = float(ctrl_td._wrist_pos_corr[1, 0] + ctrl_td._base_anchor_xy[0])
+    assert abs(total_x - 0.060) < 0.0025  # within 1 hold integration step (~1 mm), zero 18 mm cliff!
     cfg_j = route_a_arm_config("A4_jump")
     ctrl_j = GlobalFeedbackController(model, bids, encoders, config=cfg_j, palm_offsets=offsets)
     ctrl_j.condition(win, q0, att, idle=True, loc_packet=LocalizationPacket(np.array([0.0, 0.0, 0.78]), 0.0, True, 0.0, 1, 0.0), sim_time_s=0.0)
