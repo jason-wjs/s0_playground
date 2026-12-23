@@ -68,9 +68,10 @@ def _verify_route_a_sidecars(live_dir: Path, replay_dir: Path, expected_meta: di
     try:
         ld = _load_trajectory_digest(live_dir)
         rd = _load_trajectory_digest(replay_dir)
-        if ld["s0_fingerprint"] != expected_meta["s0_fingerprint"]:
+        if ld["s0_fingerprint"] != expected_meta["s0_fingerprint"] or ld["adapter_id"] != expected_meta["adapter_id"]:
             raise ValueError(
-                f"live trajectory digest s0_fingerprint mismatch: {ld['s0_fingerprint']} vs {expected_meta['s0_fingerprint']}"
+                f"live trajectory digest mismatch: fp={ld['s0_fingerprint']} id={ld['adapter_id']} "
+                f"vs expected fp={expected_meta['s0_fingerprint']} id={expected_meta['adapter_id']}"
             )
         _verify_trajectory_digest_equal(ld, rd)
         digest_exact = True

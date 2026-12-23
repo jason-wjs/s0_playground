@@ -892,7 +892,11 @@ class GlobalFeedbackController:
                     self._wrist_pos_corr[idx] = _bleed_norm(self._wrist_pos_corr[idx], 0.0, 0.0003)
                     self._wrist_rot_corr[idx] = _bleed_norm(self._wrist_rot_corr[idx], 0.0, 0.0015)
             elif is_stepping or self._is_pure_close:
-                pass
+                # Smoothly retire stale corrections on inactive/home hands even during stepping
+                for idx in (0, 1):
+                    if not self._active_hands[idx]:
+                        self._wrist_pos_corr[idx] = _bleed_norm(self._wrist_pos_corr[idx], 0.0, 0.0010)
+                        self._wrist_rot_corr[idx] = _bleed_norm(self._wrist_rot_corr[idx], 0.0, 0.0030)
             else:
                 aw_any_this_tick = False
                 for idx in (0, 1):

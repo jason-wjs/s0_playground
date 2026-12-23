@@ -68,6 +68,11 @@ def test_frozen_v7_golden_fingerprints_and_provenance():
         loc_delay_ticks_override=0,
     )
     assert oracle_override.deployable_b2_loc is False
+    # Fractional or boolean delay overrides must be rejected
+    with pytest.raises(ValueError):
+        GlobalFeedbackConfig(localization_mode="superodom_nominal", loc_delay_ticks_override=0.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        GlobalFeedbackConfig(localization_mode="superodom_nominal", loc_delay_ticks_override=False)  # type: ignore[arg-type]
 
 
 def test_pure_open_mixed_command_predicate():
