@@ -349,40 +349,24 @@ def run_b_hold(policy_yaml, *, robot="unitree_g1", mode="fast", online_com_guard
     seeds = range(3 if mode == "full" else 1)
     conditions = CONDITIONS if mode == "full" else ("dex3_1",)
     adapter_cfg = None
-    if policy_loc_mode is not None:
-        from s0_bridge.agent_api.global_feedback import route_a_arm_config
-        from s0_bridge.runtime.route_b_adapter import make_route_b_adapter
+    if b2_adapter_json or route_a_arm or strict_b2 or reference_mode != "baseline" or (
+        policy_loc_mode is not None and feedback_mode == "b2"
+    ):
+        from s0_bridge.runtime.route_b_adapter import resolve_eval_adapter
 
-        gf = None
-        if route_a_arm:
-            gf_cfg = route_a_arm_config(route_a_arm)
-            gf = None if gf_cfg is None else gf_cfg.to_dict()
-        adapter_cfg = make_route_b_adapter(
-            policy_loc_mode=policy_loc_mode,
+        adapter_cfg = resolve_eval_adapter(
             policy_yaml=policy_yaml,
             reference_mode=reference_mode,
-            global_feedback=gf,
+            route_a_arm=route_a_arm,
+            policy_loc_mode=policy_loc_mode,
+            b2_adapter_json=b2_adapter_json,
         )
-    elif b2_adapter_json or route_a_arm or strict_b2 or reference_mode != "baseline":
-        from s0_bridge.runtime.route_b_adapter import RouteBAdapterConfig
-        from s0_bridge.runtime.route_a_adapter import make_adapter_config
-
-        if b2_adapter_json:
-            adapter_cfg = RouteBAdapterConfig.from_json(b2_adapter_json)
-            if adapter_cfg.policy_yaml is None:
-                from dataclasses import replace as _replace
-                adapter_cfg = _replace(adapter_cfg, policy_yaml=str(policy_yaml))
-        else:
-            adapter_cfg = make_adapter_config(
-                arm=route_a_arm,
-                policy_yaml=policy_yaml,
-                reference_mode=reference_mode,
-            )
     report = {
         "suite": "B-Hold",
         "feedback_mode": feedback_mode,
         "reference_mode": adapter_cfg.reference_mode if adapter_cfg is not None else reference_mode,
         "route_a_arm": route_a_arm,
+        "policy_loc_mode": getattr(adapter_cfg, "policy_loc_mode", policy_loc_mode),
         "adapter_manifest": adapter_cfg.manifest_metadata() if adapter_cfg is not None else None,
         "git_sha": (
             (ROOT / ".git_sha").read_text().strip()
@@ -412,6 +396,7 @@ def run_b_hold(policy_yaml, *, robot="unitree_g1", mode="fast", online_com_guard
             neck_mode=neck_mode,
             allow_cross_robot=allow_cross_robot,
             feedback_mode=feedback_mode,
+            policy_loc_mode=policy_loc_mode if adapter_cfg is None else None,
         )
         if adapter_cfg is not None:
             if hand == "dex3_1":

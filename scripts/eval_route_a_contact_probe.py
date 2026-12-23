@@ -170,29 +170,14 @@ def _build_cases() -> list[dict[str, Any]]:
 def run_probe(policy_yaml: Path, *, arm: str, policy_loc_mode: str | None = None, b2_adapter_json: str | None = None) -> dict[str, Any]:
     t0 = time.monotonic()
     policy_yaml = policy_yaml.expanduser().resolve(strict=True)
-    if policy_loc_mode is not None:
-        from s0_bridge.agent_api.global_feedback import route_a_arm_config
-        from s0_bridge.runtime.route_b_adapter import make_route_b_adapter
+    from s0_bridge.runtime.route_b_adapter import resolve_eval_adapter
 
-        gf_cfg = route_a_arm_config(arm) if arm else None
-        adapter = make_route_b_adapter(
-            policy_loc_mode=policy_loc_mode,
-            policy_yaml=policy_yaml,
-            global_feedback=None if gf_cfg is None else gf_cfg.to_dict(),
-        )
-    elif b2_adapter_json:
-        from dataclasses import replace as _replace
-        from s0_bridge.runtime.route_b_adapter import RouteBAdapterConfig
-
-        adapter = RouteBAdapterConfig.from_json(b2_adapter_json)
-        if adapter.policy_yaml is None:
-            adapter = _replace(adapter, policy_yaml=str(policy_yaml))
-    else:
-        adapter = make_adapter_config(
-            arm=arm,
-            policy_yaml=policy_yaml,
-            b2_adapter_json=b2_adapter_json,
-        )
+    adapter = resolve_eval_adapter(
+        policy_yaml=policy_yaml,
+        route_a_arm=None if b2_adapter_json else arm,
+        policy_loc_mode=policy_loc_mode,
+        b2_adapter_json=b2_adapter_json,
+    )
 
     cases = _build_cases()
     rows: list[dict[str, Any]] = []

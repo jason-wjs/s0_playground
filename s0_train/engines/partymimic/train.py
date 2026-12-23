@@ -665,22 +665,28 @@ def dr_surgery(ck: dict) -> dict:
 
 
 def global_err_surgery(ck: dict) -> dict:
-    """--init --global_err anchor from a local-only sparse5 checkpoint: widen obs_norm and dec.0 with exact zero
-    weights on the 20 new decoder-only global error columns (iteration-0 policy is bit-identical to the parent), and
-    seed the 20 new obs_norm entries with physical scales matching kp_err so frozen RunningNorm stays well-scaled."""
+    """--init / --init_reset_wm with --global_err anchor from a local-only sparse5 checkpoint:
+    widen obs_norm and dec.0 with exact zero weights on the 20 new decoder-only global error columns
+    (inserted immediately before grip.EST_DIM if --grip is active so iteration-0 policy is bit-identical
+    to the parent), and seed the 20 new obs_norm entries with physical scales matching kp_err."""
     from s0_train.engines.partymimic.motion import GLOBAL_ERR_DIM
 
     ck = dict(ck)
     pnew = pi.state_dict()
     D1 = mdp.obs_dim
     D0 = D1 - GLOBAL_ERR_DIM
+    ed = grip.EST_DIM if GRIP else 0
     dc_in_new = pnew["dec.0.weight"].shape[1]
     dc_in_old = dc_in_new - GLOBAL_ERR_DIM
+    dc_pre = dc_in_old - ed
     oc = torch.arange(D0, device=dev)
-    dc = torch.arange(dc_in_old, device=dev)
+    if ed > 0:
+        dc = torch.cat((torch.arange(dc_pre, device=dev), torch.arange(dc_pre + GLOBAL_ERR_DIM, dc_in_new, device=dev)))
+    else:
+        dc = torch.arange(dc_in_old, device=dev)
     init_mean = torch.tensor([0.0] * 18 + [0.5, 0.5], dtype=torch.float32, device=dev)
     init_var = torch.tensor([0.05**2] * 3 + [0.50**2] * 3 + [0.05**2] * 12 + [0.50**2, 0.50**2], dtype=torch.float32, device=dev)
-    for key in ("pi", "pi_live"):
+    for key in ("pi", "pi_live", "pi_ema"):
         sd = ck.get(key)
         if sd is None:
             continue
@@ -696,7 +702,7 @@ def global_err_surgery(ck: dict) -> dict:
         ck[key] = sd
     if ck.get("pi_avg") is not None:
         ck["pi_avg"] = None
-    print(f"--init --global_err anchor: widened policy (obs {D0} -> {D1}, dec.0 {dc_in_old} -> {dc_in_new}, zero-init)", flush=True)
+    print(f"--init --global_err anchor: widened policy (obs {D0} -> {D1}, dec.0 {dc_in_old} -> {dc_in_new}, grip_est={ed}, zero-init)", flush=True)
     return ck
 
 
@@ -728,6 +734,12 @@ if args.resume:
 elif args.init_reset_wm:
     ck = torch.load(args.init, map_location=dev, weights_only=False)
     check_pruned(ck.get("args", {}), what=args.init)
+    _grip_new = GRIP and not ck.get("args", {}).get("grip", False)
+    _global_err_new = args.global_err == "anchor" and ck.get("args", {}).get("global_err", "none") == "none"
+    assert not (_grip_new and _global_err_new), (
+        "--init_reset_wm: cannot simultaneously add --grip and --global_err anchor in one step")
+    if _global_err_new:
+        ck = global_err_surgery(ck)
     networks.init_policy_only(ck, pi, pi_l, pi_avg)
     print(f"--init_reset_wm: policy and normalizers from {args.init}, fresh WM and critic", flush=True)
     del ck
@@ -740,6 +752,8 @@ elif args.init:
     _dr_new = any(n in layout.slices and not ck.get("args", {}).get(_DR_ARG[n]) for n in DR_SLICES)
     assert not (_grip_new and _dr_new), (
         "--init: --grip and --dr_* both new to the checkpoint; fine-tune it with --grip first, then add --dr_*")
+    assert not (_grip_new and _global_err_new), (
+        "--init: --grip and --global_err anchor both new to the checkpoint; fine-tune one before adding the other")
     if _grip_new:
         ck = grip_surgery(ck)
     if _global_err_new:

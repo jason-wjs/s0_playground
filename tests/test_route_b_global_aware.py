@@ -396,3 +396,111 @@ def test_precision_mini_sealed_v2_disjoint_and_p1_families():
     assert not (v2_seeds & sealed_seeds)
     assert manifest_sha256(sealed_v2) == manifest_sha256(build_cases("sealed_v2"))
     assert manifest_sha256(sealed_v2) != manifest_sha256(sealed)
+
+
+def test_saved_route_b_episode_cold_replay_exact_zero_diff(tmp_path: Path):
+    """P1.1 + P1.3: save_episode + replay_episode_headless must verify Route B manifest and match qpos bit-for-bit."""
+    from web.recording import replay_episode_headless, save_episode
+    from web.session import WebSimSession
+
+    ck_path, _ = _make_dummy_ckpt(tmp_path, global_err="anchor")
+    exp = export_checkpoint(ck_path, tmp_path / "rb_replay.onnx")
+    yaml_path = Path(exp["yaml"])
+    adapter = make_route_b_adapter(policy_loc_mode="superodom_jump", policy_yaml=yaml_path)
+
+    with WebSimSession(
+        robot="unitree_g1_plus",
+        hand_id="dex3_1",
+        policy_yaml=yaml_path,
+        feedback_mode="b2",
+        strict_b2_contract=True,
+        governor_drift_feedback=False,
+        neck_rotation_only=True,
+        b2_s0_adapter=adapter,
+        paused=True,
+        seed=11,
+    ) as sess:
+        obs = sess.observe()
+        for _ in range(8):
+            sess._call(sess._idle)
+        sess.execute(
+            {"duration_s": 0.4, "wait_s": 0.0, "hands": {"right": {"frame": "O", "grip": "open", "waypoints": [{"pos": [0.30, -0.22, 0.85], "orientation": "inward"}]}}},
+            observation_id=obs["observation_id"],
+        )
+        for _ in range(5):
+            sess._call(sess._idle)
+        ep_dir = save_episode(sess, tmp_path / "ep_rb")
+
+    res = replay_episode_headless(ep_dir)
+    assert res["max_qpos_diff"] == 0.0, f"Route B cold replay drifted: {res}"
+
+
+def test_b0_90deg_yaw_fusion_and_resolve_eval_adapter_and_historical_summarize():
+    """P1.2 + P1.4 + P1.5 + P1.6 + P1.7: verify B0 90-deg yaw fusion frame consistency,
+    A0+ preservation & JSON conflict rejection, historical summarize compat, and max_step_reward."""
+    import mujoco as mj
+    from s0_bridge.runtime.route_b_adapter import resolve_eval_adapter
+    from s0_dev.precision_v2 import summarize
+    from s0_train.engines.partymimic.mdp import RewardCfg
+
+    # P1.2: B0 with 90-degree initial world yaw: world-Y displacement = episode-X displacement
+    spec = get_robot_spec("unitree_g1_plus")
+    model = mj.MjModel.from_xml_path(str(spec.mjcf_path))
+    bids = [model.body(b).id for b in spec.sparse5_bodies]
+    q_adr = [int(model.jnt_qposadr[model.joint(j).id]) for j in spec.joint_names]
+    q0 = np.array(spec.default_joint_pos_list(), dtype=np.float64)
+    # 90 deg around Z: quat [cos(45), 0, 0, sin(45)]
+    att_90 = np.array([math.cos(math.pi / 4), 0.0, 0.0, math.sin(math.pi / 4)], dtype=np.float64)
+    est, _ = build_policy_loc_estimator(model, bids, q_adr, policy_loc_mode="oracle_sim")
+    ref_p0 = np.array([1.0, 2.0, 0.76], dtype=np.float64)
+    pkt0 = LocalizationPacket(np.array([0.0, 0.0, 0.76]), 0.0, True, 0.0, 1, 0.02)
+    gl0 = est.step(q0, att_90, ref_p0, loc_packet=pkt0, sim_time_s=0.02, frame_yaw_offset_rad=math.pi / 2)
+    assert np.allclose(gl0[:2], ref_p0[:2], atol=1e-5)
+    # Move +30 mm along episode +X -> in world frame (yaw=90 deg) that is +30 mm along world +Y!
+    pkt1 = LocalizationPacket(np.array([0.03, 0.0, 0.76]), 0.0, True, 0.0, 2, 0.04)
+    gl1 = est.step(q0, att_90, ref_p0, loc_packet=pkt1, sim_time_s=0.04, frame_yaw_offset_rad=math.pi / 2)
+    assert np.allclose(gl1[:2] - ref_p0[:2], [0.0, 0.03], atol=1e-4), f"B0 yaw rotation wrong: {gl1[:2] - ref_p0[:2]}"
+
+    # P1.5: A0+ keeps flow_palm_v4 even with policy_loc_mode; conflicting JSON raises ValueError
+    cfg_plus = resolve_eval_adapter(route_a_arm="A0+", policy_loc_mode="superodom_nominal")
+    assert cfg_plus.reference_mode == "flow_palm_v4"
+    assert cfg_plus.policy_loc_mode == "superodom_nominal"
+    with pytest.raises(ValueError):
+        resolve_eval_adapter(route_a_arm="A4", policy_loc_mode="oracle_sim", b2_adapter_json='{"reference_mode":"baseline"}')
+
+    # P1.6: Historical Precision-Mini rows without new deadline/p1 fields summarize without KeyError
+    hist_row = {
+        "family": "walk_stop_turn",
+        "status": "completed",
+        "world_palm_err_mm": 12.0,
+        "world_palm_ori_deg": 4.0,
+        "world_pelvis_err_mm": 20.0,
+        "world_pelvis_yaw_deg": 2.0,
+        "pelvis_local_palm_err_mm": 10.0,
+        "pelvis_trans_only_palm_err_mm": 11.0,
+        "tail_palm_p2p_mm": 2.0,
+        "drift_palm_mm": 3.0,
+        "drift_foot_mm": 2.0,
+        "stance_foot_slip_xy_mm": 1.0,
+        "torque_sat_pct": 0.0,
+        "self_coll_pct": 0.0,
+        "nominal_ticks": 111,
+        "executed_ticks": 111,
+        "duration_stretch_ratio": 1.0,
+        "post_1s_palm_mm": 11.0,
+        "post_3s_palm_mm": 12.5,
+    }
+    summ = summarize([hist_row])
+    assert summ["p1_dynamic_80"]["p1_sustained_coverage_n"] == 0
+    assert summ["p1_dynamic_80"]["p1_deadline_sustained_3s_pct"] is None
+    assert summ["p1_dynamic_80"]["post_3s_palm_p90_mm"] == 12.5
+
+    # P1.7: max_step_reward includes w_root_xy_fine and w_wrist_world
+    robot = get_robot("unitree_g1_plus")
+    kin = Kinematics(robot, "cpu")
+    motion = _TinyMotion(kin, spec)
+    q0_t = torch.tensor(spec.default_joint_pos_list(), dtype=torch.float32)
+    mdp_base = MDP(kin, motion, q0_t, xi_dim=1 + robot.num_joints, cfg=RewardCfg())
+    mdp_world = MDP(kin, motion, q0_t, xi_dim=1 + robot.num_joints, cfg=RewardCfg(w_root_xy_fine=1.5, w_wrist_world=2.0))
+    assert abs((mdp_world.max_step_reward() - mdp_base.max_step_reward()) - (3.5 * 0.02)) < 1e-6
+

@@ -861,6 +861,13 @@ def _mirror(rows):
     }
 
 
+def _row_deadline_palm_mm(row):
+    val = row.get("deadline_palm_err_mm")
+    if val is not None:
+        return val
+    return row.get("timepoints", {}).get("deadline", {}).get("world_palm_err_mm")
+
+
 def _family_summary(rows):
     completed = [r for r in rows if r["status"] == "completed"]
     for row in completed:
@@ -869,19 +876,29 @@ def _family_summary(rows):
     result["total"] = len(rows)
     for mm, deg in ((15, 8), (25, 10)):
         result[f"arrived_{mm}mm_{deg}deg_pct"] = 100 * sum(_passed(r, mm, deg) for r in rows) / len(rows)
-    result["p1_deadline_sustained_3s_count"] = int(sum(bool(r.get("p1_deadline_sustained_3s_ok")) for r in rows))
-    result["p1_deadline_sustained_3s_pct"] = 100.0 * result["p1_deadline_sustained_3s_count"] / len(rows)
-    result["p1_arrival_sustained_3s_count"] = int(sum(bool(r.get("p1_arrival_sustained_3s_ok")) for r in rows))
-    result["p1_arrival_sustained_3s_pct"] = 100.0 * result["p1_arrival_sustained_3s_count"] / len(rows)
+    has_p1 = [r for r in rows if "p1_deadline_sustained_3s_ok" in r]
+    result["p1_sustained_coverage_n"] = len(has_p1)
+    if len(has_p1) == len(rows):
+        result["p1_deadline_sustained_3s_count"] = int(sum(bool(r["p1_deadline_sustained_3s_ok"]) for r in rows))
+        result["p1_deadline_sustained_3s_pct"] = 100.0 * result["p1_deadline_sustained_3s_count"] / len(rows)
+        result["p1_arrival_sustained_3s_count"] = int(sum(bool(r["p1_arrival_sustained_3s_ok"]) for r in rows))
+        result["p1_arrival_sustained_3s_pct"] = 100.0 * result["p1_arrival_sustained_3s_count"] / len(rows)
+    else:
+        result["p1_deadline_sustained_3s_count"] = None
+        result["p1_deadline_sustained_3s_pct"] = None
+        result["p1_arrival_sustained_3s_count"] = None
+        result["p1_arrival_sustained_3s_pct"] = None
     for key, (field, percentile) in _QUANTILES.items():
         result[key] = float(np.percentile([r[field] for r in completed], percentile)) if completed else None
     result["world_pelvis_p90_mm"] = (
         float(np.percentile([r["world_pelvis_err_mm"] for r in completed], 90)) if completed else None
     )
-    if completed and all(r.get("deadline_palm_err_mm") is not None for r in completed):
-        result["deadline_palm_p90_mm"] = float(np.percentile([r["deadline_palm_err_mm"] for r in completed], 90))
-    if completed and all(r.get("post_3s_palm_mm") is not None for r in completed):
-        result["post_3s_palm_p90_mm"] = float(np.percentile([r["post_3s_palm_mm"] for r in completed], 90))
+    dl_vals = [v for r in completed if (v := _row_deadline_palm_mm(r)) is not None]
+    if dl_vals:
+        result["deadline_palm_p90_mm"] = float(np.percentile(dl_vals, 90))
+    p3_vals = [r["post_3s_palm_mm"] for r in completed if r.get("post_3s_palm_mm") is not None]
+    if p3_vals:
+        result["post_3s_palm_p90_mm"] = float(np.percentile(p3_vals, 90))
     if rows[0]["family"] == MIRROR:
         result.update(_mirror(completed))
     return result
@@ -908,29 +925,27 @@ def summarize(rows):
     p1_dynamic = None
     if p1_rows:
         n_p1 = len(p1_rows)
-        dl_cnt = int(sum(bool(r.get("p1_deadline_sustained_3s_ok")) for r in p1_rows))
-        arr_cnt = int(sum(bool(r.get("p1_arrival_sustained_3s_ok")) for r in p1_rows))
+        has_p1 = [r for r in p1_rows if "p1_deadline_sustained_3s_ok" in r]
+        dl_vals = [v for r in p1_completed if (v := _row_deadline_palm_mm(r)) is not None]
+        p3_vals = [r["post_3s_palm_mm"] for r in p1_completed if r.get("post_3s_palm_mm") is not None]
+        pel_vals = [r["world_pelvis_err_mm"] for r in p1_completed if r.get("world_pelvis_err_mm") is not None]
+        full_cov = len(has_p1) == n_p1
+        dl_cnt = int(sum(bool(r["p1_deadline_sustained_3s_ok"]) for r in p1_rows)) if full_cov else None
+        arr_cnt = int(sum(bool(r["p1_arrival_sustained_3s_ok"]) for r in p1_rows)) if full_cov else None
         p1_dynamic = {
             "total": n_p1,
             "completed": len(p1_completed),
             "fell": int(sum(r["status"] == "fell" for r in p1_rows)),
             "rejected": int(sum(r["status"] == "rejected" for r in p1_rows)),
             "non_finite": int(sum(r["status"] == "non_finite" for r in p1_rows)),
+            "p1_sustained_coverage_n": len(has_p1),
             "p1_deadline_sustained_3s_count": dl_cnt,
-            "p1_deadline_sustained_3s_pct": round(100.0 * dl_cnt / n_p1, 3),
+            "p1_deadline_sustained_3s_pct": round(100.0 * dl_cnt / n_p1, 3) if dl_cnt is not None else None,
             "p1_arrival_sustained_3s_count": arr_cnt,
-            "p1_arrival_sustained_3s_pct": round(100.0 * arr_cnt / n_p1, 3),
-            "deadline_palm_p90_mm": (
-                float(np.percentile([r["deadline_palm_err_mm"] for r in p1_completed], 90)) if p1_completed else None
-            ),
-            "post_3s_palm_p90_mm": (
-                float(np.percentile([r["post_3s_palm_mm"] for r in p1_completed if r.get("post_3s_palm_mm") is not None], 90))
-                if p1_completed
-                else None
-            ),
-            "world_pelvis_p90_mm": (
-                float(np.percentile([r["world_pelvis_err_mm"] for r in p1_completed], 90)) if p1_completed else None
-            ),
+            "p1_arrival_sustained_3s_pct": round(100.0 * arr_cnt / n_p1, 3) if arr_cnt is not None else None,
+            "deadline_palm_p90_mm": float(np.percentile(dl_vals, 90)) if dl_vals else None,
+            "post_3s_palm_p90_mm": float(np.percentile(p3_vals, 90)) if p3_vals else None,
+            "world_pelvis_p90_mm": float(np.percentile(pel_vals, 90)) if pel_vals else None,
         }
     return {
         "per_family": per_family,
@@ -980,7 +995,7 @@ def _evaluate(job, session=None):
     if session is None:
         session = _worker
     row = session._call(partial(_run_case, session, *job))
-    return session.tracker_sha256, session.yaml_sha256, session.body.metadata(), row
+    return session.tracker_sha256, session.yaml_sha256, session.body.metadata(), session._effective_policy_loc_mode, row
 
 
 def run_precision(
@@ -1027,16 +1042,18 @@ def run_precision(
             mp_context=multiprocessing.get_context("spawn"),
         ) as pool:
             results = list(pool.map(_evaluate, jobs))
-    bundles = {(onnx, yaml) for onnx, yaml, _, _ in results}
+    bundles = {(onnx, yaml) for onnx, yaml, _, _, _ in results}
     if len(bundles) != 1:
         raise RuntimeError("Inconsistent worker policy bundles")
     onnx, yaml = bundles.pop()
+    eff_loc_mode = results[0][3]
     rows = [r[-1] for r in results]
     summary = {m: summarize([r for r in rows if r["feedback"] == m]) for m in modes}
     return {
         **results[0][2],
         "schema": "s0.precision_mini.v2",
         "reference_mode": reference,
+        "effective_policy_loc_mode": eff_loc_mode,
         "adapter_manifest": adapter.manifest_metadata(policy_yaml_override=path) if adapter is not None else None,
         "split": split,
         "manifest_sha256": manifest_sha256(manifest),

@@ -85,20 +85,37 @@ if args.dr_from:
     robot = transfer_dr(robot, robot if args.dr_from == "self" else get_robot(args.dr_from), args.dr_parts)
     print("pd_gain_scale on this robot:", robot.dr.pd_gain_scale)
 kin = Kinematics(robot, dev)
-motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
 _args_json = os.path.join(os.path.dirname(args.ckpt) if args.ckpt else args.run_dir, "args.json")
 _run_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
+motion = MotionLib.from_dir(
+    args.motion_dir or robot.motion_dir,
+    robot,
+    kin,
+    dev,
+    dual_ref=bool(_run_args.get("dual_ref", False)),
+)
 motion.set_interface(
     _run_args.get("interface", "joint"),
     robot.tracked_bodies,
     _run_args.get("obs_err") or "none",
+    explicit_sparse5=robot.sparse5_bodies,
     global_err=_run_args.get("global_err") or "none",
 )
 terrain.enabled = bool(_run_args.get("terrain"))
 grip.enabled = bool(_run_args.get("grip"))  # --grip policies: hold flag 0 throughout (no holds)
 if terrain.enabled:
     print(f"terrain: {motion.set_terrain(args.motion_dir or robot.motion_dir)} of {len(motion.names)} clips", flush=True)
-mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), XiLayout(robot, dev).dim, robot.sensing)
+mdp = MDP(
+    kin,
+    motion,
+    torch.tensor(robot.default_joint_pos_list(), device=dev),
+    XiLayout(robot, dev).dim,
+    robot.sensing,
+    loc_drop_prob=float(_run_args.get("loc_drop_prob", 0.15)),
+    loc_bias_xy=float(_run_args.get("loc_bias_xy", 0.012)),
+    loc_bias_z=float(_run_args.get("loc_bias_z", 0.004)),
+    loc_bias_yaw=float(_run_args.get("loc_bias_yaw", 0.012)),
+)
 C = len(motion.names)
 N = C * args.repeats
 clip_of = torch.arange(N, device=dev) % C

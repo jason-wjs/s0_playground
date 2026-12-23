@@ -82,17 +82,16 @@ def _eval_release_one(args: tuple[str, str, str, str]) -> dict[str, Any] | None:
 
         def _p_cap(self):
             if self._seq in need:
-                gfb_pair = (
-                    (self.global_fb.fused_pos_xy, self._control_pose[0, :2].copy())
-                    if self.global_fb is not None
-                    else None
-                )
-                loc_pair = (
-                    (self.loc_estimator.fused_pos_xy, self._control_pose[0, :2].copy())
-                    if self.loc_estimator is not None
-                    else None
-                )
-                self._p_views[self._seq] = (self._start(observation=True).obs_frame, self._judge_frame(), gfb_pair, loc_pair)
+                obs_fr = self._start(observation=True).obs_frame
+                if self.global_fb is not None:
+                    self.global_fb.on_exposure(obs_fr.origin_w[:2])
+                if self.loc_estimator is not None:
+                    self.loc_estimator.on_exposure(
+                        obs_fr.origin_w[:2],
+                        q_29=self.data.qpos[self.body.q],
+                        attitude=self._control_pose[0, 3:],
+                    )
+                self._p_views[self._seq] = (obs_fr, self._judge_frame())
 
         def _tick(self, window, settle=False, *, idle=False):
             super()._tick(window, settle, idle=idle)
@@ -130,12 +129,8 @@ def _eval_release_one(args: tuple[str, str, str, str]) -> dict[str, Any] | None:
                 if e["exposure_sim_step"] not in s._p_views or s.fell:
                     stop = "prefix_err"
                     break
-                fr, ph, gfb_pair, loc_pair = s._p_views[e["exposure_sim_step"]]
-                if gfb_pair is not None and s.global_fb is not None:
-                    s.global_fb.set_exposure_anchor(*gfb_pair)
-                    s._replay_has_exposure_anchor = True
-                if loc_pair is not None and s.loc_estimator is not None:
-                    s.loc_estimator.set_exposure_anchor(*loc_pair)
+                fr, ph = s._p_views[e["exposure_sim_step"]]
+                if s.global_fb is not None or s.loc_estimator is not None:
                     s._replay_has_exposure_anchor = True
                 if idx == row:
                     rel_start_actual = len(s.frames)
@@ -226,17 +221,16 @@ def _eval_stress_one(args: tuple[str, str, str, str, int]) -> dict[str, Any] | N
 
         def _p_cap(self):
             if self._seq in need:
-                gfb_pair = (
-                    (self.global_fb.fused_pos_xy, self._control_pose[0, :2].copy())
-                    if self.global_fb is not None
-                    else None
-                )
-                loc_pair = (
-                    (self.loc_estimator.fused_pos_xy, self._control_pose[0, :2].copy())
-                    if self.loc_estimator is not None
-                    else None
-                )
-                self._p_views[self._seq] = (self._start(observation=True).obs_frame, self._judge_frame(), gfb_pair, loc_pair)
+                obs_fr = self._start(observation=True).obs_frame
+                if self.global_fb is not None:
+                    self.global_fb.on_exposure(obs_fr.origin_w[:2])
+                if self.loc_estimator is not None:
+                    self.loc_estimator.on_exposure(
+                        obs_fr.origin_w[:2],
+                        q_29=self.data.qpos[self.body.q],
+                        attitude=self._control_pose[0, 3:],
+                    )
+                self._p_views[self._seq] = (obs_fr, self._judge_frame())
 
         def _tick(self, window, settle=False, *, idle=False):
             super()._tick(window, settle, idle=idle)
@@ -272,12 +266,8 @@ def _eval_stress_one(args: tuple[str, str, str, str, int]) -> dict[str, Any] | N
                 if e["exposure_sim_step"] not in s._p_views or s.fell:
                     stop = "prefix_err"
                     break
-                fr, ph, gfb_pair, loc_pair = s._p_views[e["exposure_sim_step"]]
-                if gfb_pair is not None and s.global_fb is not None:
-                    s.global_fb.set_exposure_anchor(*gfb_pair)
-                    s._replay_has_exposure_anchor = True
-                if loc_pair is not None and s.loc_estimator is not None:
-                    s.loc_estimator.set_exposure_anchor(*loc_pair)
+                fr, ph = s._p_views[e["exposure_sim_step"]]
+                if s.global_fb is not None or s.loc_estimator is not None:
                     s._replay_has_exposure_anchor = True
                 if idx == rel_row and delay_ticks > 0:
                     p0 = s.sparse5_meas[0, :2].copy()

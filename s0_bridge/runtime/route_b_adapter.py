@@ -40,7 +40,12 @@ from s0_bridge.runtime.b2_s0_adapter import (
     _canonical_sha256,
     sha256_file,
 )
-from s0_bridge.runtime.route_a_adapter import RouteAAdapterConfig, _ROUTE_A_EXTRA_FIELDS
+from s0_bridge.runtime.route_a_adapter import (
+    RouteAAdapterConfig,
+    _ROUTE_A_EXTRA_FIELDS,
+    make_adapter_config,
+    verify_route_a_manifest,
+)
 
 POLICY_LOC_MODES = (
     "none",
@@ -130,6 +135,7 @@ class GlobalLocEstimator:
         self._exposure_loc_xy: np.ndarray | None = None
         self._cmd_ref_origin_xy: np.ndarray | None = None
         self._cmd_loc_origin_xy: np.ndarray | None = None
+        self._cum_jump_xy = np.zeros(2, dtype=np.float64)
         self._needs_cmd_anchor: bool = True
 
         self.stats: dict[str, Any] = {
@@ -141,15 +147,51 @@ class GlobalLocEstimator:
             "max_e_root_mm": 0.0,
         }
 
-    def on_exposure(self, ref_pelvis_xy: np.ndarray | None = None) -> None:
+    def _leg_pos_in_ep_frame(
+        self, q_29: np.ndarray, attitude: np.ndarray, frame_yaw_offset_rad: float
+    ) -> np.ndarray:
+        """Compute stance-odometry pelvis position expressed in the episode frame O."""
+        leg_pos = self.odom.update(q_29, attitude).copy()
+        if abs(frame_yaw_offset_rad) > 1e-9:
+            leg_pos[:2] = _rot2d(-frame_yaw_offset_rad) @ leg_pos[:2]
+        return leg_pos
+
+    def on_exposure(
+        self,
+        ref_pelvis_xy: np.ndarray | None = None,
+        *,
+        q_29: np.ndarray | None = None,
+        attitude: np.ndarray | None = None,
+        frame_yaw_offset_rad: float = 0.0,
+    ) -> None:
         if self._fused_pos is not None:
-            self._exposure_loc_xy = self._fused_pos[:2].copy()
+            loc_xy = self._fused_pos[:2].copy()
+            # Advance fused_pos by post-physics leg-FK delta if exposure occurs right after b.step()
+            # so loc_xy and ref_pelvis_xy are sampled at the exact same physical instant (no 1-tick skew).
+            if q_29 is not None and attitude is not None and self._prev_leg_pos is not None:
+                cur_leg = self.odom.update(q_29, attitude).copy()
+                if abs(frame_yaw_offset_rad) > 1e-9:
+                    cur_leg[:2] = _rot2d(-frame_yaw_offset_rad) @ cur_leg[:2]
+                loc_xy = loc_xy + (cur_leg[:2] - self._prev_leg_pos[:2])
+            self._exposure_loc_xy = loc_xy
             self._exposure_ref_xy = (
                 None if ref_pelvis_xy is None else np.asarray(ref_pelvis_xy, dtype=np.float64).copy()
             )
 
-    def set_exposure_anchor(self, loc_xy: np.ndarray | None, ref_xy: np.ndarray | None) -> None:
-        self._exposure_loc_xy = None if loc_xy is None else np.asarray(loc_xy, dtype=np.float64).copy()
+    def set_exposure_anchor(
+        self,
+        loc_xy: np.ndarray | None,
+        ref_xy: np.ndarray | None,
+        *,
+        jump_xy_at_exposure: np.ndarray | None = None,
+    ) -> None:
+        if loc_xy is None:
+            self._exposure_loc_xy = None
+        else:
+            adj = np.asarray(loc_xy, dtype=np.float64).copy()
+            if jump_xy_at_exposure is not None:
+                adj = adj + (self._cum_jump_xy - np.asarray(jump_xy_at_exposure, dtype=np.float64))
+            self._exposure_loc_xy = adj
         self._exposure_ref_xy = None if ref_xy is None else np.asarray(ref_xy, dtype=np.float64).copy()
 
     def begin(self, command: dict[str, Any], *, use_exposure_anchor: bool = False) -> None:
@@ -208,7 +250,7 @@ class GlobalLocEstimator:
             out[8] = 1.0
             return out
 
-        leg_pos = self.odom.update(q_29, attitude).copy()
+        leg_pos = self._leg_pos_in_ep_frame(q_29, attitude, frame_yaw_offset_rad)
         self._leg_hist.append((float(sim_time_s), leg_pos.copy()))
 
         fresh = _packet_is_valid_fresh(loc_packet, self.cfg.loc_freshness_ms)
@@ -257,6 +299,7 @@ class GlobalLocEstimator:
                 if was_fresh and innov_xy_mm > 30.0:
                     # SLAM relocalization frame jump: absorb into command/exposure anchors
                     self.stats["loc_jump_clamps"] += 1
+                    self._cum_jump_xy = self._cum_jump_xy + innov[:2]
                     self._fused_pos[:2] = pred_pos_now[:2].copy()
                     if self._cmd_loc_origin_xy is not None:
                         self._cmd_loc_origin_xy = self._cmd_loc_origin_xy + innov[:2]
@@ -482,6 +525,80 @@ class RouteBAdapterConfig(RouteAAdapterConfig):
             "policy_onnx": base_meta["policy_onnx"],
             "s0_fingerprint": fp,
         }
+
+
+def verify_route_b_manifest(recorded: dict[str, Any] | None, live: dict[str, Any] | None) -> None:
+    """Verify V7, Route A, or Route B adapter manifest with strict canonical SHA256 digest checks."""
+    if not isinstance(recorded, dict) or not isinstance(live, dict):
+        raise ValueError("Missing adapter_manifest for replay verification")
+    if "policy_loc_mode" not in recorded and "policy_loc_mode" not in live:
+        verify_route_a_manifest(recorded, live)
+        return
+    rb_fields = ("policy_loc_mode", "policy_loc_sensor", "route_b_adapter_code_sha256", "deployable_b2_loc")
+    extra_ra = tuple(k for k in _ROUTE_A_EXTRA_FIELDS if k in recorded or k in live)
+    payload_keys = (*_FINGERPRINT_FIELDS, *extra_ra, *rb_fields)
+    # Deduplicate preserving order (deployable_b2_loc may appear in both)
+    seen: set[str] = set()
+    ordered_keys: list[str] = []
+    for k in payload_keys:
+        if k not in seen:
+            seen.add(k)
+            ordered_keys.append(k)
+    missing = [k for k in (*ordered_keys, "s0_fingerprint") if k not in recorded]
+    if missing:
+        raise ValueError(f"Incomplete Route B adapter_manifest; missing {missing}")
+    rec_payload = {k: recorded[k] for k in ordered_keys}
+    recomputed = _canonical_sha256(rec_payload)
+    if recomputed != recorded.get("s0_fingerprint"):
+        raise ValueError("Recorded Route B adapter_manifest s0_fingerprint mismatch")
+    live_payload = {k: live.get(k) for k in ordered_keys}
+    if rec_payload != live_payload or recorded.get("s0_fingerprint") != live.get("s0_fingerprint"):
+        raise ValueError("Route B adapter s0_fingerprint mismatch")
+
+
+def resolve_eval_adapter(
+    *,
+    policy_yaml: str | Path | None = None,
+    reference_mode: str = "baseline",
+    route_a_arm: str | None = None,
+    policy_loc_mode: str | None = None,
+    b2_adapter_json: str | None = None,
+) -> B2S0AdapterConfig:
+    """Centralized fail-closed adapter resolver for Route A & Route B eval scripts.
+
+    Rejects conflicting `b2_adapter_json` + (`route_a_arm` / `policy_loc_mode`) flags,
+    and preserves `A0+` -> `flow_palm_v4` reference conditioning even when `policy_loc_mode` is set.
+    """
+    pol_str = None if policy_yaml is None else str(Path(policy_yaml).expanduser().resolve())
+    if b2_adapter_json:
+        if route_a_arm is not None or policy_loc_mode is not None:
+            raise ValueError(
+                "Cannot combine --b2-adapter-json with --route-a-arm or --policy-loc-mode; specify one source."
+            )
+        cfg = RouteBAdapterConfig.from_json(b2_adapter_json)
+        if cfg.policy_yaml is None and pol_str is not None:
+            cfg = replace(cfg, policy_yaml=pol_str)
+        return cfg
+    if policy_loc_mode is not None:
+        base_cfg = make_adapter_config(
+            arm=route_a_arm,
+            policy_yaml=pol_str,
+            reference_mode=reference_mode,
+        )
+        return RouteBAdapterConfig(
+            adapter_id=base_cfg.adapter_id,
+            release_mode_variant=base_cfg.release_mode_variant,
+            reference_mode=base_cfg.reference_mode,
+            g1_plus_flow=base_cfg.g1_plus_flow,
+            policy_yaml=base_cfg.policy_yaml,
+            global_feedback=getattr(base_cfg, "global_feedback", None),
+            policy_loc_mode=policy_loc_mode,
+        )
+    return make_adapter_config(
+        arm=route_a_arm,
+        policy_yaml=pol_str,
+        reference_mode=reference_mode,
+    )
 
 
 def build_policy_loc_estimator(

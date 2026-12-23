@@ -508,6 +508,8 @@ class WebSimSession:
         reference_mode: str | None = None,
         g1_plus_flow: bool | None = None,
         b2_s0_adapter: B2S0AdapterConfig | None = None,
+        policy_loc_mode: str | None = None,
+        policy_loc_sensor_config=None,
     ):
         if world is not None and neck_mode is not None and world.neck_mode != neck_mode:
             raise ValueError("Requested neck mode differs from the composed world")
@@ -698,23 +700,20 @@ class WebSimSession:
             self.loc_feed = build_localization_feed(b2_s0_adapter.global_feedback)
         self.loc_estimator = None
         self.policy_loc_feed = None
-        _wants_policy_loc = bool(
-            (self.policy is not None and getattr(self.policy, "expects_global_loc", False))
-            or (b2_s0_adapter is not None and hasattr(b2_s0_adapter, "policy_loc_mode"))
-        )
-        if _wants_policy_loc and self.policy is not None and getattr(self.policy, "expects_global_loc", False):
+        self._effective_policy_loc_mode: str | None = None
+        if self.policy is not None and getattr(self.policy, "expects_global_loc", False):
             from s0_bridge.runtime.route_b_adapter import build_policy_loc_estimator
 
-            pl_mode = (
-                str(b2_s0_adapter.policy_loc_mode)
-                if (b2_s0_adapter is not None and hasattr(b2_s0_adapter, "policy_loc_mode"))
-                else "superodom_nominal"
-            )
-            pl_cfg = (
-                b2_s0_adapter.policy_loc_sensor_config
-                if (b2_s0_adapter is not None and hasattr(b2_s0_adapter, "policy_loc_sensor_config"))
-                else None
-            )
+            if policy_loc_mode is not None:
+                pl_mode = str(policy_loc_mode)
+                pl_cfg = policy_loc_sensor_config
+            elif b2_s0_adapter is not None and hasattr(b2_s0_adapter, "policy_loc_mode"):
+                pl_mode = str(b2_s0_adapter.policy_loc_mode)
+                pl_cfg = b2_s0_adapter.policy_loc_sensor_config
+            else:
+                pl_mode = "superodom_nominal"
+                pl_cfg = None
+            self._effective_policy_loc_mode = pl_mode
             self.loc_estimator, self.policy_loc_feed = build_policy_loc_estimator(
                 self.model,
                 self.bids,
@@ -2057,7 +2056,18 @@ class WebSimSession:
         if self.global_fb is not None:
             self.global_fb.on_exposure(start.obs_frame.origin_w[:2])
         if self.loc_estimator is not None:
-            self.loc_estimator.on_exposure(start.obs_frame.origin_w[:2])
+            ep_frame = self._episode_world_frame
+            yaw_off = (
+                float(ep_frame.yaw_w)
+                if (self.feedback_mode == "b0" and ep_frame is not None)
+                else 0.0
+            )
+            self.loc_estimator.on_exposure(
+                start.obs_frame.origin_w[:2],
+                q_29=self.data.qpos[self.body.q],
+                attitude=self._control_pose[0, 3:],
+                frame_yaw_offset_rad=yaw_off,
+            )
         params = {
             "fovy_deg": fovy,
             "obs_frame": start.obs_frame,

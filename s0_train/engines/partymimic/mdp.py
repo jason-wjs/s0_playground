@@ -309,9 +309,12 @@ class MDP:
     def add_noise(self, o: torch.Tensor) -> torch.Tensor:
         noisy = o + (2 * torch.rand_like(o) - 1) * self.obs_noise
         if self.global_err == "anchor":
-            # Keep localization-gated error features strictly zero when loc_valid == 0 (dropout / Re-locate)
+            # Keep noisy global error features within deployment clamp bounds and strictly zero when loc_valid == 0
             valid = o[..., -2:-1]
-            noisy = torch.cat((noisy[..., :-GLOBAL_ERR_DIM], noisy[..., -GLOBAL_ERR_DIM:-2] * valid, o[..., -2:]), -1)
+            e_root_n = noisy[..., -20:-17].clamp(-0.5, 0.5) * valid
+            v_root_n = noisy[..., -17:-14].clamp(-3.0, 3.0) * valid
+            e_kp_n = noisy[..., -14:-2].clamp(-0.5, 0.5) * valid
+            noisy = torch.cat((noisy[..., :-GLOBAL_ERR_DIM], e_root_n, v_root_n, e_kp_n, o[..., -2:]), -1)
         return noisy
 
     # ---------------- reward / termination ----------------
@@ -526,6 +529,10 @@ class MDP:
             total += c.w_wrist
         if c.w_wrist_ori > 0:
             total += c.w_wrist_ori
+        if c.w_root_xy_fine > 0:
+            total += c.w_root_xy_fine
+        if c.w_wrist_world > 0:
+            total += c.w_wrist_world
         if c.w_torso_ori > 0 and self._torso_idx is not None:
             total += c.w_torso_ori
         if self.feet:

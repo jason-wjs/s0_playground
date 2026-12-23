@@ -222,10 +222,15 @@ class Sparse5RuntimePolicy:
                 shape = self.module.input_shapes.get(name)
                 if shape and len(shape) == 1 and isinstance(shape[0], int) and shape[0] != expected_dim:
                     raise ValueError(f"ONNX input {name!r} dim {shape[0]} != expected {expected_dim}")
-        if "global_loc" in in_names and hasattr(self.module, "input_shapes"):
+        has_gloc = "global_loc" in in_names
+        if (self.cfg.global_err == "anchor") != has_gloc:
+            raise ValueError(
+                f"YAML/ONNX global_err mismatch: yaml global_err={self.cfg.global_err!r} vs ONNX inputs={self.module.input_names}"
+            )
+        if has_gloc and hasattr(self.module, "input_shapes"):
             gshape = self.module.input_shapes.get("global_loc")
-            if gshape and len(gshape) == 1 and isinstance(gshape[0], int) and gshape[0] != 9:
-                raise ValueError(f"ONNX input 'global_loc' dim {gshape[0]} != expected 9")
+            if gshape is not None and (len(gshape) != 1 or (isinstance(gshape[0], int) and gshape[0] != 9)):
+                raise ValueError(f"ONNX input 'global_loc' shape {gshape} != expected [9]")
         if "action" not in self.module.output_names:
             raise ValueError(f"ONNX model missing required output 'action'; got {self.module.output_names}")
         if hasattr(self.module, "output_shapes"):

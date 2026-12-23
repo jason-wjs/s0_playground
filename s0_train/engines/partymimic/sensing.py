@@ -243,6 +243,8 @@ class ObsPipeline:
         rel = mat_to_6d(R_att.transpose(-1, -2) @ self.mdp.motion.task_root(f)[1])
         o = (q - self.mdp.default_q - dq0, qd_obs, ang_vel, g_b, a_prev, rel)
         if self.mdp.interface == "sparse5" or self.mdp.obs_err == "kp":
+            if getattr(self.mdp, "global_err", "none") == "anchor":
+                raise NotImplementedError("Stateful ObsPipeline does not support global_err='anchor'")
             o += (self.mdp.kp_err(R_att, q - dq0, f),)
         return torch.cat(o, -1)
 

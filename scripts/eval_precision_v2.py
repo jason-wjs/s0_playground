@@ -38,46 +38,24 @@ def main(argv=None):
     args = parser.parse_args(argv)
     families = [f.strip() for group in args.families for f in group.split(",")] if args.families else None
     extra: dict = {}
-    if args.policy_loc_mode is not None:
-        from s0_bridge.agent_api.global_feedback import route_a_arm_config
-        from s0_bridge.runtime.route_b_adapter import make_route_b_adapter
+    if args.b2_adapter_json or args.route_a_arm or args.strict_b2 or (args.policy_loc_mode is not None and args.feedback == "b2"):
+        from s0_bridge.runtime.route_b_adapter import resolve_eval_adapter
 
-        gf = None
-        if args.route_a_arm:
-            gf_cfg = route_a_arm_config(args.route_a_arm)
-            gf = None if gf_cfg is None else gf_cfg.to_dict()
-        adapter = make_route_b_adapter(
-            policy_loc_mode=args.policy_loc_mode,
+        adapter = resolve_eval_adapter(
             policy_yaml=args.policy,
             reference_mode=args.reference,
-            global_feedback=gf,
+            route_a_arm=args.route_a_arm,
+            policy_loc_mode=args.policy_loc_mode,
+            b2_adapter_json=args.b2_adapter_json,
         )
-        extra["b2_s0_adapter"] = adapter
-        if args.feedback == "b2":
-            extra["strict_b2_contract"] = True
-            extra["governor_drift_feedback"] = False
-            extra["neck_rotation_only"] = True
-    elif args.b2_adapter_json or args.route_a_arm or args.strict_b2:
-        from s0_bridge.runtime.route_b_adapter import RouteBAdapterConfig
-        from s0_bridge.runtime.route_a_adapter import make_adapter_config
-
-        if args.b2_adapter_json:
-            adapter = RouteBAdapterConfig.from_json(args.b2_adapter_json)
-            if adapter.policy_yaml is None:
-                from dataclasses import replace as _replace
-                adapter = _replace(adapter, policy_yaml=str(args.policy.expanduser().resolve()))
-        else:
-            adapter = make_adapter_config(
-                arm=args.route_a_arm,
-                policy_yaml=args.policy,
-                reference_mode=args.reference,
-            )
         extra["b2_s0_adapter"] = adapter
         extra["strict_b2_contract"] = True
         extra["governor_drift_feedback"] = False
         extra["neck_rotation_only"] = True
     else:
         extra["reference_mode"] = args.reference
+        if args.policy_loc_mode is not None:
+            extra["policy_loc_mode"] = args.policy_loc_mode
     report = run_precision(
         args.policy,
         robot=args.robot,

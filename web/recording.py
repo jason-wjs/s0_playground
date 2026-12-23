@@ -133,7 +133,25 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
     commands = [json.loads(line) for line in (folder / "commands.jsonl").read_text().splitlines()]
     rec_adapter_manifest = manifest.get("adapter_manifest")
     replay_adapter = None
-    if isinstance(rec_adapter_manifest, dict) and rec_adapter_manifest.get("global_feedback") is not None:
+    if isinstance(rec_adapter_manifest, dict) and "policy_loc_mode" in rec_adapter_manifest:
+        from s0_bridge.runtime.route_b_adapter import RouteBAdapterConfig
+
+        pl_sensor = rec_adapter_manifest.get("policy_loc_sensor") or {}
+        replay_adapter = RouteBAdapterConfig(
+            adapter_id=str(rec_adapter_manifest.get("adapter_id", "g1plus_b2_s0_adapter_v1")),
+            release_mode_variant=str(rec_adapter_manifest.get("release_mode_variant", manifest.get("release_mode_variant") or "v6.2")),
+            reference_mode=str(rec_adapter_manifest.get("reference_mode", manifest.get("reference_mode", "baseline"))),
+            g1_plus_flow=rec_adapter_manifest.get("g1_plus_flow", manifest.get("g1_plus_flow")),
+            policy_yaml=str(policy_yaml or manifest["tracker_yaml"]),
+            global_feedback=rec_adapter_manifest.get("global_feedback"),
+            policy_loc_mode=str(rec_adapter_manifest["policy_loc_mode"]),
+            policy_loc_freshness_ms=float(pl_sensor.get("loc_freshness_ms", 100.0)),
+            policy_loc_seed_offset=int(pl_sensor.get("loc_seed_offset", 0)),
+            policy_loc_delay_ticks_override=pl_sensor.get("loc_delay_ticks_override"),
+            policy_loc_xy_scale_override_m=pl_sensor.get("loc_xy_scale_override_m"),
+            policy_loc_yaw_bias_deg_override=pl_sensor.get("loc_yaw_bias_deg_override"),
+        )
+    elif isinstance(rec_adapter_manifest, dict) and rec_adapter_manifest.get("global_feedback") is not None:
         from s0_bridge.runtime.route_a_adapter import RouteAAdapterConfig
 
         replay_adapter = RouteAAdapterConfig(
@@ -189,16 +207,16 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
             if manifest.get("manifest_format") == "v7_adapter_provenance" and manifest.get("tracker_yaml") is None:
                 raise ValueError("V7 provenance manifest is missing tracker_yaml")
             if s.adapter_manifest is not None or manifest.get("adapter_manifest") is not None:
-                from s0_bridge.runtime.route_a_adapter import verify_route_a_manifest
+                from s0_bridge.runtime.route_b_adapter import verify_route_b_manifest
 
-                verify_route_a_manifest(manifest.get("adapter_manifest"), s.adapter_manifest)
+                verify_route_b_manifest(manifest.get("adapter_manifest"), s.adapter_manifest)
         if recorded.shape[1] != s.model.nq:
             raise ValueError("Recorded trajectory does not match the plant")
         first_step, initial = s._seq, s.snapshot
         # Reconstruct unique exposure events at their exact simulation ticks so
         # mid-idle SLAM relocalization jumps and reused observations match live execution bit-for-bit.
         pending_exposures: dict[int, list[float]] = {}
-        if s.global_fb is not None:
+        if s.global_fb is not None or s.loc_estimator is not None:
             for entry in commands:
                 if "exposure_sim_step" in entry and "frame" in entry:
                     et = int(entry["exposure_sim_step"]) - first_step
@@ -208,7 +226,22 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
             def _maybe_fire_exposure():
                 cur = len(s.frames)
                 if cur in pending_exposures:
-                    s.global_fb.on_exposure(pending_exposures.pop(cur))
+                    ref_xy = pending_exposures.pop(cur)
+                    if s.global_fb is not None:
+                        s.global_fb.on_exposure(ref_xy)
+                    if s.loc_estimator is not None:
+                        ep_frame = s._episode_world_frame
+                        yaw_off = (
+                            float(ep_frame.yaw_w)
+                            if (s.feedback_mode == "b0" and ep_frame is not None)
+                            else 0.0
+                        )
+                        s.loc_estimator.on_exposure(
+                            ref_xy,
+                            q_29=s.data.qpos[s.body.q],
+                            attitude=s._control_pose[0, 3:],
+                            frame_yaw_offset_rad=yaw_off,
+                        )
 
             _orig_tick = s._tick
 
