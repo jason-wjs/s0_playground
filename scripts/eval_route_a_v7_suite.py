@@ -335,30 +335,34 @@ def run_la26a(policy_yaml: Path, arm: str, adapter: B2S0AdapterConfig) -> dict[s
         def play():
             total_ticks = steps[-1]["end_tick"] + steps[-1]["idle_ticks"]
             last_start = steps[-1]["end_tick"]
+            idle_mask: list[bool] = []
             for t in range(total_ticks):
                 if t in grip_events:
                     s.grip.update(grip_events[t])
-                is_idle = False
-                end_lim = len(refs) - 1
+                # Any tick outside an active motion slice [start_tick, end_tick) — including
+                # initial settle/wait ticks before slice 0 and all 9 wait segments — is idle.
+                is_idle = True
+                end_lim = t
                 for sl in steps:
                     if sl["start_tick"] <= t < sl["end_tick"]:
                         is_idle = False
                         end_lim = sl["end_tick"] - 1
                         break
-                    if sl["end_tick"] <= t < sl["end_tick"] + sl["idle_ticks"]:
-                        is_idle = True
-                        end_lim = t
-                        break
+                idle_mask.append(is_idle)
                 idx = np.minimum(t + np.arange(s.window + 1), min(end_lim, len(refs) - 1))
                 s._tick(refs[idx], idle=is_idle)
                 if s.fell:
                     break
+            all_wait_coll = sum(
+                bool(fr["self_coll"]) for fr, is_i in zip(s.frames, idle_mask) if is_i
+            )
             if len(s.frames) <= last_start:
                 return {
                     "arm": arm,
                     "fell": bool(s.fell),
                     "ticks": len(s.frames),
-                    "wait_collision_ticks": 0,
+                    "wait_collision_ticks": int(all_wait_coll),
+                    "final_wait_collision_ticks": 0,
                     "max_palm_drift_mm": None,
                     "max_pelvis_drift_mm": None,
                     "tail_3s_palm_p2p_mm": None,
@@ -374,12 +378,13 @@ def run_la26a(policy_yaml: Path, arm: str, adapter: B2S0AdapterConfig) -> dict[s
             drift_palm_mm = float(np.linalg.norm(palms - p0[None, 2:4, :3], axis=-1).max() * 1000.0) if len(palms) else 0.0
             drift_pelvis_mm = float(np.linalg.norm(pelvis - p0[0, :2], axis=-1).max() * 1000.0) if len(pelvis) else 0.0
             tail_p2p = float(np.ptp(palms[-150:], axis=0).max() * 1000.0) if len(palms) >= 150 else None
-            coll_ticks = sum(bool(fr["self_coll"]) for fr in wait_frames)
+            final_coll = sum(bool(fr["self_coll"]) for fr in wait_frames)
             return {
                 "arm": arm,
                 "fell": bool(s.fell),
                 "ticks": len(s.frames),
-                "wait_collision_ticks": int(coll_ticks),
+                "wait_collision_ticks": int(all_wait_coll),
+                "final_wait_collision_ticks": int(final_coll),
                 "max_palm_drift_mm": round(drift_palm_mm, 2),
                 "max_pelvis_drift_mm": round(drift_pelvis_mm, 2),
                 "tail_3s_palm_p2p_mm": None if tail_p2p is None else round(tail_p2p, 2),

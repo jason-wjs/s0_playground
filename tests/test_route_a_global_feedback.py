@@ -226,3 +226,63 @@ def test_web_save_and_cold_replay_exact_zero_diff_with_a4_and_idle():
 
         rep = replay_episode_headless(ep_dir, policy_yaml=DEFAULT_T9)
         assert rep["max_qpos_diff"] == 0.0
+
+    # Edge case 2: reused observation across two reaches + idle gaps (live consumes anchor once)
+    with tempfile.TemporaryDirectory() as tmp:
+        ep_dir = Path(tmp) / "ep_a4_reuse"
+        with WebSimSession(
+            robot="unitree_g1_plus", hand_id="dex3_1", scene="empty_sandbox", seed=19,
+            policy_yaml=DEFAULT_T9, neck_mode="neutral_pd", feedback_mode="b2",
+            gaze_capability="stabilize", pd_source="robot", effort_source="robot",
+            governor_drift_feedback=False, neck_rotation_only=True,
+            strict_b2_contract=True, b2_s0_adapter=ad_a4, paused=True,
+        ) as s:
+            def run_reuse():
+                o1 = s._observe()
+                for _ in range(30):
+                    s._idle()
+                r1 = s._execute(
+                    {"duration_s": 0.9, "wait_s": 0.1, "hands": {"right": {"frame": "O", "grip": "open", "waypoints": [{"pos": [0.34, -0.22, 0.90], "orientation": "inward"}]}}},
+                    o1["observation_id"], "agent", False, False,
+                )
+                assert r1["status"] == "ok"
+                for _ in range(35):
+                    s._idle()
+                r2 = s._execute(
+                    {"duration_s": 0.9, "wait_s": 0.1, "hands": {"right": {"frame": "O", "grip": "open", "waypoints": [{"pos": [0.35, -0.20, 0.92], "orientation": "inward"}]}}},
+                    o1["observation_id"], "agent", False, False,
+                )
+                assert r2["status"] == "ok"
+
+            s._call(run_reuse)
+            s.save_episode(ep_dir)
+        rep = replay_episode_headless(ep_dir, policy_yaml=DEFAULT_T9)
+        assert rep["max_qpos_diff"] == 0.0
+
+    # Edge case 3: A4_jump fires mid-idle between observe and execute (tick 120 jump)
+    ad_jump = make_adapter_config(arm="A4_jump", policy_yaml=DEFAULT_T9)
+    with tempfile.TemporaryDirectory() as tmp:
+        ep_dir = Path(tmp) / "ep_a4_jump"
+        with WebSimSession(
+            robot="unitree_g1_plus", hand_id="dex3_1", scene="empty_sandbox", seed=23,
+            policy_yaml=DEFAULT_T9, neck_mode="neutral_pd", feedback_mode="b2",
+            gaze_capability="stabilize", pd_source="robot", effort_source="robot",
+            governor_drift_feedback=False, neck_rotation_only=True,
+            strict_b2_contract=True, b2_s0_adapter=ad_jump, paused=True,
+        ) as s:
+            def run_jump():
+                for _ in range(95):
+                    s._idle()
+                o1 = s._observe()
+                for _ in range(35):
+                    s._idle()
+                r1 = s._execute(
+                    {"duration_s": 0.9, "wait_s": 0.1, "hands": {"right": {"frame": "O", "grip": "open", "waypoints": [{"pos": [0.34, -0.22, 0.90], "orientation": "inward"}]}}},
+                    o1["observation_id"], "agent", False, False,
+                )
+                assert r1["status"] == "ok"
+
+            s._call(run_jump)
+            s.save_episode(ep_dir)
+        rep = replay_episode_headless(ep_dir, policy_yaml=DEFAULT_T9)
+        assert rep["max_qpos_diff"] == 0.0

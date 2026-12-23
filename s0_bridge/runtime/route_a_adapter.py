@@ -254,27 +254,38 @@ def activate_route_a_hrd_adapter(config: B2S0AdapterConfig) -> Iterator[B2S0Adap
 
     with activate_hrd_b2_s0_adapter(config):
         import hrd.g1plus.session as gs
+        from harness.env_adapter import DEX3_GRASP_POCKET_IN_WRIST
+        from s0_bridge.runtime.b2_s0_adapter import (
+            _hrd_env_encoders,
+            _resolve_sparse5_body_ids,
+        )
         from s0_data.agent_synth.online import ObsFrameO
-        from s0_data.agent_synth.online_core import DEX3_PALM_QUAT_WXYZ, DEX3_PALM_XYZ
 
-        cls = gs._G1PlusRuntime
-        orig_init_policy = cls._init_policy
-        orig_prepare = cls._prepare_body_command
-        orig_step = cls._step_single_tick
-        orig_observe = getattr(cls, "observe", None)
+        runtime_cls = gs._G1PlusRuntime
+        control_cls = gs._G1PlusControl
+        orig_initial_hold = runtime_cls._initial_hold
+        orig_prepare_motion = runtime_cls._prepare_motion
+        orig_extend_obs = getattr(runtime_cls, "_extend_observation", None)
+        orig_ctrl_step = control_cls._step_single_tick
 
-        def _ensure_gfb(sess: Any) -> None:
-            if getattr(sess, "_b2_s0_route_a_ready", False):
-                return
-            env = sess._env
-            m = env._model
-            bids = [m.body(name).id for name in ("pelvis", "torso_link", "left_wrist_yaw_link", "right_wrist_yaw_link", "left_ankle_roll_link", "right_ankle_roll_link")]
-            enc = np.asarray(env._qpos_29_adr, dtype=int)
-            palm_offsets = [
-                (np.asarray(DEX3_PALM_XYZ["left"], dtype=np.float64), np.asarray(DEX3_PALM_QUAT_WXYZ["left"], dtype=np.float64)),
-                (np.asarray(DEX3_PALM_XYZ["right"], dtype=np.float64), np.asarray(DEX3_PALM_QUAT_WXYZ["right"], dtype=np.float64)),
-            ]
-            gfb = build_global_feedback(m, bids, enc, config=config.global_feedback, palm_offsets=palm_offsets)
+        dex3_palm_offsets = [
+            (
+                np.asarray(DEX3_GRASP_POCKET_IN_WRIST[side]["pos"], dtype=np.float64),
+                np.asarray(DEX3_GRASP_POCKET_IN_WRIST[side]["quat"], dtype=np.float64),
+            )
+            for side in ("left", "right")
+        ]
+
+        def _init_route_a_post_settle(sess: Any) -> None:
+            bodies = _resolve_sparse5_body_ids(sess._env, sess._policy.cfg)
+            encoders = _hrd_env_encoders(sess._env, sess._policy.cfg)
+            gfb = build_global_feedback(
+                sess._env._model,
+                bodies,
+                encoders,
+                config=config.global_feedback,
+                palm_offsets=dex3_palm_offsets,
+            )
             feed = build_localization_feed(config.global_feedback)
             ep_seed = _hrd_episode_seed(sess)
             if gfb is not None:
@@ -283,14 +294,17 @@ def activate_route_a_hrd_adapter(config: B2S0AdapterConfig) -> Iterator[B2S0Adap
                 feed.reset(seed=ep_seed)
             sess._b2_s0_global_fb = gfb
             sess._b2_s0_loc_feed = feed
-            # Capture pre-settle origin + exact `_heading` yaw once `_heading` is initialized
-            pos_w, _ = env.read_sparse5_world()
-            sess._b2_s0_ep_origin_w = np.asarray(pos_w[0], dtype=np.float64).copy()
-            sess._b2_s0_ep_frame = None
             sess._b2_s0_last_q_des_29 = None
-            sess._b2_s0_route_a_ready = True
+            # Anchor episode origin to post-settle position with exact pre-settle `_heading` yaw
+            pos_w, _ = sess._env.read_sparse5_world()
+            sess._b2_s0_ep_frame = (
+                ObsFrameO(np.asarray(pos_w[0], dtype=np.float64).copy(), float(sess._heading.yaw_w))
+                if hasattr(sess, "_heading")
+                else None
+            )
 
-            # Wrap policy.step directly so q_des_29 is ALWAYS captured (even when Dojo sets record_telemetry=False!)
+            # Wrap policy.step directly so q_des_29 (SDK 29-joint order) is ALWAYS captured
+            # even when Dojo passes record_telemetry=False.
             pol = getattr(sess, "_policy", None)
             if pol is not None and not getattr(pol, "_route_a_qdes_wrapped", False):
                 orig_pol_step = pol.step
@@ -303,41 +317,65 @@ def activate_route_a_hrd_adapter(config: B2S0AdapterConfig) -> Iterator[B2S0Adap
                 pol.step = wrapped_pol_step
                 pol._route_a_qdes_wrapped = True
 
-            # Override adapter manifest on session with Route A cryptographic digest
-            if hasattr(sess, "_b2_s0_adapter_manifest") and sess._b2_s0_adapter_manifest is not None:
-                sess._b2_s0_adapter_manifest = config.manifest_metadata(
-                    policy_yaml_override=getattr(sess, "policy_yaml", None)
-                )
+        def patched_initial_hold(self):
+            hold = orig_initial_hold(self)
+            # Both G1PlusHarnessSession (LML) and DojoG1PlusSession (Dojo) call
+            # _initial_hold() twice during _init_runtime_on_owner_thread:
+            # #1 before the 25 settle ticks, #2 immediately after settle finishes.
+            calls = int(getattr(self, "_b2_s0_initial_hold_calls", 0))
+            if calls == 2 and getattr(self, "obs_audit_mode", "B0") == "B2":
+                _init_route_a_post_settle(self)
+            return hold
 
-        def patched_init_policy(self):
-            res = orig_init_policy(self)
-            if getattr(self, "obs_audit_mode", "B0") == "B2":
-                self._b2_s0_route_a_ready = False
-                _ensure_gfb(self)
-            return res
-
-        def patched_observe(self, *args, **kwargs):
-            out = orig_observe(self, *args, **kwargs)
+        def patched_extend_observation(self, obs, *args, **kwargs):
+            out = orig_extend_obs(self, obs, *args, **kwargs)
             gfb = getattr(self, "_b2_s0_global_fb", None)
             if gfb is not None and getattr(self, "obs_audit_mode", "B0") == "B2":
                 ref_xy = None
-                if hasattr(self, "_last_ref") and self._last_ref is not None:
-                    ref_xy = np.asarray(self._last_ref[0, :2], dtype=np.float64)
+                hold_kp = getattr(self, "_hold_kp_6x7", None)
+                if hold_kp is not None:
+                    ref_xy = np.asarray(hold_kp[0, :2], dtype=np.float64)
                 gfb.on_exposure(ref_xy)
             return out
 
-        def patched_prepare(self, body_cmd, *args, **kwargs):
-            prepared = orig_prepare(self, body_cmd, *args, **kwargs)
+        def patched_prepare_motion(self, command_dict, observation_id, *, preview=False):
+            # Capture V7's _b2_s0_last_compiled before orig_prepare_motion clears it in finally!
+            saved_meta: list[Any] = []
+            compiler = getattr(self, "_compiler", None)
+            orig_compile = getattr(compiler, "compile", None) if (compiler is not None and not preview) else None
+            if orig_compile is not None:
+                def capture_compile(*a, **kw):
+                    res = orig_compile(*a, **kw)
+                    if getattr(self, "_b2_s0_last_compiled", None) is not None:
+                        saved_meta.append(self._b2_s0_last_compiled)
+                    return res
+
+                compiler.compile = capture_compile
+            try:
+                prepared = orig_prepare_motion(self, command_dict, observation_id, preview=preview)
+            finally:
+                if orig_compile is not None:
+                    compiler.compile = orig_compile
             gfb = getattr(self, "_b2_s0_global_fb", None)
-            if gfb is not None and getattr(self, "obs_audit_mode", "B0") == "B2":
-                # Check if V7 smoothed a pure-grip release so we don't double-apply wrist bias
-                preserve = True
-                if isinstance(prepared, tuple) and len(prepared) >= 2 and hasattr(prepared[1], "notes"):
-                    preserve = not bool(prepared[1].notes.get("pure_grip_smooth", False))
-                gfb.begin(body_cmd, use_exposure_anchor=True, preserve_wrist_corr=preserve)
+            if (
+                not preview
+                and isinstance(prepared, tuple)
+                and gfb is not None
+                and getattr(self, "obs_audit_mode", "B0") == "B2"
+            ):
+                if saved_meta:
+                    body_cmd, _notes, _yaw, did_smooth = saved_meta[-1]
+                else:
+                    body_cmd = command_dict if isinstance(command_dict, dict) else {}
+                    did_smooth = False
+                gfb.begin(
+                    body_cmd if body_cmd else (command_dict if isinstance(command_dict, dict) else {}),
+                    use_exposure_anchor=observation_id is not None,
+                    preserve_wrist_corr=not bool(did_smooth),
+                )
             return prepared
 
-        def patched_step(self, ref_win, *, is_idle, record_telemetry=True, check_visibility=False):
+        def patched_ctrl_step(self, ref_win, *, is_idle, record_telemetry=True, check_visibility=False):
             gfb = getattr(self, "_b2_s0_global_fb", None)
             feed = getattr(self, "_b2_s0_loc_feed", None)
             pending_idle = getattr(self, "_b2_s0_pending_idle", None)
@@ -348,11 +386,7 @@ def activate_route_a_hrd_adapter(config: B2S0AdapterConfig) -> Iterator[B2S0Adap
                 and getattr(self, "obs_audit_mode", "B0") == "B2"
                 and not self._budget_exhausted()
             ):
-                # Align sensor frame with HRD's exact pre-settle `_heading` yaw
                 ep_frame = getattr(self, "_b2_s0_ep_frame", None)
-                if ep_frame is None and hasattr(self, "_heading"):
-                    ep_frame = ObsFrameO(self._b2_s0_ep_origin_w, float(self._heading.yaw_w))
-                    self._b2_s0_ep_frame = ep_frame
                 proprio = self._env.read_proprio()
                 attitude = self._heading.world_to_O_quat(proprio["root_quat_wxyz"])
                 pos_w, _ = self._env.read_sparse5_world()
@@ -376,7 +410,7 @@ def activate_route_a_hrd_adapter(config: B2S0AdapterConfig) -> Iterator[B2S0Adap
                     sim_time_s=sim_t,
                     q_des_prev=getattr(self, "_b2_s0_last_q_des_29", None),
                 )
-            return orig_step(
+            return orig_ctrl_step(
                 self,
                 ref_win,
                 is_idle=is_idle,
@@ -384,19 +418,19 @@ def activate_route_a_hrd_adapter(config: B2S0AdapterConfig) -> Iterator[B2S0Adap
                 check_visibility=check_visibility,
             )
 
-        cls._init_policy = patched_init_policy
-        cls._prepare_body_command = patched_prepare
-        cls._step_single_tick = patched_step
-        if orig_observe is not None:
-            cls.observe = patched_observe
+        runtime_cls._initial_hold = patched_initial_hold
+        runtime_cls._prepare_motion = patched_prepare_motion
+        control_cls._step_single_tick = patched_ctrl_step
+        if orig_extend_obs is not None:
+            runtime_cls._extend_observation = patched_extend_observation
         try:
             yield config
         finally:
-            cls._init_policy = orig_init_policy
-            cls._prepare_body_command = orig_prepare
-            cls._step_single_tick = orig_step
-            if orig_observe is not None:
-                cls.observe = orig_observe
+            runtime_cls._initial_hold = orig_initial_hold
+            runtime_cls._prepare_motion = orig_prepare_motion
+            control_cls._step_single_tick = orig_ctrl_step
+            if orig_extend_obs is not None:
+                runtime_cls._extend_observation = orig_extend_obs
 
 
 _ACTIVE_ROUTE_A_CTX: Any = None

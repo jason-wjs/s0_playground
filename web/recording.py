@@ -195,6 +195,30 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
         if recorded.shape[1] != s.model.nq:
             raise ValueError("Recorded trajectory does not match the plant")
         first_step, initial = s._seq, s.snapshot
+        # Reconstruct unique exposure events at their exact simulation ticks so
+        # mid-idle SLAM relocalization jumps and reused observations match live execution bit-for-bit.
+        pending_exposures: dict[int, list[float]] = {}
+        if s.global_fb is not None:
+            for entry in commands:
+                if "exposure_sim_step" in entry and "frame" in entry:
+                    et = int(entry["exposure_sim_step"]) - first_step
+                    if et not in pending_exposures:
+                        pending_exposures[et] = list(entry["frame"][0][:2])
+
+            def _maybe_fire_exposure():
+                cur = len(s.frames)
+                if cur in pending_exposures:
+                    s.global_fb.on_exposure(pending_exposures.pop(cur))
+
+            _orig_tick = s._tick
+
+            def _replay_tick(window, settle=False, *, idle=False):
+                _orig_tick(window, settle, idle=idle)
+                if not settle:
+                    _maybe_fire_exposure()
+
+            s._tick = _replay_tick
+            s._call(_maybe_fire_exposure)
 
         def advance(tick):
             missing = tick - len(s.frames)
@@ -244,10 +268,7 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
                     if entry.get("judge_frame") != [judge.origin_w.tolist(), judge.yaw_w]:
                         raise ValueError("Physical scoring frame mismatch at exposure")
                     if s.global_fb is not None and "exposure_sim_step" in entry:
-                        exp_anchor = s._gfb_tick_anchors.get(tick)
-                        if exp_anchor is not None:
-                            s.global_fb.set_exposure_anchor(*exp_anchor)
-                            s._replay_has_exposure_anchor = True
+                        s._replay_has_exposure_anchor = True
                 max_steps = int(steps_executed) if entry["status"] == "cancelled" else None
                 result = s._call(
                     partial(

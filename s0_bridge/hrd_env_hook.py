@@ -11,11 +11,21 @@ is actually imported.
 from __future__ import annotations
 
 import importlib.abc
+import json
 import os
+from pathlib import Path
 import sys
 from typing import Any
 
 ENV_ADAPTER_SPEC = "HRD_B2_S0_ADAPTER_SPEC"
+
+
+def _spec_has_global_feedback(raw: str) -> bool:
+    text = raw.strip()
+    if text.startswith("@"):
+        text = Path(text[1:]).read_text(encoding="utf-8")
+    data = json.loads(text)
+    return isinstance(data, dict) and data.get("global_feedback") is not None
 
 
 class _PostImportEnvLoader(importlib.abc.Loader):
@@ -34,7 +44,7 @@ class _PostImportEnvLoader(importlib.abc.Loader):
         raw = os.environ.get(self._env_var, "").strip()
         if not raw:
             return
-        if "global_feedback" in raw:
+        if _spec_has_global_feedback(raw):
             from s0_bridge.runtime.route_a_adapter import (
                 RouteAAdapterConfig,
                 install_route_a_hrd_adapter_global,
@@ -97,7 +107,7 @@ def install_hrd_b2_s0_adapter_from_env_lazy(env_var: str = ENV_ADAPTER_SPEC) -> 
     if not raw:
         return False
     if "hrd.g1plus.session" in sys.modules:
-        if "global_feedback" in raw:
+        if _spec_has_global_feedback(raw):
             from s0_bridge.runtime.route_a_adapter import (
                 RouteAAdapterConfig,
                 install_route_a_hrd_adapter_global,

@@ -169,8 +169,12 @@ class GlobalFeedbackConfig:
             raise ValueError(
                 f"Unknown localization_mode {self.localization_mode!r}; expected {LOCALIZATION_MODES}"
             )
-        if not (0 <= self.wrist_delay_ticks <= 15):
-            raise ValueError("wrist_delay_ticks must be in [0, 15]")
+        if (
+            not isinstance(self.wrist_delay_ticks, int)
+            or isinstance(self.wrist_delay_ticks, bool)
+            or not (0 <= self.wrist_delay_ticks <= 15)
+        ):
+            raise ValueError("wrist_delay_ticks must be an integer in [0, 15]")
         if not (0.0 <= self.wrist_pos_limit_m <= 0.06):
             raise ValueError("wrist_pos_limit_m must be in [0.0, 0.06]")
         if not (0.0 <= self.wrist_rot_limit_rad <= 0.35):
@@ -193,8 +197,12 @@ class GlobalFeedbackConfig:
             val = float(getattr(self, name))
             if not (math.isfinite(val) and val >= 0.0):
                 raise ValueError(f"{name} must be finite non-negative, got {val}")
-        if self.loc_delay_ticks_override is not None and self.loc_delay_ticks_override < 0:
-            raise ValueError("loc_delay_ticks_override must be >= 0")
+        if self.loc_delay_ticks_override is not None and (
+            not isinstance(self.loc_delay_ticks_override, int)
+            or isinstance(self.loc_delay_ticks_override, bool)
+            or self.loc_delay_ticks_override < 0
+        ):
+            raise ValueError("loc_delay_ticks_override must be a non-negative integer")
         if self.loc_xy_scale_override_m is not None and (
             not math.isfinite(self.loc_xy_scale_override_m) or self.loc_xy_scale_override_m < 0.0
         ):
@@ -584,11 +592,11 @@ class GlobalFeedbackController:
             and set(cmd.keys()) <= {"gaze", "duration_s", "wait_s", "observe_at", "pause_after_observe"}
         )
 
-        self._is_pure_open = pure_open
-        self._is_pure_close = pure_close
-
         if pure_gaze:
             return
+
+        self._is_pure_open = pure_open
+        self._is_pure_close = pure_close
 
         if not preserve_wrist_corr:
             # v6.2 pure-grip smoothing already starts from the governed pose (which has

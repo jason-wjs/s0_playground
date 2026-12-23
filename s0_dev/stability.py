@@ -69,7 +69,7 @@ class _Recorder:
 
     def __init__(self, s, replay, replay_shifts=None):
         self.s, self.replay, self.replay_shifts = s, replay, replay_shifts
-        self.windows, self.shifts, self.actions, self.vel, self.sat, self.slip = [], [], [], [], [], []
+        self.windows, self.shifts, self.transforms, self.actions, self.vel, self.sat, self.slip = [], [], [], [], [], [], []
         self._control, self._govern = s.body.step, s.governor.step
         b = s.body
         if b.chains or len(b.direct) != 29 or abs(s.model.opt.timestep*PHYSICS_HZ-1) > 1.e-8:
@@ -91,6 +91,7 @@ class _Recorder:
             shift = np.zeros(2) if self.replay_shifts is None else np.asarray(self.replay_shifts[idx], dtype=float).copy()
         self.windows.append(win.copy())
         self.shifts.append(shift)
+        self.transforms.append(getattr(self.s, "_judge_transform", None))
         return win
 
     @contextmanager
@@ -332,8 +333,18 @@ def _episode(s, case, traces, fixed):
         if np.any(shifts):
             governed_full[:, :, :2] -= shifts[rec.warmup:, None, :]
         if s.feedback_mode == "b2":
-            governed = np.asarray([s.judge_reference(g)[:, :3] for g in governed_full])
-            raw_world = np.asarray([s.judge_reference(r)[:, :3] for r in raw])
+            step_tr = rec.transforms[rec.warmup:]
+            governed = np.empty_like(governed_full[:, :, :3])
+            raw_world = np.empty_like(raw[:, :, :3])
+            for t_i, tr in enumerate(step_tr):
+                if tr is not None:
+                    gp, _ = tr.O_to_world_pose(governed_full[t_i, :, :3], governed_full[t_i, :, 3:])
+                    rp, _ = tr.O_to_world_pose(raw[t_i, :, :3], raw[t_i, :, 3:])
+                    governed[t_i] = gp
+                    raw_world[t_i] = rp
+                else:
+                    governed[t_i] = s.judge_reference(governed_full[t_i])[:, :3]
+                    raw_world[t_i] = s.judge_reference(raw[t_i])[:, :3]
         else:
             governed = governed_full[:, :, :3]
             raw_world = raw[:, :, :3]
@@ -462,11 +473,15 @@ def main():
             reference_mode=args.reference,
             b2_adapter_json=args.b2_adapter_json,
         )
+    eff_ref = adapter_cfg.reference_mode if adapter_cfg is not None else args.reference
+    # Op-SMCR uses non-strict B2 commands (`recover: True`); map `flow_palm_v4` (strict-only) to `flow_palm`.
+    if eff_ref == "flow_palm_v4":
+        eff_ref = "flow_palm"
     options = dict(
         policy_yaml=policy_path,
         robot="unitree_g1_plus",
         neck_mode=args.neck,
-        reference_mode=adapter_cfg.reference_mode if adapter_cfg is not None else args.reference,
+        reference_mode=eff_ref,
         feedback_mode="b2",
         governor_drift_feedback=False,
         neck_rotation_only=True,
@@ -478,7 +493,8 @@ def main():
     source = source_hashes()
     header = dict(schema="s0.stability.v5", split=args.split, manifest_sha256=digest(cases),
                   mode="fixed" if args.fixed else "end_to_end", neck=args.neck, feedback="b2",
-                  reference=options["reference_mode"], route_a_arm=args.route_a_arm,
+                  reference=options["reference_mode"], release_mode="legacy",
+                  strict_b2_contract=False, route_a_arm=args.route_a_arm,
                   adapter_manifest=adapter_cfg.manifest_metadata() if adapter_cfg is not None else None,
                   policy=str(args.policy), versions=[platform.python_version(), mj.__version__, ort.__version__,
                                                      np.__version__], sources=source, limits=limits)

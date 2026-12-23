@@ -38,15 +38,15 @@ def _make_adapter(arm: str, policy_yaml: Path, adapter_json: str | None = None):
 
 def _verify_route_a_sidecars(live_dir: Path, replay_dir: Path, expected_meta: dict) -> dict:
     """Adapter-aware sidecar verifier supporting A0, A0+ (flow_palm_v4), and Route A arms."""
+    from s0_bridge.runtime.b2_s0_adapter import _load_trajectory_digest, _verify_trajectory_digest_equal
     from s0_bridge.runtime.route_a_adapter import verify_route_a_manifest
 
     errors: list[str] = []
     manifest_ok = False
+    replay_manifest_ok = False
     digest_exact = False
     lm_path = live_dir / "adapter_manifest.json"
     rm_path = replay_dir / "adapter_manifest.json"
-    ld_path = live_dir / "adapter_trajectory_digest.json"
-    rd_path = replay_dir / "adapter_trajectory_digest.json"
     if not lm_path.is_file():
         errors.append("missing live adapter_manifest.json")
     else:
@@ -60,22 +60,24 @@ def _verify_route_a_sidecars(live_dir: Path, replay_dir: Path, expected_meta: di
         rm = json.loads(rm_path.read_text(encoding="utf-8"))
         try:
             verify_route_a_manifest(rm, expected_meta)
+            replay_manifest_ok = True
         except Exception as exc:
             errors.append(f"replay manifest mismatch: {exc}")
     else:
         errors.append("missing replay adapter_manifest.json")
-    if ld_path.is_file() and rd_path.is_file():
-        ld = json.loads(ld_path.read_text(encoding="utf-8"))
-        rd = json.loads(rd_path.read_text(encoding="utf-8"))
-        keys = ("adapter_id", "s0_fingerprint", "stepped_ticks", "trajectory_qpos_sha256", "trajectory_qvel_sha256", "final_qpos_sha256", "final_qvel_sha256")
-        if all(ld.get(k) == rd.get(k) for k in keys) and ld.get("s0_fingerprint") == expected_meta["s0_fingerprint"]:
-            digest_exact = True
-        else:
-            errors.append("trajectory digest mismatch between live and replay")
-    else:
-        errors.append("missing trajectory digest sidecar")
+    try:
+        ld = _load_trajectory_digest(live_dir)
+        rd = _load_trajectory_digest(replay_dir)
+        if ld["s0_fingerprint"] != expected_meta["s0_fingerprint"]:
+            raise ValueError(
+                f"live trajectory digest s0_fingerprint mismatch: {ld['s0_fingerprint']} vs {expected_meta['s0_fingerprint']}"
+            )
+        _verify_trajectory_digest_equal(ld, rd)
+        digest_exact = True
+    except Exception as exc:
+        errors.append(f"trajectory digest error: {exc}")
     return {
-        "adapter_manifest_verified": manifest_ok and not errors,
+        "adapter_manifest_verified": manifest_ok and replay_manifest_ok and not errors,
         "adapter_digest_exact": digest_exact,
         "sidecar_errors": errors,
     }
@@ -193,7 +195,11 @@ def main(argv=None) -> int:
         raw_turns = dojo_runner._turns(tdir)
         rmeta = json.loads((tdir / "runtime_audit.json").read_text(encoding="utf-8")) if (tdir / "runtime_audit.json").is_file() else None
         b2_aud = audit_b2_turns(raw_turns, runtime_meta=rmeta, require_runtime_meta=True)
-        reproduced_ok = bool(r.get("reproduced") and sidecar["adapter_digest_exact"])
+        reproduced_ok = bool(
+            r.get("reproduced")
+            and sidecar["adapter_manifest_verified"]
+            and sidecar["adapter_digest_exact"]
+        )
         strict = bool(
             r.get("strict")
             and r.get("execution_valid") is True
