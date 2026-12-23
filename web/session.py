@@ -682,6 +682,20 @@ class WebSimSession:
                 reference_mode=self.reference_mode,
                 window=self.window,
             )
+        self.global_fb = None
+        if b2_s0_adapter is not None and b2_s0_adapter.global_feedback is not None:
+            if self.robot != "unitree_g1_plus" or self.window != 10:
+                raise ValueError("global_feedback requires unitree_g1_plus with a 10-tick Sparse5 preview")
+            from s0_bridge.agent_api.global_feedback import build_global_feedback
+
+            self.global_fb = build_global_feedback(
+                self.model,
+                self.bids,
+                self.body.q,
+                config=b2_s0_adapter.global_feedback,
+            )
+        self._episode_world_frame = None
+        self._last_policy_target = None
         self._adapter_config = (
             b2_s0_adapter
             if b2_s0_adapter is not None
@@ -981,6 +995,9 @@ class WebSimSession:
         self._seq = 0
         if self.preview is not None:
             self.preview.reset()
+        if self.global_fb is not None:
+            self.global_fb.reset(seed=seed)
+        self._last_policy_target = None
         if self.policy:
             self.policy.reset()
             self.policy.activate()
@@ -1000,9 +1017,13 @@ class WebSimSession:
         start = self._start()
         if self.feedback_mode == "b2":
             self._anchor_judge(start.obs_frame, self._judge_frame())
+        self._episode_world_frame = se2_from_pelvis(self.sparse5_meas[0, :3], self.sparse5_meas[0, 3:])
         self._offsets = [start.palm_offset_for_side(s) for s in SIDES]
         if self.preview is not None and self.preview.palm_feedback:
             self.preview.set_palm_offsets(self._offsets)
+        if self.global_fb is not None:
+            self.global_fb.set_palm_offsets(self._offsets)
+            self.global_fb.reset(seed=seed)
         self._clock_origin = time.monotonic()
         self._publish(0.0, False)
 
@@ -1110,8 +1131,26 @@ class WebSimSession:
         pose = self._control_pose
         if self.preview is not None and not settle:
             window = self.preview.condition(window, d.qpos[b.q], pose[0, 3:], idle=idle)
-        elif self._anchor is not None:
+        elif self._anchor is not None and (self.global_fb is None or not self.global_fb.cfg.enable_wrist_feedback):
             window = self._anchor.apply(window, pose)
+        if self.global_fb is not None and not settle:
+            ep_frame = self._episode_world_frame
+            true_p_o = (
+                ep_frame.world_to_O_point(self.sparse5_meas[0, :3])
+                if ep_frame is not None
+                else self.sparse5_meas[0, :3].copy()
+            )
+            neck_yaw = float(d.qpos[b.aux_q[1]]) if len(b.aux_q) >= 2 else 0.0
+            window = self.global_fb.condition(
+                window,
+                d.qpos[b.q],
+                pose[0, 3:],
+                idle=idle,
+                true_pelvis_pos_O=true_p_o,
+                neck_yaw_rad=neck_yaw,
+                sim_time_s=float(d.time),
+                q_des_prev=self._last_policy_target,
+            )
         self._seq += 1
         self.governor.ingest(
             Sparse5Frame(window[0], d.time, self._seq, future_keypoints=window),
@@ -1132,6 +1171,7 @@ class WebSimSession:
                 self._policy_reference(governed),
                 input_in_target_order=True,
             )
+            self._last_policy_target = np.asarray(target, dtype=np.float64).copy()
         else:
             target = b.standing_target(d)
         if self.gaze_capability != "locked":
@@ -1661,6 +1701,9 @@ class WebSimSession:
                     yaw=float(frame.yaw_w),
                     preserve_palm_corr=not bool(traj.notes.get("pure_grip_smooth")),
                 )
+            if t == 0 and self.global_fb is not None:
+                gfb_cmd = {} if (traj.notes["motion_duration_s"] == 0 and command.get("gaze")) else command
+                self.global_fb.begin(gfb_cmd, use_exposure_anchor=observation_id is not None)
             if t == 0 and self.feedback_mode == "b2" and (self.preview is not None or traj.notes.get("pure_grip_smooth")):
                 # Either G1PlusPreview owns reference conditioning or the smooth
                 # pure-grip trajectory already starts at the governed pose.
@@ -1896,6 +1939,8 @@ class WebSimSession:
         cam = self.data.camera(self.world.head_cam_name)
         fovy = float(self.model.cam_fovy[cam.id])
         start = self._start(observation=True)
+        if self.global_fb is not None:
+            self.global_fb.on_exposure(start.obs_frame.origin_w[:2])
         params = {
             "fovy_deg": fovy,
             "obs_frame": start.obs_frame,

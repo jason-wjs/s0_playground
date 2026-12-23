@@ -342,15 +342,56 @@ def _worst(rows):
 
 def run_b_hold(policy_yaml, *, robot="unitree_g1", mode="fast", online_com_guard=False, skip_latency=False,
                pd_source="policy", effort_source="policy", neck_mode="neutral_pd", allow_cross_robot=False,
-               feedback_mode="b0"):
+               feedback_mode="b0", reference_mode="baseline", route_a_arm=None, b2_adapter_json=None,
+               strict_b2=False):
     policy_yaml = Path(policy_yaml).expanduser().resolve(strict=True)
     cases = scenarios(mode)
     seeds = range(3 if mode == "full" else 1)
     conditions = CONDITIONS if mode == "full" else ("dex3_1",)
+    adapter_cfg = None
+    if b2_adapter_json or route_a_arm or strict_b2 or reference_mode != "baseline":
+        from s0_bridge.agent_api.global_feedback import route_a_arm_config
+        from s0_bridge.runtime.b2_s0_adapter import B2S0AdapterConfig
+
+        if b2_adapter_json:
+            adapter_cfg = B2S0AdapterConfig.from_json(b2_adapter_json)
+            if adapter_cfg.policy_yaml is None:
+                adapter_cfg = B2S0AdapterConfig(
+                    release_mode_variant=adapter_cfg.release_mode_variant,
+                    reference_mode=adapter_cfg.reference_mode,
+                    g1_plus_flow=adapter_cfg.g1_plus_flow,
+                    policy_yaml=str(policy_yaml),
+                    global_feedback=adapter_cfg.global_feedback,
+                )
+        else:
+            ref = reference_mode
+            gf = None
+            if route_a_arm:
+                if route_a_arm.strip().lower() in ("a0+", "a0_plus"):
+                    ref = "flow_palm_v4"
+                else:
+                    gf_cfg = route_a_arm_config(route_a_arm)
+                    gf = None if gf_cfg is None else gf_cfg.to_dict()
+            adapter_cfg = B2S0AdapterConfig(
+                release_mode_variant="v6.2",
+                reference_mode=ref,
+                policy_yaml=str(policy_yaml),
+                global_feedback=gf,
+            )
     report = {
         "suite": "B-Hold",
         "feedback_mode": feedback_mode,
-        "git_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+        "reference_mode": adapter_cfg.reference_mode if adapter_cfg is not None else reference_mode,
+        "route_a_arm": route_a_arm,
+        "adapter_manifest": adapter_cfg.manifest_metadata() if adapter_cfg is not None else None,
+        "git_sha": (
+            (ROOT / ".git_sha").read_text().strip()
+            if (ROOT / ".git_sha").is_file()
+            else subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, capture_output=True
+            ).stdout.strip()
+            or "unknown"
+        ),
         "policy_yaml": str(policy_yaml),
         "robot": robot,
         "mode": mode,
@@ -361,9 +402,60 @@ def run_b_hold(policy_yaml, *, robot="unitree_g1", mode="fast", online_com_guard
     }
     for condition in conditions:
         hand = "none" if condition == "none" else "dex3_1"
-        with WebSimSession(robot=robot, policy_yaml=policy_yaml, hand_id=hand, paused=True,
-                           pd_source=pd_source, effort_source=effort_source, neck_mode=neck_mode,
-                           allow_cross_robot=allow_cross_robot, feedback_mode=feedback_mode) as session:
+        sess_kwargs = dict(
+            robot=robot,
+            policy_yaml=policy_yaml,
+            hand_id=hand,
+            paused=True,
+            pd_source=pd_source,
+            effort_source=effort_source,
+            neck_mode=neck_mode,
+            allow_cross_robot=allow_cross_robot,
+            feedback_mode=feedback_mode,
+        )
+        if adapter_cfg is not None:
+            if hand == "dex3_1":
+                sess_kwargs.update(
+                    strict_b2_contract=True,
+                    governor_drift_feedback=False,
+                    neck_rotation_only=True,
+                    b2_s0_adapter=adapter_cfg,
+                )
+            else:
+                # hand='none' cannot enable strict_b2_contract (requires articulated dex3_1),
+                # so keep B2 odometry + optional global_fb without violating strict_b2 check.
+                sess_kwargs.update(
+                    strict_b2_contract=False,
+                    governor_drift_feedback=False,
+                    neck_rotation_only=True,
+                )
+        with WebSimSession(**sess_kwargs) as session:
+            if adapter_cfg is not None and hand == "none" and adapter_cfg.global_feedback is not None:
+                from s0_bridge.agent_api.global_feedback import build_global_feedback
+
+                session.global_fb = build_global_feedback(
+                    session.model,
+                    session.bids,
+                    session.body.q,
+                    config=adapter_cfg.global_feedback,
+                    palm_offsets=session._offsets,
+                )
+            if adapter_cfg is not None and hand == "none" and adapter_cfg.reference_mode != "baseline":
+                from s0_bridge.runtime.b2_s0_adapter import build_g1_plus_preview
+
+                session.reference_mode = adapter_cfg.reference_mode
+                session.g1_plus_flow = adapter_cfg.resolved_g1_plus_flow
+                session.compiler.g1_plus_flow = session.g1_plus_flow
+                session.compiler.g1_plus_motion = False
+                session.compiler.g1_plus_flow_diag_preserve = adapter_cfg.reference_mode == "flow_palm_v4"
+                session.preview = build_g1_plus_preview(
+                    session.model,
+                    session.bids,
+                    session.body.q,
+                    reference_mode=adapter_cfg.reference_mode,
+                    window=session.window,
+                    palm_offsets=session._offsets,
+                )
             report.update(session.body.metadata())
             if report.setdefault("policy_sha256", session.tracker_sha256) != session.tracker_sha256:
                 raise RuntimeError("Tracker changed during benchmark")
@@ -399,6 +491,14 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("fast", "full"), default="fast")
     parser.add_argument("--feedback-mode", choices=("b0", "b1", "b2"), default="b0")
+    parser.add_argument(
+        "--reference-mode",
+        choices=("baseline", "flow", "flow_odom", "flow_palm", "flow_palm_v2", "flow_palm_v3", "flow_palm_v4"),
+        default="baseline",
+    )
+    parser.add_argument("--route-a-arm", default=None)
+    parser.add_argument("--b2-adapter-json", default=None)
+    parser.add_argument("--strict-b2", action="store_true")
     add_control_args(parser)
     parser.add_argument("--robot", choices=("unitree_g1", "unitree_g1_plus"), default="unitree_g1")
     parser.add_argument("--online-com-guard", action="store_true")

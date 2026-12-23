@@ -52,6 +52,9 @@ class _GovernorProbe:
     def restore(self):
         self.governor._clamp_arm_reach = self._orig_clamp
 
+    def __getattr__(self, name):
+        return getattr(self.governor, name)
+
     def _wrapped_clamp_arm_reach(self, win):
         before = win[:, 2:4, :3].copy()
         self._pre_clamp_k0 = before[0].copy()

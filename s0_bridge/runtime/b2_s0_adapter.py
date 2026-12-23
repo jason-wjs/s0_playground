@@ -169,6 +169,7 @@ class B2S0AdapterConfig:
     policy_yaml: str | None = None
     adapter_id: str = ADAPTER_ID
     expected_s0_fingerprint: str | None = None
+    global_feedback: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.adapter_id != ADAPTER_ID:
@@ -192,6 +193,15 @@ class B2S0AdapterConfig:
             if len(fp) != 64 or any(c not in "0123456789abcdef" for c in fp):
                 raise ValueError(f"Invalid expected_s0_fingerprint {self.expected_s0_fingerprint!r}")
             object.__setattr__(self, "expected_s0_fingerprint", fp)
+        if self.global_feedback is not None:
+            from s0_bridge.agent_api.global_feedback import GlobalFeedbackConfig
+
+            gf_cfg = (
+                self.global_feedback
+                if isinstance(self.global_feedback, GlobalFeedbackConfig)
+                else GlobalFeedbackConfig.from_dict(self.global_feedback)
+            )
+            object.__setattr__(self, "global_feedback", gf_cfg.to_dict())
 
     @property
     def profile(self) -> ReleaseProfile:
@@ -217,6 +227,8 @@ class B2S0AdapterConfig:
         }
         if self.expected_s0_fingerprint is not None:
             out["expected_s0_fingerprint"] = self.expected_s0_fingerprint
+        if self.global_feedback is not None:
+            out["global_feedback"] = dict(self.global_feedback)
         return out
 
     def to_json(self) -> str:
@@ -233,6 +245,7 @@ class B2S0AdapterConfig:
             "g1_plus_flow",
             "policy_yaml",
             "expected_s0_fingerprint",
+            "global_feedback",
         }
         extra = set(data) - allowed
         if extra:
@@ -244,6 +257,7 @@ class B2S0AdapterConfig:
             g1_plus_flow=data.get("g1_plus_flow"),
             policy_yaml=data.get("policy_yaml"),
             expected_s0_fingerprint=data.get("expected_s0_fingerprint"),
+            global_feedback=data.get("global_feedback"),
         )
 
     @classmethod
@@ -280,7 +294,7 @@ class B2S0AdapterConfig:
         adapter_sha = sha256_file(Path(__file__).resolve())
         compiler_sha = sha256_file(repo_root / "s0_data" / "agent_synth" / "online.py")
         locomotion_sha = sha256_file(repo_root / "s0_data" / "agent_synth" / "core" / "locomotion.py")
-        fp_payload = {
+        fp_payload: dict[str, Any] = {
             "adapter_id": self.adapter_id,
             "release_mode_variant": self.release_mode_variant,
             "reference_mode": self.reference_mode,
@@ -292,6 +306,14 @@ class B2S0AdapterConfig:
             "compiler_code_sha256": compiler_sha,
             "locomotion_code_sha256": locomotion_sha,
         }
+        if self.global_feedback is not None:
+            gf_path = repo_root / "s0_bridge" / "agent_api" / "global_feedback.py"
+            fp_payload["global_feedback"] = dict(self.global_feedback)
+            fp_payload["global_feedback_code_sha256"] = sha256_file(gf_path)
+            fp_payload["localization_mode"] = str(self.global_feedback["localization_mode"])
+            fp_payload["deployable_b2_loc"] = bool(
+                self.global_feedback["localization_mode"] != "oracle_sim"
+            )
         fp = _canonical_sha256(fp_payload)
         if self.expected_s0_fingerprint is not None and fp != self.expected_s0_fingerprint:
             raise ValueError(
@@ -327,10 +349,13 @@ def verify_adapter_manifest(recorded: dict[str, Any] | None, live: dict[str, Any
     if missing:
         raise ValueError(f"Incomplete recorded adapter_manifest; missing {missing}")
     rec_payload = {k: recorded[k] for k in _FINGERPRINT_FIELDS}
+    for opt_k in ("global_feedback", "global_feedback_code_sha256", "localization_mode", "deployable_b2_loc"):
+        if opt_k in recorded:
+            rec_payload[opt_k] = recorded[opt_k]
     recomputed = _canonical_sha256(rec_payload)
     if recomputed != recorded.get("s0_fingerprint"):
         raise ValueError("Recorded adapter_manifest s0_fingerprint does not match payload digest")
-    live_payload = {k: live.get(k) for k in _FINGERPRINT_FIELDS}
+    live_payload = {k: live.get(k) for k in rec_payload}
     if rec_payload != live_payload or recorded.get("s0_fingerprint") != live.get("s0_fingerprint"):
         raise ValueError("Adapter s0_fingerprint mismatch")
 
@@ -861,7 +886,13 @@ def activate_hrd_b2_s0_adapter(config: B2S0AdapterConfig):
     from harness.session import HarnessSession
     from hrd.g1plus.session import _G1PlusControl, _G1PlusRuntime, _GazeCompiler
     from hrd.verify.isolation import IsolationError, validate_public_command
-    from s0_data.agent_synth.online import CommandRejectedError, OnlineSparse5Compiler, Sparse5Command, parse_command
+    from s0_data.agent_synth.online import (
+        CommandRejectedError,
+        OnlineSparse5Compiler,
+        Sparse5Command,
+        parse_command,
+        se2_from_pelvis,
+    )
 
     verify_import_provenance()
     if "waypoint_release" not in inspect.signature(parse_command).parameters:
@@ -926,6 +957,9 @@ def activate_hrd_b2_s0_adapter(config: B2S0AdapterConfig):
         cfg = orig_init_policy(self)
         _validate_and_attach_manifest(self)
         self._b2_s0_preview = None
+        self._b2_s0_global_fb = None
+        self._b2_s0_episode_world_frame = None
+        self._b2_s0_last_q_des_29 = None
         self._b2_s0_last_compiled = None
         self._b2_s0_compiling_preview = False
         self._b2_s0_pending_idle = None
@@ -974,22 +1008,43 @@ def activate_hrd_b2_s0_adapter(config: B2S0AdapterConfig):
         return cfg
 
     def _init_preview_post_settle(sess: Any) -> None:
-        if config.reference_mode == "baseline":
-            sess._b2_s0_preview = None
-            return
         bodies = _resolve_sparse5_body_ids(sess._env, sess._policy.cfg)
         encoders = _hrd_env_encoders(sess._env, sess._policy.cfg)
-        preview = build_g1_plus_preview(
-            sess._env._model,
-            bodies,
-            encoders,
-            reference_mode=config.reference_mode,
-            window=int(sess._policy.W),
-            palm_offsets=dex3_palm_offsets,
-        )
-        if preview is not None:
-            preview.reset()
-        sess._b2_s0_preview = preview
+        if config.reference_mode == "baseline":
+            sess._b2_s0_preview = None
+        else:
+            preview = build_g1_plus_preview(
+                sess._env._model,
+                bodies,
+                encoders,
+                reference_mode=config.reference_mode,
+                window=int(sess._policy.W),
+                palm_offsets=dex3_palm_offsets,
+            )
+            if preview is not None:
+                preview.reset()
+            sess._b2_s0_preview = preview
+        if config.global_feedback is not None:
+            from s0_bridge.agent_api.global_feedback import build_global_feedback
+
+            gfb = build_global_feedback(
+                sess._env._model,
+                bodies,
+                encoders,
+                config=config.global_feedback,
+                palm_offsets=dex3_palm_offsets,
+            )
+            if gfb is not None:
+                ep_seed = int(getattr(sess, "seed", getattr(sess, "episode_index", 0)) or 0)
+                gfb.reset(seed=ep_seed)
+            sess._b2_s0_global_fb = gfb
+            pos_w, quat_w = sess._env.read_sparse5_world()
+            sess._b2_s0_episode_world_frame = se2_from_pelvis(pos_w[0], quat_w[0])
+            sess._b2_s0_last_q_des_29 = None
+        else:
+            sess._b2_s0_global_fb = None
+            sess._b2_s0_episode_world_frame = None
+            sess._b2_s0_last_q_des_29 = None
 
     def patched_initial_hold(self):
         hold = orig_initial_hold(self)
@@ -1188,7 +1243,6 @@ def activate_hrd_b2_s0_adapter(config: B2S0AdapterConfig):
                 not preview
                 and isinstance(prepared, tuple)
                 and getattr(self, "obs_audit_mode", "B0") == "B2"
-                and getattr(self, "_b2_s0_preview", None) is not None
             ):
                 meta = self._b2_s0_last_compiled
                 if meta is not None:
@@ -1198,15 +1252,18 @@ def activate_hrd_b2_s0_adapter(config: B2S0AdapterConfig):
                     notes = dict(prepared[1].notes)
                     start_yaw = float(prepared[0].obs_frame.yaw_w)
                     did_smooth = False
-                self._b2_s0_preview.begin(
-                    body_cmd,
-                    retreat_rise=float(notes.get("retreat_rise", 0.0)),
-                    carry_release=notes.get("carry_release"),
-                    side_carry=bool(notes.get("side_carry", False)),
-                    yaw=start_yaw,
-                    preserve_palm_corr=not did_smooth,
-                )
-                _HRD_STATS["preview_begin_calls"] += 1
+                if getattr(self, "_b2_s0_preview", None) is not None:
+                    self._b2_s0_preview.begin(
+                        body_cmd,
+                        retreat_rise=float(notes.get("retreat_rise", 0.0)),
+                        carry_release=notes.get("carry_release"),
+                        side_carry=bool(notes.get("side_carry", False)),
+                        yaw=start_yaw,
+                        preserve_palm_corr=not did_smooth,
+                    )
+                    _HRD_STATS["preview_begin_calls"] += 1
+                if getattr(self, "_b2_s0_global_fb", None) is not None:
+                    self._b2_s0_global_fb.begin(body_cmd, use_exposure_anchor=False)
             return prepared
         finally:
             self._b2_s0_compiling_preview = prev_flag
@@ -1227,19 +1284,43 @@ def activate_hrd_b2_s0_adapter(config: B2S0AdapterConfig):
 
     def patched_step_single_tick(self, ref_win, *, is_idle, record_telemetry=True, check_visibility=False):
         preview = getattr(self, "_b2_s0_preview", None)
+        gfb = getattr(self, "_b2_s0_global_fb", None)
         pending_idle = getattr(self, "_b2_s0_pending_idle", None)
         eff_idle = bool(is_idle) if pending_idle is None else bool(pending_idle)
         if (
-            preview is not None
+            (preview is not None or gfb is not None)
             and getattr(self, "obs_audit_mode", "B0") == "B2"
             and not self._budget_exhausted()
         ):
             proprio = self._env.read_proprio()
             attitude = self._heading.world_to_O_quat(proprio["root_quat_wxyz"])
-            ref_win = preview.condition(ref_win, proprio["q_29"], attitude, idle=eff_idle)
-            _HRD_STATS["preview_condition_ticks"] += 1
-            if eff_idle:
-                _HRD_STATS["preview_idle_ticks"] += 1
+            if preview is not None:
+                ref_win = preview.condition(ref_win, proprio["q_29"], attitude, idle=eff_idle)
+                _HRD_STATS["preview_condition_ticks"] += 1
+                if eff_idle:
+                    _HRD_STATS["preview_idle_ticks"] += 1
+            if gfb is not None:
+                pos_w, _ = self._env.read_sparse5_world()
+                ep_frame = getattr(self, "_b2_s0_episode_world_frame", None)
+                true_p_o = (
+                    ep_frame.world_to_O_point(pos_w[0])
+                    if ep_frame is not None
+                    else self._heading.world_to_O_point(pos_w[0])
+                )
+                neck_q = getattr(self._env, "neck", None)
+                neck_yaw = float(neck_q.current_angles_rad()[1]) if (neck_q is not None and hasattr(neck_q, "current_angles_rad")) else 0.0
+                sim_t = float(self._env._data.time)
+                q_des_prev = getattr(self, "_b2_s0_last_q_des_29", None)
+                ref_win = gfb.condition(
+                    ref_win,
+                    proprio["q_29"],
+                    attitude,
+                    idle=eff_idle,
+                    true_pelvis_pos_O=true_p_o,
+                    neck_yaw_rad=neck_yaw,
+                    sim_time_s=sim_t,
+                    q_des_prev=q_des_prev,
+                )
         info = orig_step_single_tick(
             self,
             ref_win,
@@ -1247,6 +1328,10 @@ def activate_hrd_b2_s0_adapter(config: B2S0AdapterConfig):
             record_telemetry=record_telemetry,
             check_visibility=check_visibility,
         )
+        if gfb is not None and hasattr(self, "_telemetry"):
+            qdes_list = self._telemetry.get("q_des_29")
+            if qdes_list:
+                self._b2_s0_last_q_des_29 = np.asarray(qdes_list[-1], dtype=np.float64)
         if isinstance(info, dict) and info.get("stepped", True):
             qh = getattr(self, "_b2_s0_traj_qpos_hash", None)
             vh = getattr(self, "_b2_s0_traj_qvel_hash", None)
