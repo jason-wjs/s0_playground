@@ -68,6 +68,14 @@ def _snapshot(session):
         "g1_plus_flow": bool(getattr(session, "g1_plus_flow", False)),
         "manifest_format": "v7_adapter_provenance" if getattr(session, "adapter_manifest", None) is not None else None,
         "adapter_manifest": getattr(session, "adapter_manifest", None),
+        **(
+            {
+                "policy_loc_mode": getattr(session, "_effective_policy_loc_mode", None),
+                "policy_loc_sensor": session.loc_estimator.cfg.to_dict(),
+            }
+            if getattr(session, "loc_estimator", None) is not None
+            else {}
+        ),
         "runtime_meta": session.runtime_meta,
         "gaze_capability": session.gaze_capability,
         "neck_locked": session.body.neck_locked,
@@ -162,6 +170,14 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
             policy_yaml=str(policy_yaml or manifest["tracker_yaml"]),
             global_feedback=rec_adapter_manifest.get("global_feedback"),
         )
+    replay_policy_loc_mode = None
+    replay_policy_loc_sensor = None
+    if replay_adapter is None and manifest.get("policy_loc_mode") is not None:
+        replay_policy_loc_mode = str(manifest["policy_loc_mode"])
+        if isinstance(manifest.get("policy_loc_sensor"), dict):
+            from s0_bridge.agent_api.global_feedback import GlobalFeedbackConfig
+
+            replay_policy_loc_sensor = GlobalFeedbackConfig.from_dict(manifest["policy_loc_sensor"])
     with WebSimSession(
         robot=manifest["robot"],
         hand_id=manifest["hand"],
@@ -180,6 +196,8 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
         reference_mode=manifest.get("reference_mode", "baseline"),
         g1_plus_flow=manifest.get("g1_plus_flow"),
         b2_s0_adapter=replay_adapter,
+        policy_loc_mode=replay_policy_loc_mode,
+        policy_loc_sensor_config=replay_policy_loc_sensor,
         gaze_capability=(
             "full" if manifest.get("neck_mode") in ("sweep", "step") and not manifest.get("neck_locked")
             else manifest.get("gaze_capability", "full")
@@ -300,8 +318,8 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
                     judge = se2_from_pelvis(exposure["sparse5_meas_pos"][0], exposure["sparse5_meas_quat"][0])
                     if entry.get("judge_frame") != [judge.origin_w.tolist(), judge.yaw_w]:
                         raise ValueError("Physical scoring frame mismatch at exposure")
-                    if s.global_fb is not None and "exposure_sim_step" in entry:
-                        s._replay_has_exposure_anchor = True
+                if (s.global_fb is not None or s.loc_estimator is not None) and "exposure_sim_step" in entry:
+                    s._replay_has_exposure_anchor = True
                 max_steps = int(steps_executed) if entry["status"] == "cancelled" else None
                 result = s._call(
                     partial(

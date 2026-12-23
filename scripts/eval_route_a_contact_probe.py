@@ -167,17 +167,25 @@ def _build_cases() -> list[dict[str, Any]]:
     return cases
 
 
-def run_probe(policy_yaml: Path, *, arm: str, policy_loc_mode: str | None = None, b2_adapter_json: str | None = None) -> dict[str, Any]:
+def run_probe(
+    policy_yaml: Path,
+    *,
+    arm: str | None = None,
+    policy_loc_mode: str | None = None,
+    b2_adapter_json: str | None = None,
+) -> dict[str, Any]:
     t0 = time.monotonic()
     policy_yaml = policy_yaml.expanduser().resolve(strict=True)
     from s0_bridge.runtime.route_b_adapter import resolve_eval_adapter
 
+    eff_arm = arm if arm is not None else (None if b2_adapter_json is not None else "A4")
     adapter = resolve_eval_adapter(
         policy_yaml=policy_yaml,
-        route_a_arm=None if b2_adapter_json else arm,
+        route_a_arm=eff_arm,
         policy_loc_mode=policy_loc_mode,
         b2_adapter_json=b2_adapter_json,
     )
+    arm_label = eff_arm if eff_arm is not None else "custom_json"
 
     cases = _build_cases()
     rows: list[dict[str, Any]] = []
@@ -316,7 +324,8 @@ def run_probe(policy_yaml: Path, *, arm: str, policy_loc_mode: str | None = None
 
     return {
         "schema": "s0.route_a.contact_probe.v1",
-        "arm": arm,
+        "arm": arm_label,
+        "policy_loc_mode": getattr(adapter, "policy_loc_mode", None),
         "adapter_manifest": adapter.manifest_metadata(),
         "passed": sum(int(r["passed"]) for r in rows),
         "total": len(rows),
@@ -337,7 +346,7 @@ def run_probe(policy_yaml: Path, *, arm: str, policy_loc_mode: str | None = None
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", type=Path, required=True)
-    parser.add_argument("--arm", default="A4")
+    parser.add_argument("--arm", default=None)
     parser.add_argument("--policy-loc-mode", default=None)
     parser.add_argument("--b2-adapter-json", default=None)
     parser.add_argument("--out", type=Path, required=True)
@@ -346,7 +355,7 @@ def main(argv=None) -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     print(
-        f"ContactProbe[{args.arm}] {report['passed']}/{report['total']} "
+        f"ContactProbe[{report['arm']}] {report['passed']}/{report['total']} "
         f"maxF={report['max_desk_force_N']:.1f}N sat={report['max_mean_torque_sat_pct']:.2f}% "
         f"overshoot={report['max_retract_overshoot_mm']:.1f}mm coll={report['total_self_coll_ticks']} "
         f"falls={report['falls']} ({report['wall_s']:.1f}s)"

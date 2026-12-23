@@ -420,6 +420,10 @@ def test_saved_route_b_episode_cold_replay_exact_zero_diff(tmp_path: Path):
         paused=True,
         seed=11,
     ) as sess:
+        # Run idle ticks BEFORE initial observe() so loc_estimator already has a fused_pos
+        # and replay MUST restore _replay_has_exposure_anchor to achieve max_qpos_diff == 0.0!
+        for _ in range(4):
+            sess._call(sess._idle)
         obs = sess.observe()
         for _ in range(8):
             sess._call(sess._idle)
@@ -432,7 +436,35 @@ def test_saved_route_b_episode_cold_replay_exact_zero_diff(tmp_path: Path):
         ep_dir = save_episode(sess, tmp_path / "ep_rb")
 
     res = replay_episode_headless(ep_dir)
-    assert res["max_qpos_diff"] == 0.0, f"Route B cold replay drifted: {res}"
+    assert res["max_qpos_diff"] == 0.0, f"Route B B2 cold replay drifted: {res}"
+
+    # P1.4: Verify B0 standalone policy_loc_mode='relocate' persists in manifest & replays bit-exact
+    with WebSimSession(
+        robot="unitree_g1_plus",
+        hand_id="dex3_1",
+        policy_yaml=yaml_path,
+        feedback_mode="b0",
+        policy_loc_mode="relocate",
+        paused=True,
+        seed=13,
+    ) as sess_b0:
+        for _ in range(4):
+            sess_b0._call(sess_b0._idle)
+        sess_b0.execute(
+            {"duration_s": 0.4, "wait_s": 0.0, "hands": {"right": {"frame": "O", "grip": "open", "waypoints": [{"pos": [0.30, -0.22, 0.85], "orientation": "inward"}]}}},
+        )
+        for _ in range(5):
+            sess_b0._call(sess_b0._idle)
+        ep_b0_dir = save_episode(sess_b0, tmp_path / "ep_rb_b0_relocate")
+
+    res_b0 = replay_episode_headless(ep_b0_dir)
+    assert res_b0["max_qpos_diff"] == 0.0, f"Route B B0 relocate cold replay drifted: {res_b0}"
+
+    # P1.5: Verify ContactProbe rejects explicit --arm + --b2-adapter-json conflict
+    from scripts.eval_route_a_contact_probe import run_probe
+
+    with pytest.raises(ValueError):
+        run_probe(yaml_path, arm="A4", b2_adapter_json='{"reference_mode":"baseline"}')
 
 
 def test_b0_90deg_yaw_fusion_and_resolve_eval_adapter_and_historical_summarize():
