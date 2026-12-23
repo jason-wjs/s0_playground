@@ -167,6 +167,18 @@ def _build_cases() -> list[dict[str, Any]]:
     return cases
 
 
+def _observe_headless(sess: WebSimSession) -> dict[str, Any]:
+    """Sample and publish a B2 exposure without requiring an OpenGL context.
+
+    ContactProbe commands use pure numeric O-frame waypoints and never inspect
+    RGB-D images, so skipping MuJoCo camera rendering keeps exposure anchoring,
+    encoder RNG, and localization feed bit-for-bit identical on headless CPU hosts.
+    """
+    observation, exposure = sess._sample_observation()
+    sess._publish_observation(observation["observation_id"], exposure, None, None)
+    return observation
+
+
 def run_probe(
     policy_yaml: Path,
     *,
@@ -244,7 +256,7 @@ def run_probe(
                 try:
                     # Approach -> Push into rigid obstacle -> 3s blocked hold
                     for cmd_key in ("approach_cmd", "push_cmd"):
-                        obs = sess._observe()
+                        obs = _observe_headless(sess)
                         ans = sess._execute(c[cmd_key], obs["observation_id"], "agent", False, False)
                         if ans["status"] != "ok" or sess.fell:
                             return {"case_id": c["case_id"], "status": ans["status"], "fell": bool(sess.fell), "passed": False}
@@ -262,9 +274,9 @@ def run_probe(
                     contact_verified = hold_peak_force >= 5.0
 
                     # Open grip + retract and measure springback overshoot past retract target
-                    obs_open = sess._observe()
+                    obs_open = _observe_headless(sess)
                     ans_open = sess._execute(c["open_cmd"], obs_open["observation_id"], "agent", False, False)
-                    obs_ret = sess._observe()
+                    obs_ret = _observe_headless(sess)
                     ret_frame = sess._judge_frame()
                     ret_target_w = ret_frame.O_to_world_point(np.asarray(c["retract_target_O"], dtype=np.float64))
                     before_ret = len(sess.frames)
