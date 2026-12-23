@@ -249,7 +249,7 @@ class BodyControl(JointControl):
         target[self.ankles] += np.tile(torque, 2) / self.kp[self.ankles]
         return target
 
-    def step(self, data, target, grip, *, odometry=None):
+    def step(self, data, target, grip, *, odometry=None, on_substep=None):
         model = self.world.model
         if self.neck_locked:
             self.aux_target.fill(0)
@@ -275,6 +275,8 @@ class BodyControl(JointControl):
             self.world.hand_controller.apply(data, grip)
             np.clip(data.ctrl, lo, hi, out=data.ctrl)
             mj.mj_step(model, data)
+            if on_substep is not None:
+                on_substep(data)
             # Euler samples acceleration before integration. Pair it with
             # the angular velocity at the end of the same physical interval.
             if odometry is not None:

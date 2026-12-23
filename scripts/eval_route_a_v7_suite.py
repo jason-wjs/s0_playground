@@ -31,31 +31,12 @@ for extra in (V5_KIT, V6_P0B):
     if extra.is_dir() and str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
 
-from s0_bridge.agent_api.global_feedback import route_a_arm_config
-from s0_bridge.runtime.b2_s0_adapter import B2S0AdapterConfig
+from s0_bridge.runtime.route_a_adapter import RouteAAdapterConfig, make_adapter_config
 from web.session import WebSimSession
 
 
-def _make_adapter(arm: str, policy_yaml: Path, adapter_json: str | None = None) -> B2S0AdapterConfig:
-    if adapter_json:
-        cfg = B2S0AdapterConfig.from_json(adapter_json)
-        if cfg.policy_yaml is None:
-            cfg = B2S0AdapterConfig(
-                release_mode_variant=cfg.release_mode_variant,
-                reference_mode=cfg.reference_mode,
-                g1_plus_flow=cfg.g1_plus_flow,
-                policy_yaml=str(policy_yaml),
-                global_feedback=cfg.global_feedback,
-            )
-        return cfg
-    ref = "flow_palm_v4" if arm.strip().lower() in ("a0+", "a0_plus") else "baseline"
-    gf_cfg = route_a_arm_config(arm)
-    return B2S0AdapterConfig(
-        release_mode_variant="v6.2",
-        reference_mode=ref,
-        policy_yaml=str(policy_yaml),
-        global_feedback=None if gf_cfg is None else gf_cfg.to_dict(),
-    )
+def _make_adapter(arm: str, policy_yaml: Path, adapter_json: str | None = None):
+    return make_adapter_config(arm=arm, policy_yaml=policy_yaml, b2_adapter_json=adapter_json)
 
 
 def _eval_release_one(args: tuple[str, str, str, str]) -> dict[str, Any] | None:
@@ -89,14 +70,19 @@ def _eval_release_one(args: tuple[str, str, str, str]) -> dict[str, Any] | None:
 
         def _p_cap(self):
             if self._seq in need:
-                self._p_views[self._seq] = (self._start(observation=True).obs_frame, self._judge_frame())
+                gfb_pair = (
+                    (self.global_fb.fused_pos_xy, self._control_pose[0, :2].copy())
+                    if self.global_fb is not None
+                    else None
+                )
+                self._p_views[self._seq] = (self._start(observation=True).obs_frame, self._judge_frame(), gfb_pair)
 
         def _tick(self, window, settle=False, *, idle=False):
             super()._tick(window, settle, idle=idle)
             if self._p_ready:
                 self._p_cap()
 
-    adapter_cfg = B2S0AdapterConfig.from_json(adapter_json)
+    adapter_cfg = RouteAAdapterConfig.from_json(adapter_json)
     with ProdSession(
         robot=meta["robot"],
         hand_id=meta["hand"],
@@ -127,7 +113,10 @@ def _eval_release_one(args: tuple[str, str, str, str]) -> dict[str, Any] | None:
                 if e["exposure_sim_step"] not in s._p_views or s.fell:
                     stop = "prefix_err"
                     break
-                fr, ph = s._p_views[e["exposure_sim_step"]]
+                fr, ph, gfb_pair = s._p_views[e["exposure_sim_step"]]
+                if gfb_pair is not None and s.global_fb is not None:
+                    s.global_fb.set_exposure_anchor(*gfb_pair)
+                    s._replay_has_exposure_anchor = True
                 if idx == row:
                     rel_start_actual = len(s.frames)
                     origin_pos = s.data.xpos[s._p_item_bid].copy()
@@ -211,19 +200,25 @@ def _eval_stress_one(args: tuple[str, str, str, str, int]) -> dict[str, Any] | N
             self._p_ready = False
             self._p_views = {}
             super()._reset(seed)
+            self._p_item_bid = self.model.body(self.world.scene.item).id
             self._p_ready = True
             self._p_cap()
 
         def _p_cap(self):
             if self._seq in need:
-                self._p_views[self._seq] = (self._start(observation=True).obs_frame, self._judge_frame())
+                gfb_pair = (
+                    (self.global_fb.fused_pos_xy, self._control_pose[0, :2].copy())
+                    if self.global_fb is not None
+                    else None
+                )
+                self._p_views[self._seq] = (self._start(observation=True).obs_frame, self._judge_frame(), gfb_pair)
 
         def _tick(self, window, settle=False, *, idle=False):
             super()._tick(window, settle, idle=idle)
             if self._p_ready:
                 self._p_cap()
 
-    adapter_cfg = B2S0AdapterConfig.from_json(adapter_json)
+    adapter_cfg = RouteAAdapterConfig.from_json(adapter_json)
     with ProdSession(
         robot=meta["robot"],
         hand_id=meta["hand"],
@@ -252,19 +247,28 @@ def _eval_stress_one(args: tuple[str, str, str, str, int]) -> dict[str, Any] | N
                 if e["exposure_sim_step"] not in s._p_views or s.fell:
                     stop = "prefix_err"
                     break
-                fr, ph = s._p_views[e["exposure_sim_step"]]
+                fr, ph, gfb_pair = s._p_views[e["exposure_sim_step"]]
+                if gfb_pair is not None and s.global_fb is not None:
+                    s.global_fb.set_exposure_anchor(*gfb_pair)
+                    s._replay_has_exposure_anchor = True
                 if idx == rel_row and delay_ticks > 0:
                     p0 = s.sparse5_meas[0, :2].copy()
                     w0 = s.sparse5_meas[side_idx, :3].copy()
+                    item_z0 = float(s.data.xpos[s._p_item_bid, 2])
                     had_contact_0 = bool(s.history and s.history[-1].get("hand_contact"))
+                    loss_streak = 0
                     for _ in range(delay_ticks):
                         s._idle()
                         if s.fell:
                             break
                         pelvis_drift_mm = max(pelvis_drift_mm, float(np.linalg.norm(s.sparse5_meas[0, :2] - p0) * 1000.0))
                         wrist_drift_mm = max(wrist_drift_mm, float(np.linalg.norm(s.sparse5_meas[side_idx, :3] - w0) * 1000.0))
-                    if had_contact_0 and s.history and not s.history[-1].get("hand_contact"):
-                        idle_grip_drop = True
+                        if had_contact_0:
+                            in_contact = bool(s.history and s.history[-1].get("hand_contact"))
+                            loss_streak = 0 if in_contact else (loss_streak + 1)
+                            item_drop_m = item_z0 - float(s.data.xpos[s._p_item_bid, 2])
+                            if loss_streak >= 5 or item_drop_m >= 0.050:
+                                idle_grip_drop = True
                 ans = s._execute(
                     e["command"],
                     None,
@@ -334,12 +338,32 @@ def run_la26a(policy_yaml: Path, arm: str, adapter: B2S0AdapterConfig) -> dict[s
             for t in range(total_ticks):
                 if t in grip_events:
                     s.grip.update(grip_events[t])
-                is_idle = t >= last_start
-                end_lim = t if is_idle else (last_start - 1)
-                idx = np.minimum(t + np.arange(s.window + 1), end_lim)
+                is_idle = False
+                end_lim = len(refs) - 1
+                for sl in steps:
+                    if sl["start_tick"] <= t < sl["end_tick"]:
+                        is_idle = False
+                        end_lim = sl["end_tick"] - 1
+                        break
+                    if sl["end_tick"] <= t < sl["end_tick"] + sl["idle_ticks"]:
+                        is_idle = True
+                        end_lim = t
+                        break
+                idx = np.minimum(t + np.arange(s.window + 1), min(end_lim, len(refs) - 1))
                 s._tick(refs[idx], idle=is_idle)
                 if s.fell:
                     break
+            if len(s.frames) <= last_start:
+                return {
+                    "arm": arm,
+                    "fell": bool(s.fell),
+                    "ticks": len(s.frames),
+                    "wait_collision_ticks": 0,
+                    "max_palm_drift_mm": None,
+                    "max_pelvis_drift_mm": None,
+                    "tail_3s_palm_p2p_mm": None,
+                    "gfb_stats": dict(s.global_fb.stats) if s.global_fb is not None else {},
+                }
             wait_frames = s.frames[last_start:]
             p0 = s._palms(np.column_stack((s.frames[last_start - 1]["sparse5_meas_pos"], s.frames[last_start - 1]["sparse5_meas_quat"])))
             palms = np.array([
@@ -349,7 +373,7 @@ def run_la26a(policy_yaml: Path, arm: str, adapter: B2S0AdapterConfig) -> dict[s
             pelvis = np.array([fr["sparse5_meas_pos"][0, :2] for fr in wait_frames])
             drift_palm_mm = float(np.linalg.norm(palms - p0[None, 2:4, :3], axis=-1).max() * 1000.0) if len(palms) else 0.0
             drift_pelvis_mm = float(np.linalg.norm(pelvis - p0[0, :2], axis=-1).max() * 1000.0) if len(pelvis) else 0.0
-            tail_p2p = float(np.ptp(palms[-150:], axis=0).max() * 1000.0) if len(palms) >= 150 else 0.0
+            tail_p2p = float(np.ptp(palms[-150:], axis=0).max() * 1000.0) if len(palms) >= 150 else None
             coll_ticks = sum(bool(fr["self_coll"]) for fr in wait_frames)
             return {
                 "arm": arm,
@@ -358,7 +382,7 @@ def run_la26a(policy_yaml: Path, arm: str, adapter: B2S0AdapterConfig) -> dict[s
                 "wait_collision_ticks": int(coll_ticks),
                 "max_palm_drift_mm": round(drift_palm_mm, 2),
                 "max_pelvis_drift_mm": round(drift_pelvis_mm, 2),
-                "tail_3s_palm_p2p_mm": round(tail_p2p, 2),
+                "tail_3s_palm_p2p_mm": None if tail_p2p is None else round(tail_p2p, 2),
                 "gfb_stats": dict(s.global_fb.stats) if s.global_fb is not None else {},
             }
 
@@ -393,17 +417,23 @@ def main(argv=None) -> int:
             ad = _make_adapter(arm, pol)
             jobs = [(k, arm, ad.to_json(), str(pol)) for k in keys]
             with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers) as pool:
-                rows = [r for r in pool.map(_eval_release_one, jobs) if r is not None]
+                raw_rows = list(pool.map(_eval_release_one, jobs))
+            rows = [
+                r if r is not None else {"key": k, "arm": arm, "passed": False, "lift_before": False, "fell": False, "coll_ticks": 0, "fail_retouch": False, "end_contact": False, "wrist_drift_mm": None, "stop": "no_release_selected"}
+                for k, r in zip(keys, raw_rows, strict=True)
+            ]
             all_rows.extend(rows)
+            valid_drifts = [r["wrist_drift_mm"] for r in rows if r["wrist_drift_mm"] is not None and r.get("stop") is None]
             summary[arm] = {
                 "n": len(rows),
+                "valid_drift_n": len(valid_drifts),
                 "passed": sum(int(r["passed"]) for r in rows),
                 "lift_before": sum(int(r["lift_before"]) for r in rows),
                 "falls": sum(int(r["fell"]) for r in rows),
                 "coll_eps": sum(int(r["coll_ticks"] > 0) for r in rows),
                 "fail_retouch": sum(int(r["fail_retouch"]) for r in rows),
                 "end_contact": sum(int(r["end_contact"]) for r in rows),
-                "wrist_drift_p90_mm": round(float(np.percentile([r["wrist_drift_mm"] for r in rows], 90)), 2),
+                "wrist_drift_p90_mm": round(float(np.percentile(valid_drifts, 90)), 2) if valid_drifts else None,
                 "s0_fingerprint": ad.manifest_metadata()["s0_fingerprint"],
             }
             print(f"[release100] {arm}: {summary[arm]}", flush=True)
@@ -417,17 +447,23 @@ def main(argv=None) -> int:
             for delay_ms in args.delays:
                 jobs = [(k, arm, ad.to_json(), str(pol), delay_ms) for k in keys]
                 with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers) as pool:
-                    rows = [r for r in pool.map(_eval_stress_one, jobs) if r is not None]
+                    raw_rows = list(pool.map(_eval_stress_one, jobs))
+                rows = [
+                    r if r is not None else {"key": k, "arm": arm, "delay_ms": delay_ms, "passed": False, "stop": "no_release_selected", "fell": False, "coll_ticks": 0, "idle_grip_drop": False, "pelvis_drift_mm": None, "wrist_drift_mm": None}
+                    for k, r in zip(keys, raw_rows, strict=True)
+                ]
                 all_rows.extend(rows)
+                valid_rows = [r for r in rows if r.get("stop") is None and r["pelvis_drift_mm"] is not None]
                 tag = f"{arm}|{delay_ms}ms"
                 summary[tag] = {
                     "n": len(rows),
+                    "valid_drift_n": len(valid_rows),
                     "passed": sum(int(r["passed"]) for r in rows),
                     "falls": sum(int(r["fell"]) for r in rows),
                     "idle_grip_drop": sum(int(r["idle_grip_drop"]) for r in rows),
                     "coll_eps": sum(int(r["coll_ticks"] > 0) for r in rows),
-                    "pelvis_drift_p90_mm": round(float(np.percentile([r["pelvis_drift_mm"] for r in rows], 90)), 2),
-                    "wrist_drift_p90_mm": round(float(np.percentile([r["wrist_drift_mm"] for r in rows], 90)), 2),
+                    "pelvis_drift_p90_mm": round(float(np.percentile([r["pelvis_drift_mm"] for r in valid_rows], 90)), 2) if valid_rows else None,
+                    "wrist_drift_p90_mm": round(float(np.percentile([r["wrist_drift_mm"] for r in valid_rows], 90)), 2) if valid_rows else None,
                     "s0_fingerprint": ad.manifest_metadata()["s0_fingerprint"],
                 }
                 print(f"[stress24] {tag}: {summary[tag]}", flush=True)

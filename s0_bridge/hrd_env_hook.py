@@ -31,13 +31,24 @@ class _PostImportEnvLoader(importlib.abc.Loader):
     def exec_module(self, module):
         self._orig.exec_module(module)
         remove_lazy_hrd_env_finders()
-        from s0_bridge.runtime.b2_s0_adapter import (
-            B2S0AdapterConfig,
-            install_hrd_b2_s0_adapter_global,
-        )
+        raw = os.environ.get(self._env_var, "").strip()
+        if not raw:
+            return
+        if "global_feedback" in raw:
+            from s0_bridge.runtime.route_a_adapter import (
+                RouteAAdapterConfig,
+                install_route_a_hrd_adapter_global,
+            )
 
-        cfg = B2S0AdapterConfig.from_env(self._env_var)
-        if cfg is not None:
+            cfg = RouteAAdapterConfig.from_json(raw)
+            install_route_a_hrd_adapter_global(cfg)
+        else:
+            from s0_bridge.runtime.b2_s0_adapter import (
+                B2S0AdapterConfig,
+                install_hrd_b2_s0_adapter_global,
+            )
+
+            cfg = B2S0AdapterConfig.from_json(raw)
             install_hrd_b2_s0_adapter_global(cfg)
 
 
@@ -86,16 +97,23 @@ def install_hrd_b2_s0_adapter_from_env_lazy(env_var: str = ENV_ADAPTER_SPEC) -> 
     if not raw:
         return False
     if "hrd.g1plus.session" in sys.modules:
+        if "global_feedback" in raw:
+            from s0_bridge.runtime.route_a_adapter import (
+                RouteAAdapterConfig,
+                install_route_a_hrd_adapter_global,
+            )
+
+            cfg = RouteAAdapterConfig.from_json(raw)
+            install_route_a_hrd_adapter_global(cfg)
+            return True
         from s0_bridge.runtime.b2_s0_adapter import (
             B2S0AdapterConfig,
             install_hrd_b2_s0_adapter_global,
         )
 
-        cfg = B2S0AdapterConfig.from_env(env_var)
-        if cfg is not None:
-            install_hrd_b2_s0_adapter_global(cfg)
-            return True
-        return False
+        cfg = B2S0AdapterConfig.from_json(raw)
+        install_hrd_b2_s0_adapter_global(cfg)
+        return True
     for finder in sys.meta_path:
         if isinstance(finder, _LazyHrdEnvFinder) and finder.env_var == env_var:
             return True

@@ -2,20 +2,20 @@
 
 Provides:
   1. `LocalizationPacket` & `SimulatedLocalizationFeed`: strict sensor boundary
-     emulating onboard LiDAR-IMU localization (`superodom_nominal`, `superodom_stress`,
+     owned by the simulator runtime (never by the controller), emulating onboard
+     LiDAR-IMU localization (`superodom_nominal`, `superodom_stress`,
      `superodom_dropout`, `superodom_jump`) alongside a diagnostic-only `oracle_sim`
-     upper bound (`deployable=False`).
-  2. `SuperOdomFusion`: deployable 50 Hz complementary fusion combining 50 Hz
-     encoder/IMU leg-odometry increments with delayed/rate-limited SuperOdom packets,
-     enforcing a 100 ms freshness gate (matching Anchor 1) and slew-clamped jump absorption.
-  3. `GlobalFeedbackController`: orthogonal frozen-T9 closed-loop conditioning upstream
-     of `AgentCommandGovernor`, separating:
-       - Channel 1 (`enable_root_feedback`): SparseToBody Eq. (2) world-frame pelvis XY
-         correction active during both locomotion and stationary/idle hold.
+     upper bound (`deployable_b2_loc=False`).
+  2. `GlobalFeedbackController`: packet-only frozen-T9 closed-loop conditioning
+     upstream of `AgentCommandGovernor`, combining 50 Hz encoder/IMU leg-odometry
+     with delay-compensated SuperOdom updates, 100 ms freshness gating, slew-clamped
+     SLAM jump absorption, and two orthogonal control channels:
+       - Channel 1 (`enable_root_feedback`): SparseToBody Eq. (2) world-frame pelvis
+         XY correction active during both locomotion and stationary/idle hold.
        - Channel 2 (`enable_wrist_feedback`): delayed-reference, deadbanded,
          proprioceptive anti-windup world-frame palm position + orientation correction
          active during reach and stationary/idle hold, frozen during stepping, and
-         smoothly bled during pure release (`grip="open"`).
+         cleanly retired on inactive/opening hands.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from s0_bridge.agent_api.motion_preview import (
     _quat_to_rotvec,
     _rotvec_to_quat,
 )
-from s0_bridge.runtime.math_utils import quat_conj, quat_mul, quat_to_mat, yaw_mat
+from s0_bridge.runtime.math_utils import quat_conj, quat_mul, quat_to_mat
 
 DT = 0.02
 
@@ -53,11 +53,6 @@ LEFT_ARM_SLICE = slice(15, 22)
 RIGHT_ARM_SLICE = slice(22, 29)
 
 
-def _yaw_from_quat_wxyz(q: np.ndarray) -> float:
-    w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
-    return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
-
-
 def _wrap_angle(rad: float) -> float:
     return (rad + math.pi) % (2.0 * math.pi) - math.pi
 
@@ -68,6 +63,7 @@ def _rot2d(angle_rad: float) -> np.ndarray:
 
 
 def _is_pure_open_command(command: dict[str, Any]) -> bool:
+    """True iff command changes ONLY grip to 'open' on ALL specified hands (no mixed close)."""
     if not isinstance(command, dict):
         return False
     if (
@@ -82,15 +78,14 @@ def _is_pure_open_command(command: dict[str, Any]) -> bool:
     hands = command.get("hands")
     if not isinstance(hands, dict) or not hands:
         return False
-    has_open = False
     for h in hands.values():
         if not isinstance(h, dict):
             return False
         if h.get("waypoints") or h.get("home"):
             return False
-        if h.get("grip") == "open":
-            has_open = True
-    return has_open
+        if h.get("grip") != "open":
+            return False
+    return True
 
 
 def _is_pure_close_command(command: dict[str, Any]) -> bool:
@@ -174,19 +169,53 @@ class GlobalFeedbackConfig:
             raise ValueError(
                 f"Unknown localization_mode {self.localization_mode!r}; expected {LOCALIZATION_MODES}"
             )
-        if self.wrist_delay_ticks < 0 or self.wrist_delay_ticks > 15:
+        if not (0 <= self.wrist_delay_ticks <= 15):
             raise ValueError("wrist_delay_ticks must be in [0, 15]")
-        if self.wrist_pos_limit_m < 0.0 or self.wrist_pos_limit_m > 0.06:
+        if not (0.0 <= self.wrist_pos_limit_m <= 0.06):
             raise ValueError("wrist_pos_limit_m must be in [0.0, 0.06]")
-        if self.loc_freshness_ms <= 0.0:
-            raise ValueError("loc_freshness_ms must be positive")
-        if not (0.0 < self.loc_alpha <= 1.0):
-            raise ValueError("loc_alpha must be in (0, 1]")
+        if not (0.0 <= self.wrist_rot_limit_rad <= 0.35):
+            raise ValueError("wrist_rot_limit_rad must be in [0.0, 0.35]")
+        if not (math.isfinite(self.loc_freshness_ms) and self.loc_freshness_ms > 0.0):
+            raise ValueError("loc_freshness_ms must be finite positive")
+        if not (0.0 < self.loc_alpha <= 1.0 and 0.0 < self.loc_yaw_alpha <= 1.0):
+            raise ValueError("loc_alpha and loc_yaw_alpha must be in (0, 1]")
+        if not (self.loc_max_jump_step_m > 0.0 and self.loc_max_yaw_step_rad > 0.0):
+            raise ValueError("jump slew bounds must be positive")
+        for name in (
+            "root_kp_walk", "root_vmax_walk", "root_kp_hold", "root_vmax_hold",
+            "root_deadband_m", "wrist_gain_move", "wrist_gain_hold",
+            "wrist_rot_gain_move", "wrist_rot_gain_hold", "wrist_deadband_m",
+            "wrist_rot_deadband_rad", "wrist_max_step_move_m", "wrist_max_step_hold_m",
+            "wrist_max_step_rot_rad", "wrist_leak", "wrist_base_anchor_gain",
+            "wrist_base_anchor_limit_m", "wrist_base_anchor_slew_m",
+            "anti_windup_qerr_rad", "anti_windup_bleed_m", "anti_windup_rot_bleed_rad",
+        ):
+            val = float(getattr(self, name))
+            if not (math.isfinite(val) and val >= 0.0):
+                raise ValueError(f"{name} must be finite non-negative, got {val}")
+        if self.loc_delay_ticks_override is not None and self.loc_delay_ticks_override < 0:
+            raise ValueError("loc_delay_ticks_override must be >= 0")
+        if self.loc_xy_scale_override_m is not None and (
+            not math.isfinite(self.loc_xy_scale_override_m) or self.loc_xy_scale_override_m < 0.0
+        ):
+            raise ValueError("loc_xy_scale_override_m must be finite non-negative")
+        if self.loc_yaw_bias_deg_override is not None and (
+            not math.isfinite(self.loc_yaw_bias_deg_override) or self.loc_yaw_bias_deg_override < 0.0
+        ):
+            raise ValueError("loc_yaw_bias_deg_override must be finite non-negative")
 
     @property
     def deployable_b2_loc(self) -> bool:
-        """True iff this config uses zero unperturbed simulator world truth."""
-        return self.localization_mode != "oracle_sim"
+        """True iff this config uses zero unperturbed simulator world XY truth."""
+        if self.localization_mode == "oracle_sim":
+            return False
+        if (
+            self.loc_xy_scale_override_m is not None
+            and self.loc_xy_scale_override_m == 0.0
+            and (self.loc_delay_ticks_override is not None and self.loc_delay_ticks_override == 0)
+        ):
+            return False
+        return True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -261,20 +290,22 @@ def route_a_arm_config(arm: str) -> GlobalFeedbackConfig | None:
 
 @dataclass(frozen=True)
 class LocalizationPacket:
-    """Sanitized localization sensor packet crossing the sensor -> controller boundary."""
+    """Sanitized localization sensor packet crossing the runtime -> controller boundary."""
 
     pos_O: np.ndarray  # (3,) pelvis XYZ in episode control frame
-    yaw_err_rad: float  # yaw measurement minus IMU yaw (0 when yaw fused cleanly)
+    yaw_err_rad: float  # yaw measurement minus IMU yaw
     valid: bool
     age_ms: float
     seq: int
+    timestamp_s: float = 0.0
 
 
 class SimulatedLocalizationFeed:
     """Deterministic onboard LiDAR-IMU (SuperOdom) sensor simulator.
 
-    Only this sensor boundary reads simulator pelvis world poses; downstream control
-    code consumes solely the delayed, noisy, rate-limited, dropout-prone `LocalizationPacket`.
+    Owned strictly by the simulator runtime boundary (`web/session.py` or
+    `route_a_adapter.py`). Only this feed reads simulator pelvis world poses;
+    `GlobalFeedbackController` consumes solely validated `LocalizationPacket` objects.
     """
 
     def __init__(self, cfg: GlobalFeedbackConfig) -> None:
@@ -310,25 +341,25 @@ class SimulatedLocalizationFeed:
             xy_scale = 0.007 if self.cfg.loc_xy_scale_override_m is None else float(self.cfg.loc_xy_scale_override_m) * 0.7
             self._bias_xy = xy_scale * np.array([math.cos(ang), math.sin(ang)], dtype=np.float64)
             self._sigma_xy = 0.0035 if self.cfg.loc_xy_scale_override_m is None else float(self.cfg.loc_xy_scale_override_m) * 0.35
-            self._sigma_z = 0.0018
+            self._sigma_z = 0.0018 if xy_scale > 0.0 else 0.0
             self._tau_s = 15.0
             yaw_deg = 0.5 if self.cfg.loc_yaw_bias_deg_override is None else float(self.cfg.loc_yaw_bias_deg_override)
             sign = 1.0 if self._rng.random() >= 0.5 else -1.0
             self._bias_yaw = math.radians(sign * yaw_deg)
-            self._neck_yaw_coupling = math.radians(0.15)
+            self._neck_yaw_coupling = math.radians(0.15) if yaw_deg > 0.0 else 0.0
         elif mode == "superodom_stress":
             self._delay_ticks = 4  # 80 ms @ 50 Hz
-            self._period_ticks = 3  # ~16.7-20 Hz
+            self._period_ticks = 3  # ~16.7 Hz (age reaches 80..120 ms)
             ang = float(self._rng.uniform(0.0, 2.0 * math.pi))
             xy_scale = 0.015 if self.cfg.loc_xy_scale_override_m is None else float(self.cfg.loc_xy_scale_override_m) * 0.75
             self._bias_xy = xy_scale * np.array([math.cos(ang), math.sin(ang)], dtype=np.float64)
             self._sigma_xy = 0.006 if self.cfg.loc_xy_scale_override_m is None else float(self.cfg.loc_xy_scale_override_m) * 0.30
-            self._sigma_z = 0.0035
+            self._sigma_z = 0.0035 if xy_scale > 0.0 else 0.0
             self._tau_s = 12.0
             yaw_deg = 1.0 if self.cfg.loc_yaw_bias_deg_override is None else float(self.cfg.loc_yaw_bias_deg_override)
             sign = 1.0 if self._rng.random() >= 0.5 else -1.0
             self._bias_yaw = math.radians(sign * yaw_deg)
-            self._neck_yaw_coupling = math.radians(0.30)
+            self._neck_yaw_coupling = math.radians(0.30) if yaw_deg > 0.0 else 0.0
         else:  # "none"
             self._delay_ticks = 0
             self._period_ticks = 1
@@ -358,6 +389,7 @@ class SimulatedLocalizationFeed:
                 valid=False,
                 age_ms=float("inf"),
                 seq=0,
+                timestamp_s=float(sim_time_s),
             )
 
         self._tick += 1
@@ -369,8 +401,8 @@ class SimulatedLocalizationFeed:
             scale = math.sqrt(max(0.0, 1.0 - decay * decay))
             self._ou_xy = decay * self._ou_xy + scale * self._sigma_xy * self._rng.standard_normal(2)
             self._ou_z = decay * self._ou_z + scale * self._sigma_z * float(self._rng.standard_normal())
-            self._ou_yaw = decay * self._ou_yaw + scale * math.radians(0.12) * float(self._rng.standard_normal())
-            # Ramp bias smoothly over first 1 s so initial reset stays aligned at W_0
+            ou_yaw_std = math.radians(0.12) if (self._bias_yaw != 0.0 or self._neck_yaw_coupling != 0.0) else 0.0
+            self._ou_yaw = decay * self._ou_yaw + scale * ou_yaw_std * float(self._rng.standard_normal())
             ramp = min(1.0, self._tick / 50.0)
             pos[:2] += ramp * self._bias_xy + self._ou_xy
             pos[2] += self._ou_z
@@ -385,10 +417,17 @@ class SimulatedLocalizationFeed:
             yaw_err += math.radians(3.0)
 
         self._queue.append((float(sim_time_s), pos, float(yaw_err)))
-        if len(self._queue) > self._delay_ticks:
-            t_pkt, p_pkt, y_pkt = self._queue.popleft()
-        else:
-            t_pkt, p_pkt, y_pkt = self._queue[0]
+        # Strict FIFO delay: do NOT publish until `_delay_ticks` ticks have elapsed.
+        if len(self._queue) <= self._delay_ticks:
+            return LocalizationPacket(
+                pos_O=np.zeros(3, dtype=np.float64),
+                yaw_err_rad=0.0,
+                valid=False,
+                age_ms=float("inf"),
+                seq=self._seq,
+                timestamp_s=float(sim_time_s),
+            )
+        t_pkt, p_pkt, y_pkt = self._queue.popleft()
 
         # Deterministic 1.0 s blackout (ticks 90..140, repeating every 300 ticks)
         in_dropout = False
@@ -397,8 +436,9 @@ class SimulatedLocalizationFeed:
             if 90 <= phase < 140:
                 in_dropout = True
 
-        # Decimated publish rate (e.g. 20 Hz for stress profile)
-        publish = (not in_dropout) and (self._tick == 1 or (self._tick - 1) % self._period_ticks == 0)
+        # Decimated publish rate (e.g. ~16.7 Hz for stress profile)
+        sample_idx = self._tick - self._delay_ticks
+        publish = (not in_dropout) and (sample_idx == 1 or (sample_idx - 1) % self._period_ticks == 0)
         if publish:
             self._seq += 1
             self._last_emitted_pos = p_pkt.copy()
@@ -412,6 +452,7 @@ class SimulatedLocalizationFeed:
                 valid=False,
                 age_ms=float("inf"),
                 seq=self._seq,
+                timestamp_s=float(sim_time_s),
             )
 
         age_ms = max(0.0, (float(sim_time_s) - self._last_emitted_time_s) * 1000.0)
@@ -421,11 +462,23 @@ class SimulatedLocalizationFeed:
             valid=not in_dropout,
             age_ms=age_ms,
             seq=self._seq,
+            timestamp_s=self._last_emitted_time_s,
         )
 
 
+def _packet_is_valid_fresh(packet: LocalizationPacket, freshness_ms: float) -> bool:
+    return bool(
+        packet.valid
+        and packet.seq > 0
+        and np.all(np.isfinite(packet.pos_O))
+        and math.isfinite(packet.yaw_err_rad)
+        and math.isfinite(packet.age_ms)
+        and 0.0 <= packet.age_ms <= freshness_ms + 1e-6
+    )
+
+
 class GlobalFeedbackController:
-    """Frozen-T9 global root + wrist closed-loop controller upstream of safety governor."""
+    """Packet-only frozen-T9 global root + wrist closed-loop controller upstream of governor."""
 
     def __init__(
         self,
@@ -442,19 +495,22 @@ class GlobalFeedbackController:
         self.palm_offsets: np.ndarray | None = None
         if palm_offsets is not None:
             self.set_palm_offsets(palm_offsets)
-        self.feed = SimulatedLocalizationFeed(config)
-        self.future_s = np.arange(1, 11, dtype=np.float64)[:, None, None] * DT
-        self.reset(seed=0)
+        self.reset()
 
     def set_palm_offsets(self, offsets: list[tuple[np.ndarray, np.ndarray]]) -> None:
         self.palm_offsets = np.asarray([p for p, _ in offsets], dtype=np.float64).reshape(2, 3)
 
+    @property
+    def fused_pos_xy(self) -> np.ndarray | None:
+        return None if self._fused_pos is None else self._fused_pos[:2].copy()
+
     def reset(self, seed: int = 0) -> None:
+        del seed  # controller is deterministic and packet-driven; RNG belongs to the sensor feed
         self.odom.reset()
-        self.feed.reset(seed=seed)
         self._fused_pos: np.ndarray | None = None
         self._fused_yaw_err: float = 0.0
         self._prev_leg_pos: np.ndarray | None = None
+        self._leg_hist: deque[tuple[float, np.ndarray]] = deque(maxlen=64)
         self._last_loc_seq: int = -1
         self._loc_fresh: bool = False
 
@@ -465,7 +521,6 @@ class GlobalFeedbackController:
         self._cmd_loc_origin_xy: np.ndarray | None = None
 
         # Command state
-        self._is_move: bool = False
         self._is_pure_open: bool = False
         self._is_pure_close: bool = False
         self._active_hands = np.array([True, True], dtype=bool)
@@ -475,7 +530,7 @@ class GlobalFeedbackController:
         # Channel 1 state (root Eq. 2 velocity)
         self._root_vel = np.zeros(2, dtype=np.float64)
 
-        # Channel 2 state (wrist integral correction + world pelvis-lag anchor + delayed nominal history)
+        # Channel 2 state (wrist integral correction + stepping pelvis-lag anchor + delayed nominal history)
         self._base_anchor_xy = np.zeros(2, dtype=np.float64)
         self._wrist_pos_corr = np.zeros((2, 3), dtype=np.float64)
         self._wrist_rot_corr = np.zeros((2, 3), dtype=np.float64)
@@ -492,6 +547,7 @@ class GlobalFeedbackController:
             "loc_dropout_ticks": 0,
             "loc_jump_clamps": 0,
             "anti_windup_ticks": 0,
+            "anti_windup_hand_ticks": 0,
             "max_root_vel_mps": 0.0,
             "max_wrist_corr_mm": 0.0,
             "max_wrist_rot_corr_deg": 0.0,
@@ -502,9 +558,22 @@ class GlobalFeedbackController:
         """Record fused global pose at visual observation exposure so pre-command idle drift is captured."""
         if self._fused_pos is not None:
             self._exposure_loc_xy = self._fused_pos[:2].copy()
-            self._exposure_ref_xy = None if ref_pelvis_xy is None else np.asarray(ref_pelvis_xy, dtype=np.float64).copy()
+            self._exposure_ref_xy = (
+                None if ref_pelvis_xy is None else np.asarray(ref_pelvis_xy, dtype=np.float64).copy()
+            )
 
-    def begin(self, command: dict[str, Any], *, use_exposure_anchor: bool = False) -> None:
+    def set_exposure_anchor(self, loc_xy: np.ndarray | None, ref_xy: np.ndarray | None) -> None:
+        """Explicitly restore an exposure anchor pair (used for bit-exact Web cold replay)."""
+        self._exposure_loc_xy = None if loc_xy is None else np.asarray(loc_xy, dtype=np.float64).copy()
+        self._exposure_ref_xy = None if ref_xy is None else np.asarray(ref_xy, dtype=np.float64).copy()
+
+    def begin(
+        self,
+        command: dict[str, Any],
+        *,
+        use_exposure_anchor: bool = False,
+        preserve_wrist_corr: bool = True,
+    ) -> None:
         """Update command phase metadata at the first active tick of a new DSL command."""
         cmd = command if isinstance(command, dict) else {}
         pure_open = _is_pure_open_command(cmd)
@@ -517,14 +586,21 @@ class GlobalFeedbackController:
 
         self._is_pure_open = pure_open
         self._is_pure_close = pure_close
-        self._is_move = bool(step)
 
         if pure_gaze:
-            # Pure gaze/wait keeps existing hold anchor and corrections intact.
+            return
+
+        if not preserve_wrist_corr:
+            # v6.2 pure-grip smoothing already starts from the governed pose (which has
+            # `_wrist_pos_corr` baked in); clear stored bias to prevent double-application.
+            self._wrist_pos_corr.fill(0.0)
+            self._wrist_rot_corr.fill(0.0)
+            self._base_anchor_xy.fill(0.0)
+            self._stall_ticks.fill(0)
+            self._osc_ema.fill(0.0)
             return
 
         if pure_open or pure_close:
-            # Pure grip change keeps existing anchor; pure_open will gently bleed wrist bias.
             return
 
         hands = cmd.get("hands") or {}
@@ -546,16 +622,17 @@ class GlobalFeedbackController:
                 dtype=bool,
             )
         else:
-            # Whole-body / recover / crouch moves without explicit hands keep both arms tracked.
             self._active_hands = np.array([True, True], dtype=bool)
             self._o_frame_hands = np.array([True, True], dtype=bool)
 
-        # Fresh motion command: reset delayed history & anchor cleanly on first tick
         had_stall = bool(np.any(self._stall_ticks > 0))
         self._ref_history.clear()
         self._stall_ticks.fill(0)
         self._osc_ema.fill(0.0)
         self._base_anchor_xy.fill(0.0)
+        self._prev_palm_est = None
+        self._prev_palm_vel = None
+
         if use_exposure_anchor and self._exposure_loc_xy is not None:
             self._cmd_loc_origin_xy = self._exposure_loc_xy.copy()
             self._cmd_ref_origin_xy = (
@@ -569,21 +646,41 @@ class GlobalFeedbackController:
             self._cmd_ref_origin_xy = None
             self._needs_cmd_anchor = True
 
-        # When starting a walk or retracting after blocked contact, clear stale wrist bias.
         if step or had_stall:
             self._wrist_pos_corr *= 0.25
             self._wrist_rot_corr *= 0.25
+
+    def _leg_pos_at_time(self, timestamp_s: float, fallback: np.ndarray) -> np.ndarray:
+        """Look up historical leg-odometry position closest to `timestamp_s` for delay compensation."""
+        if not self._leg_hist:
+            return fallback
+        best_pos = fallback
+        best_dt = float("inf")
+        for t_h, p_h in self._leg_hist:
+            dt = abs(t_h - timestamp_s)
+            if dt < best_dt:
+                best_dt = dt
+                best_pos = p_h
+        return best_pos
 
     def _update_fusion(
         self,
         q_29: np.ndarray,
         attitude: np.ndarray,
         packet: LocalizationPacket,
+        *,
+        sim_time_s: float,
     ) -> tuple[np.ndarray, float]:
-        """Complementary fusion of 50 Hz leg-FK/IMU increments with SuperOdom packets."""
+        """Delay-compensated 50 Hz complementary fusion of leg-FK/IMU with SuperOdom packets."""
         leg_pos = self.odom.update(q_29, attitude).copy()
+        self._leg_hist.append((float(sim_time_s), leg_pos.copy()))
+
+        fresh = _packet_is_valid_fresh(packet, self.cfg.loc_freshness_ms)
+        was_fresh = self._loc_fresh
+        self._loc_fresh = fresh
+
         if self._fused_pos is None:
-            if packet.valid and np.all(np.isfinite(packet.pos_O)):
+            if fresh:
                 self._fused_pos = packet.pos_O.copy()
                 self._fused_yaw_err = float(packet.yaw_err_rad)
                 self._last_loc_seq = packet.seq
@@ -592,45 +689,40 @@ class GlobalFeedbackController:
                 self._fused_yaw_err = 0.0
             self._prev_leg_pos = leg_pos.copy()
         else:
-            # Propagate high-rate 50 Hz leg-odometry horizontal delta + leg-FK Z height
             assert self._prev_leg_pos is not None
             d_leg_xy = leg_pos[:2] - self._prev_leg_pos[:2]
             self._fused_pos[:2] += d_leg_xy
             self._fused_pos[2] = leg_pos[2]
             self._prev_leg_pos = leg_pos.copy()
 
-        fresh = bool(
-            packet.valid
-            and np.all(np.isfinite(packet.pos_O))
-            and math.isfinite(packet.age_ms)
-            and packet.age_ms <= self.cfg.loc_freshness_ms
-        )
-        was_fresh = self._loc_fresh
-        self._loc_fresh = fresh
-
         if fresh:
             self.stats["loc_fresh_ticks"] += 1
+            is_new_packet = packet.seq != self._last_loc_seq
             if self.cfg.localization_mode == "oracle_sim":
                 self._fused_pos = packet.pos_O.copy()
                 self._fused_yaw_err = 0.0
-            else:
-                # Apply complementary correction on new packets (or smooth catch-up every tick)
-                innov = packet.pos_O - self._fused_pos
+                self._last_loc_seq = packet.seq
+            elif is_new_packet:
+                # Delay-compensate packet to current time using intervening 50 Hz leg-odometry
+                leg_at_pkt = self._leg_pos_at_time(packet.timestamp_s, leg_pos)
+                d_leg_since_pkt = leg_pos[:2] - leg_at_pkt[:2]
+                pred_pos_now = packet.pos_O.copy()
+                pred_pos_now[:2] += d_leg_since_pkt
+
+                innov = pred_pos_now - self._fused_pos
                 innov_xy_mm = float(np.linalg.norm(innov[:2]) * 1000.0)
                 if innov_xy_mm > self.stats["max_loc_innovation_mm"]:
                     self.stats["max_loc_innovation_mm"] = round(innov_xy_mm, 3)
 
-                # A >30 mm single-tick discontinuity while localization was already fresh
-                # cannot be physical motion beyond 50 Hz leg-odometry — it is a SLAM
-                # relocalization frame jump. Re-anchor smoothly to prevent robot lurch.
+                # A >30 mm delay-compensated innovation while already fresh cannot be
+                # real physical displacement — it is a SLAM relocalization frame jump.
                 if was_fresh and innov_xy_mm > 30.0:
                     self.stats["loc_jump_clamps"] += 1
-                    self._fused_pos[:2] = packet.pos_O[:2].copy()
+                    self._fused_pos[:2] = pred_pos_now[:2].copy()
                     if self._cmd_loc_origin_xy is not None:
                         self._cmd_loc_origin_xy = self._cmd_loc_origin_xy + innov[:2]
                     if self._exposure_loc_xy is not None:
                         self._exposure_loc_xy = self._exposure_loc_xy + innov[:2]
-                    self._fused_yaw_err = float(packet.yaw_err_rad)
                 else:
                     alpha = self.cfg.loc_alpha
                     step_xy = alpha * innov[:2]
@@ -639,22 +731,21 @@ class GlobalFeedbackController:
                         step_xy *= self.cfg.loc_max_jump_step_m / step_norm
                         self.stats["loc_jump_clamps"] += 1
                     self._fused_pos[:2] += step_xy
-                    # Gentle vertical fusion (encoder leg-FK Z is already accurate on level ground)
                     self._fused_pos[2] += float(np.clip(0.25 * innov[2], -0.002, 0.002))
 
-                    dyaw = _wrap_angle(float(packet.yaw_err_rad) - self._fused_yaw_err)
-                    dyaw_step = float(
-                        np.clip(
-                            self.cfg.loc_yaw_alpha * dyaw,
-                            -self.cfg.loc_max_yaw_step_rad,
-                            self.cfg.loc_max_yaw_step_rad,
-                        )
+                # Always slew-clamp yaw updates (even on a relocalization jump)
+                dyaw = _wrap_angle(float(packet.yaw_err_rad) - self._fused_yaw_err)
+                dyaw_step = float(
+                    np.clip(
+                        self.cfg.loc_yaw_alpha * dyaw,
+                        -self.cfg.loc_max_yaw_step_rad,
+                        self.cfg.loc_max_yaw_step_rad,
                     )
-                    self._fused_yaw_err = _wrap_angle(self._fused_yaw_err + dyaw_step)
-            self._last_loc_seq = packet.seq
+                )
+                self._fused_yaw_err = _wrap_angle(self._fused_yaw_err + dyaw_step)
+                self._last_loc_seq = packet.seq
         else:
             self.stats["loc_dropout_ticks"] += 1
-            # During blackout, decay yaw_err estimate gently back to pure IMU
             self._fused_yaw_err *= 0.96
 
         return self._fused_pos.copy(), self._fused_yaw_err
@@ -666,27 +757,18 @@ class GlobalFeedbackController:
         attitude: np.ndarray,
         *,
         idle: bool,
-        true_pelvis_pos_O: np.ndarray | None = None,
-        neck_yaw_rad: float = 0.0,
+        loc_packet: LocalizationPacket,
         sim_time_s: float = 0.0,
         q_des_prev: np.ndarray | None = None,
-        loc_packet: LocalizationPacket | None = None,
     ) -> np.ndarray:
-        """Apply global root and/or anti-windup global wrist feedback to a `(W+1, 6, 7)` window."""
+        """Apply global root and/or anti-windup global wrist feedback using only `loc_packet`."""
         self.stats["ticks"] += 1
-        if loc_packet is None:
-            if true_pelvis_pos_O is None:
-                packet = LocalizationPacket(np.zeros(3), 0.0, False, float("inf"), 0)
-            else:
-                packet = self.feed.step(
-                    true_pelvis_pos_O,
-                    neck_yaw_rad=neck_yaw_rad,
-                    sim_time_s=sim_time_s,
-                )
-        else:
-            packet = loc_packet
+        if idle:
+            self._is_pure_close = False
 
-        fused_pos, fused_yaw_err = self._update_fusion(q_29, attitude, packet)
+        fused_pos, fused_yaw_err = self._update_fusion(
+            q_29, attitude, loc_packet, sim_time_s=sim_time_s
+        )
 
         raw = np.asarray(window, dtype=np.float64)
         result = raw.copy()
@@ -698,7 +780,6 @@ class GlobalFeedbackController:
                 self._cmd_loc_origin_xy = fused_pos[:2].copy()
             self._needs_cmd_anchor = False
 
-        # Detect actual planned foot swing in the 200 ms preview (do NOT freeze during wait_s!)
         foot_step_xy = float(np.linalg.norm(raw[-1, 4:, :2] - raw[0, 4:, :2], axis=-1).max())
         is_stepping = bool((not idle) and foot_step_xy > 0.0025)
 
@@ -723,7 +804,6 @@ class GlobalFeedbackController:
                 if v_norm > vmax:
                     v_tgt *= vmax / v_norm
             else:
-                # Graceful fallback on localization dropout: decay root push to zero
                 v_tgt = np.zeros(2, dtype=np.float64)
 
             alpha_v = self.cfg.root_lpf_alpha if is_stepping else self.cfg.root_lpf_alpha_hold
@@ -744,9 +824,7 @@ class GlobalFeedbackController:
             delay_idx = min(self.cfg.wrist_delay_ticks, len(self._ref_history) - 1)
             ref_delayed = self._ref_history[-(delay_idx + 1)] if (not idle and not is_stepping) else raw[0]
 
-            # Proportional world-frame pelvis-lag feedforward for O-frame wrists ONLY while stepping
-            # (when stationary or holding, `_wrist_pos_corr` already tracks exact world palm error,
-            # so smoothly hand off `_base_anchor_xy -> 0` to prevent root+wrist double-counting).
+            # Pelvis-lag feedforward ONLY during stepping; smoothly hand off to `_wrist_pos_corr` at touchdown
             if self._loc_fresh and is_stepping and not self._is_pure_open:
                 tgt_anchor = self.cfg.wrist_base_anchor_gain * e_root_xy
                 an = float(np.linalg.norm(tgt_anchor))
@@ -769,7 +847,6 @@ class GlobalFeedbackController:
                 bid = int(self.wrists[idx])
                 p_off = self.palm_offsets[idx]
                 palm_in_pelvis = self.odom.fk.xpos[bid] + self.odom.fk.xmat[bid].reshape(3, 3) @ p_off
-                # Apply fused yaw uncertainty to the pelvis->palm lever arm (realistic SuperOdom yaw cost)
                 palm_xy_rot = R_yaw_err @ palm_in_pelvis[:2]
                 est_palms_rel[idx, :2] = loc_delta_xy + palm_xy_rot
                 est_palms_rel[idx, 2] = fused_pos[2] + palm_in_pelvis[2]
@@ -799,22 +876,22 @@ class GlobalFeedbackController:
                 arm_qerr[1] = float(np.linalg.norm(dq_arm[RIGHT_ARM_SLICE]))
 
             if self._is_pure_open:
-                # Release bleed: smoothly relax wrist correction so fingers open without springback
                 for idx in (0, 1):
                     self._wrist_pos_corr[idx] = _bleed_norm(self._wrist_pos_corr[idx], 0.0, 0.0006)
                     self._wrist_rot_corr[idx] = _bleed_norm(self._wrist_rot_corr[idx], 0.0, 0.0025)
             elif not self._loc_fresh:
-                # Blackout fallback: freeze integration & gently bleed toward local tracking
                 for idx in (0, 1):
                     self._wrist_pos_corr[idx] = _bleed_norm(self._wrist_pos_corr[idx], 0.0, 0.0003)
                     self._wrist_rot_corr[idx] = _bleed_norm(self._wrist_rot_corr[idx], 0.0, 0.0015)
             elif is_stepping or self._is_pure_close:
-                # Freeze wrist bias during walking or pure finger-closing grasp
                 pass
             else:
-                # Active reach OR stationary/idle hold: update closed-loop palm correction
+                aw_any_this_tick = False
                 for idx in (0, 1):
                     if not self._active_hands[idx]:
+                        # Smoothly retire stale corrections on inactive/home hands
+                        self._wrist_pos_corr[idx] = _bleed_norm(self._wrist_pos_corr[idx], 0.0, 0.0010)
+                        self._wrist_rot_corr[idx] = _bleed_norm(self._wrist_rot_corr[idx], 0.0, 0.0030)
                         continue
                     b = 2 + idx
                     p_off = self.palm_offsets[idx]
@@ -826,8 +903,6 @@ class GlobalFeedbackController:
                     err_pos = ref_palm_rel - est_palms_rel[idx]
                     err_norm = float(np.linalg.norm(err_pos))
 
-                    # Check contact/obstacle stall anti-windup (pure proprioceptive arm PD residual!)
-                    # Never trigger on low palm_speed alone during a free-air static hold.
                     corr_norm = float(np.linalg.norm(self._wrist_pos_corr[idx]))
                     palm_speed = float(np.linalg.norm(palm_vel[idx]))
                     pushing_same_dir = (
@@ -853,8 +928,8 @@ class GlobalFeedbackController:
                         self._stall_ticks[idx] = max(0, int(self._stall_ticks[idx]) - 1)
 
                     if self.cfg.anti_windup_enabled and self._stall_ticks[idx] >= 3:
-                        self.stats["anti_windup_ticks"] += 1
-                        # Halt windup and bleed back toward safe equilibrium below obstacle push
+                        aw_any_this_tick = True
+                        self.stats["anti_windup_hand_ticks"] += 1
                         safe_cap = max(0.0, corr_norm - self.cfg.anti_windup_bleed_m)
                         self._wrist_pos_corr[idx] = _bleed_norm(
                             self._wrist_pos_corr[idx], safe_cap, self.cfg.anti_windup_bleed_m
@@ -865,11 +940,9 @@ class GlobalFeedbackController:
                         self._base_anchor_xy = _bleed_norm(self._base_anchor_xy, 0.0, 0.003)
                         continue
 
-                    # Oscillation taper
                     u_osc = float(np.clip((0.18 - self._osc_ema[idx]) / 0.10, 0.0, 1.0))
                     g_osc = u_osc * u_osc * (3.0 - 2.0 * u_osc)
 
-                    # Distinguish active arm motion vs quiet hold
                     hand_ref_speed = float(np.linalg.norm(raw[-1, b, :3] - raw[0, b, :3])) / (len(raw) * DT)
                     holding = idle or hand_ref_speed < 0.02
                     gain_p = self.cfg.wrist_gain_hold if holding else self.cfg.wrist_gain_move
@@ -892,7 +965,6 @@ class GlobalFeedbackController:
                         cand_p *= lim_p / cp_norm
                     self._wrist_pos_corr[idx] = cand_p
 
-                    # Orientation integral correction (applied around palm center)
                     q_err = quat_mul(ref_delayed[b, 3:], quat_conj(est_wrist_quats[idx]))
                     rv = _quat_to_rotvec(q_err)
                     rn = float(np.linalg.norm(rv))
@@ -910,8 +982,10 @@ class GlobalFeedbackController:
                     if cr_norm > lim_r:
                         cand_r *= lim_r / cr_norm
                     self._wrist_rot_corr[idx] = cand_r
+                if aw_any_this_tick:
+                    self.stats["anti_windup_ticks"] += 1
 
-            # Apply bounded wrist correction + O-frame pelvis-lag anchor around palm center
+            # Apply bounded wrist correction + stepping O-frame pelvis-lag anchor around palm center
             for idx in (0, 1):
                 b = 2 + idx
                 if np.any(self._wrist_rot_corr[idx]):
@@ -933,6 +1007,17 @@ class GlobalFeedbackController:
                 self.stats["max_wrist_rot_corr_deg"] = round(w_deg, 3)
 
         return result.astype(np.float32)
+
+
+def build_localization_feed(
+    config: GlobalFeedbackConfig | dict[str, Any] | None,
+) -> SimulatedLocalizationFeed | None:
+    if config is None:
+        return None
+    cfg = config if isinstance(config, GlobalFeedbackConfig) else GlobalFeedbackConfig.from_dict(config)
+    if cfg.localization_mode == "none" or (not cfg.enable_root_feedback and not cfg.enable_wrist_feedback):
+        return None
+    return SimulatedLocalizationFeed(cfg)
 
 
 def build_global_feedback(

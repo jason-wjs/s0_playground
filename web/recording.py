@@ -131,6 +131,19 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
     if recorded.ndim != 2 or not np.isfinite(recorded).all() or idle.shape != recorded.shape[:1]:
         raise ValueError("Invalid recorded trajectory")
     commands = [json.loads(line) for line in (folder / "commands.jsonl").read_text().splitlines()]
+    rec_adapter_manifest = manifest.get("adapter_manifest")
+    replay_adapter = None
+    if isinstance(rec_adapter_manifest, dict) and rec_adapter_manifest.get("global_feedback") is not None:
+        from s0_bridge.runtime.route_a_adapter import RouteAAdapterConfig
+
+        replay_adapter = RouteAAdapterConfig(
+            adapter_id=str(rec_adapter_manifest.get("adapter_id", "g1plus_b2_s0_adapter_v1")),
+            release_mode_variant=str(rec_adapter_manifest.get("release_mode_variant", manifest.get("release_mode_variant") or "v6.2")),
+            reference_mode=str(rec_adapter_manifest.get("reference_mode", manifest.get("reference_mode", "baseline"))),
+            g1_plus_flow=rec_adapter_manifest.get("g1_plus_flow", manifest.get("g1_plus_flow")),
+            policy_yaml=str(policy_yaml or manifest["tracker_yaml"]),
+            global_feedback=rec_adapter_manifest.get("global_feedback"),
+        )
     with WebSimSession(
         robot=manifest["robot"],
         hand_id=manifest["hand"],
@@ -148,6 +161,7 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
         release_mode_variant=manifest.get("release_mode_variant"),
         reference_mode=manifest.get("reference_mode", "baseline"),
         g1_plus_flow=manifest.get("g1_plus_flow"),
+        b2_s0_adapter=replay_adapter,
         gaze_capability=(
             "full" if manifest.get("neck_mode") in ("sweep", "step") and not manifest.get("neck_locked")
             else manifest.get("gaze_capability", "full")
@@ -175,9 +189,9 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
             if manifest.get("manifest_format") == "v7_adapter_provenance" and manifest.get("tracker_yaml") is None:
                 raise ValueError("V7 provenance manifest is missing tracker_yaml")
             if s.adapter_manifest is not None or manifest.get("adapter_manifest") is not None:
-                from s0_bridge.runtime.b2_s0_adapter import verify_adapter_manifest
+                from s0_bridge.runtime.route_a_adapter import verify_route_a_manifest
 
-                verify_adapter_manifest(manifest.get("adapter_manifest"), s.adapter_manifest)
+                verify_route_a_manifest(manifest.get("adapter_manifest"), s.adapter_manifest)
         if recorded.shape[1] != s.model.nq:
             raise ValueError("Recorded trajectory does not match the plant")
         first_step, initial = s._seq, s.snapshot
@@ -229,6 +243,11 @@ def replay_episode_headless(episode_dir, *, policy_yaml=None):
                     judge = se2_from_pelvis(exposure["sparse5_meas_pos"][0], exposure["sparse5_meas_quat"][0])
                     if entry.get("judge_frame") != [judge.origin_w.tolist(), judge.yaw_w]:
                         raise ValueError("Physical scoring frame mismatch at exposure")
+                    if s.global_fb is not None and "exposure_sim_step" in entry:
+                        exp_anchor = s._gfb_tick_anchors.get(tick)
+                        if exp_anchor is not None:
+                            s.global_fb.set_exposure_anchor(*exp_anchor)
+                            s._replay_has_exposure_anchor = True
                 max_steps = int(steps_executed) if entry["status"] == "cancelled" else None
                 result = s._call(
                     partial(

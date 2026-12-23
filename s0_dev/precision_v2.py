@@ -245,17 +245,8 @@ def _arrival(target, actual, active):
     }
 
 
-def _target(session, command):
-    """Resolve explicit DSL goals independently in TRUE world frame. Freeze implicit endpoints at issue."""
-    frame_ctrl, traj, _ = session._compile(command)
-    if session.feedback_mode == "b2":
-        frame = session._judge_frame()
-        session._anchor_judge(frame_ctrl, frame)
-        end_pose = session.judge_reference(np.column_stack((traj.sparse5_pos_W[-1], traj.sparse5_quat_W[-1])))
-        pose = session._palms(end_pose)
-    else:
-        frame = frame_ctrl
-        pose = session._palms(np.column_stack((traj.sparse5_pos_W[-1], traj.sparse5_quat_W[-1])))
+def _target_in_frame(session, command, frame, end_pose):
+    pose = session._palms(end_pose)
     move = command.get("base_move", {})
     xy = move.get("target_xy", [0, 0])
     yaw = frame.yaw_w + math.radians(move.get("turn_deg", 0))
@@ -271,7 +262,26 @@ def _target(session, command):
             if ref is pelvis:
                 pose[i, 2] += pose[0, 2]
             pose[i, 3:] = ref.O_to_world_quat(resolve_palm_orientation(wp["orientation"], side))
-    return frame, pose
+    return pose
+
+
+def _target(session, command):
+    """Resolve explicit DSL goals independently in TRUE world frame. Freeze implicit endpoints at issue."""
+    frame_ctrl, traj, _ = session._compile(command)
+    raw_end = np.column_stack((traj.sparse5_pos_W[-1], traj.sparse5_quat_W[-1]))
+    if session.feedback_mode == "b2":
+        frame = session._judge_frame()
+        session._anchor_judge(frame_ctrl, frame)
+        end_pose = session.judge_reference(raw_end)
+        return frame, _target_in_frame(session, command, frame, end_pose)
+    return frame_ctrl, _target_in_frame(session, command, frame_ctrl, raw_end)
+
+
+def _control_target(session, command):
+    """Permitted B2 control-frame target (never uses physical `_judge_frame()`)."""
+    frame_ctrl, traj, _ = session._compile(command)
+    raw_end = np.column_stack((traj.sparse5_pos_W[-1], traj.sparse5_quat_W[-1]))
+    return frame_ctrl, _target_in_frame(session, command, frame_ctrl, raw_end)
 
 
 def _completion(command, target, frame):
@@ -522,6 +532,7 @@ def _trial(session, case, probe, row):
     probe.phase = "resume" if case.setup else "approach"
     cmd = case.command
     frame, target = _target(session, cmd)
+    _, ctrl_target = _control_target(session, cmd) if session.feedback_mode == "b2" else (frame, target)
     row["frame_O"] = [frame.origin_w.tolist(), frame.yaw_w]
     row["target_O"] = _pose_O(frame, target)
     if case.interrupt_ticks:
@@ -533,8 +544,8 @@ def _trial(session, case, probe, row):
             idle_pelvis_drift_mm=session.idle_pelvis_drift_m * 1000,
             idle_grip_drop=session.idle_grip_drop,
         )
-        comp_frame = session._judge_frame() if session.feedback_mode == "b2" else session._start().obs_frame
-        cmd = _completion(cmd, target, comp_frame)
+        # Replan strictly in the permitted B2 control frame (zero simulator truth leakage)
+        cmd = _completion(cmd, ctrl_target, session._start().obs_frame)
         probe.phase = "resume"
 
     start = len(session.frames)
@@ -544,8 +555,7 @@ def _trial(session, case, probe, row):
             _execute(session, {k: v for k, v in cmd.items() if k != "base_move"})
             mid = len(session.frames)
             segments.append((0, mid - start))
-            comp_frame = session._judge_frame() if session.feedback_mode == "b2" else session._start().obs_frame
-            cmd = _completion(cmd, target, comp_frame)
+            cmd = _completion(cmd, ctrl_target, session._start().obs_frame)
             _execute(session, cmd)
             segments.append((mid - start, len(session.frames) - start))
         else:
@@ -919,6 +929,7 @@ def run_precision(
         **results[0][2],
         "schema": "s0.precision_mini.v2",
         "reference_mode": reference,
+        "adapter_manifest": adapter.manifest_metadata(policy_yaml_override=path) if adapter is not None else None,
         "split": split,
         "manifest_sha256": manifest_sha256(manifest),
         "suite_sha256": manifest_sha256([c for c in cases if c.family in selected]),

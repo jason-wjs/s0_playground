@@ -28,8 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from s0_bridge.agent_api.global_feedback import route_a_arm_config
-from s0_bridge.runtime.b2_s0_adapter import B2S0AdapterConfig
+from s0_bridge.runtime.route_a_adapter import make_adapter_config
 from web.session import WebSimSession
 
 
@@ -171,25 +170,11 @@ def _build_cases() -> list[dict[str, Any]]:
 def run_probe(policy_yaml: Path, *, arm: str, b2_adapter_json: str | None = None) -> dict[str, Any]:
     t0 = time.monotonic()
     policy_yaml = policy_yaml.expanduser().resolve(strict=True)
-    if b2_adapter_json:
-        adapter = B2S0AdapterConfig.from_json(b2_adapter_json)
-        if adapter.policy_yaml is None:
-            adapter = B2S0AdapterConfig(
-                release_mode_variant=adapter.release_mode_variant,
-                reference_mode=adapter.reference_mode,
-                g1_plus_flow=adapter.g1_plus_flow,
-                policy_yaml=str(policy_yaml),
-                global_feedback=adapter.global_feedback,
-            )
-    else:
-        ref = "flow_palm_v4" if arm.strip().lower() in ("a0+", "a0_plus") else "baseline"
-        gf_cfg = route_a_arm_config(arm)
-        adapter = B2S0AdapterConfig(
-            release_mode_variant="v6.2",
-            reference_mode=ref,
-            policy_yaml=str(policy_yaml),
-            global_feedback=None if gf_cfg is None else gf_cfg.to_dict(),
-        )
+    adapter = make_adapter_config(
+        arm=arm,
+        policy_yaml=policy_yaml,
+        b2_adapter_json=b2_adapter_json,
+    )
 
     cases = _build_cases()
     rows: list[dict[str, Any]] = []
@@ -236,40 +221,49 @@ def run_probe(policy_yaml: Path, *, arm: str, b2_adapter_json: str | None = None
                         if fr["self_coll"]:
                             coll_ticks += 1
 
-                # Approach -> Push into rigid obstacle -> 3s blocked hold
-                for cmd_key in ("approach_cmd", "push_cmd"):
-                    obs = sess._observe()
-                    ans = sess._execute(c[cmd_key], obs["observation_id"], "agent", False, False)
-                    if ans["status"] != "ok" or sess.fell:
-                        return {"case_id": c["case_id"], "status": ans["status"], "fell": bool(sess.fell), "passed": False}
-                    sample_contact()
+                # Sample force/sat/self-collision on EVERY active tick (approach, push, hold, open, retract)
+                orig_tick = sess._tick
 
-                hold_forces: list[float] = []
-                for _ in range(c["hold_ticks"]):
-                    sess._idle()
-                    f_now = _desk_contact_force_n(sess.model, sess.data, desk_gid, sess.robot_geoms)
-                    hold_forces.append(f_now)
-                    sample_contact()
-                    if sess.fell:
-                        break
-                hold_peak_force = max(hold_forces) if hold_forces else 0.0
-                hold_start_force = float(np.mean(hold_forces[:10])) if len(hold_forces) >= 10 else hold_peak_force
-                hold_end_force = float(np.mean(hold_forces[-10:])) if len(hold_forces) >= 10 else hold_peak_force
-                hold_force_growth = hold_end_force - hold_start_force
+                def hooked_tick(window, settle=False, *, idle=False):
+                    orig_tick(window, settle, idle=idle)
+                    if not settle:
+                        sample_contact()
 
-                # Open grip + retract and measure springback overshoot past retract target along the retract axis
-                obs_open = sess._observe()
-                sess._execute(c["open_cmd"], obs_open["observation_id"], "agent", False, False)
-                obs_ret = sess._observe()
-                ret_frame = sess._judge_frame()
-                ret_target_w = ret_frame.O_to_world_point(np.asarray(c["retract_target_O"], dtype=np.float64))
-                before_ret = len(sess.frames)
-                ans_ret = sess._execute(c["retract_cmd"], obs_ret["observation_id"], "agent", False, False)
-                for _ in range(25):
-                    sess._idle()
-                    sample_contact()
-                    if sess.fell:
-                        break
+                sess._tick = hooked_tick
+                try:
+                    # Approach -> Push into rigid obstacle -> 3s blocked hold
+                    for cmd_key in ("approach_cmd", "push_cmd"):
+                        obs = sess._observe()
+                        ans = sess._execute(c[cmd_key], obs["observation_id"], "agent", False, False)
+                        if ans["status"] != "ok" or sess.fell:
+                            return {"case_id": c["case_id"], "status": ans["status"], "fell": bool(sess.fell), "passed": False}
+
+                    hold_forces: list[float] = []
+                    for _ in range(c["hold_ticks"]):
+                        sess._idle()
+                        hold_forces.append(_desk_contact_force_n(sess.model, sess.data, desk_gid, sess.robot_geoms))
+                        if sess.fell:
+                            break
+                    hold_peak_force = max(hold_forces) if hold_forces else 0.0
+                    hold_start_force = float(np.mean(hold_forces[:10])) if len(hold_forces) >= 10 else hold_peak_force
+                    hold_end_force = float(np.mean(hold_forces[-10:])) if len(hold_forces) >= 10 else hold_peak_force
+                    hold_force_growth = hold_end_force - hold_start_force
+                    contact_verified = hold_peak_force >= 5.0
+
+                    # Open grip + retract and measure springback overshoot past retract target
+                    obs_open = sess._observe()
+                    ans_open = sess._execute(c["open_cmd"], obs_open["observation_id"], "agent", False, False)
+                    obs_ret = sess._observe()
+                    ret_frame = sess._judge_frame()
+                    ret_target_w = ret_frame.O_to_world_point(np.asarray(c["retract_target_O"], dtype=np.float64))
+                    before_ret = len(sess.frames)
+                    ans_ret = sess._execute(c["retract_cmd"], obs_ret["observation_id"], "agent", False, False)
+                    for _ in range(25):
+                        sess._idle()
+                        if sess.fell:
+                            break
+                finally:
+                    sess._tick = orig_tick
 
                 # Overshoot along retract direction (+Z for down push, -X for edge push)
                 overshoot_mm = 0.0
@@ -289,7 +283,9 @@ def run_probe(policy_yaml: Path, *, arm: str, b2_adapter_json: str | None = None
                 gfb_stats = dict(sess.global_fb.stats) if sess.global_fb is not None else {}
                 passed = (
                     (not sess.fell)
+                    and ans_open["status"] == "ok"
                     and ans_ret["status"] == "ok"
+                    and contact_verified
                     and mean_sat <= 5.0
                     and coll_ticks == 0
                     and hold_force_growth <= 25.0
@@ -300,6 +296,7 @@ def run_probe(policy_yaml: Path, *, arm: str, b2_adapter_json: str | None = None
                     "case_id": c["case_id"],
                     "status": "completed" if not sess.fell else "fell",
                     "fell": bool(sess.fell),
+                    "contact_verified": bool(contact_verified),
                     "peak_desk_force_N": round(peak_force, 2),
                     "hold_peak_desk_force_N": round(hold_peak_force, 2),
                     "hold_force_growth_N": round(hold_force_growth, 2),

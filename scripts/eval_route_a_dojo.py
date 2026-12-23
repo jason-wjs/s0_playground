@@ -31,28 +31,54 @@ for p in (V7_HOOK, ROOT, HRD_SRC, HRD_REPO, HRD_H15):
 
 
 def _make_adapter(arm: str, policy_yaml: Path, adapter_json: str | None = None):
-    from s0_bridge.agent_api.global_feedback import route_a_arm_config
-    from s0_bridge.runtime.b2_s0_adapter import B2S0AdapterConfig
+    from s0_bridge.runtime.route_a_adapter import make_adapter_config
 
-    if adapter_json:
-        cfg = B2S0AdapterConfig.from_json(adapter_json)
-        if cfg.policy_yaml is None:
-            cfg = B2S0AdapterConfig(
-                release_mode_variant=cfg.release_mode_variant,
-                reference_mode=cfg.reference_mode,
-                g1_plus_flow=cfg.g1_plus_flow,
-                policy_yaml=str(policy_yaml),
-                global_feedback=cfg.global_feedback,
-            )
-        return cfg
-    ref = "flow_palm_v4" if arm.strip().lower() in ("a0+", "a0_plus") else "baseline"
-    gf_cfg = route_a_arm_config(arm)
-    return B2S0AdapterConfig(
-        release_mode_variant="v6.2",
-        reference_mode=ref,
-        policy_yaml=str(policy_yaml),
-        global_feedback=None if gf_cfg is None else gf_cfg.to_dict(),
-    )
+    return make_adapter_config(arm=arm, policy_yaml=policy_yaml, b2_adapter_json=adapter_json)
+
+
+def _verify_route_a_sidecars(live_dir: Path, replay_dir: Path, expected_meta: dict) -> dict:
+    """Adapter-aware sidecar verifier supporting A0, A0+ (flow_palm_v4), and Route A arms."""
+    from s0_bridge.runtime.route_a_adapter import verify_route_a_manifest
+
+    errors: list[str] = []
+    manifest_ok = False
+    digest_exact = False
+    lm_path = live_dir / "adapter_manifest.json"
+    rm_path = replay_dir / "adapter_manifest.json"
+    ld_path = live_dir / "adapter_trajectory_digest.json"
+    rd_path = replay_dir / "adapter_trajectory_digest.json"
+    if not lm_path.is_file():
+        errors.append("missing live adapter_manifest.json")
+    else:
+        lm = json.loads(lm_path.read_text(encoding="utf-8"))
+        try:
+            verify_route_a_manifest(lm, expected_meta)
+            manifest_ok = True
+        except Exception as exc:
+            errors.append(f"live manifest mismatch: {exc}")
+    if rm_path.is_file():
+        rm = json.loads(rm_path.read_text(encoding="utf-8"))
+        try:
+            verify_route_a_manifest(rm, expected_meta)
+        except Exception as exc:
+            errors.append(f"replay manifest mismatch: {exc}")
+    else:
+        errors.append("missing replay adapter_manifest.json")
+    if ld_path.is_file() and rd_path.is_file():
+        ld = json.loads(ld_path.read_text(encoding="utf-8"))
+        rd = json.loads(rd_path.read_text(encoding="utf-8"))
+        keys = ("adapter_id", "s0_fingerprint", "stepped_ticks", "trajectory_qpos_sha256", "trajectory_qvel_sha256", "final_qpos_sha256", "final_qvel_sha256")
+        if all(ld.get(k) == rd.get(k) for k in keys) and ld.get("s0_fingerprint") == expected_meta["s0_fingerprint"]:
+            digest_exact = True
+        else:
+            errors.append("trajectory digest mismatch between live and replay")
+    else:
+        errors.append("missing trajectory digest sidecar")
+    return {
+        "adapter_manifest_verified": manifest_ok and not errors,
+        "adapter_digest_exact": digest_exact,
+        "sidecar_errors": errors,
+    }
 
 
 def main(argv=None) -> int:
@@ -100,7 +126,9 @@ def main(argv=None) -> int:
     _, pack_sha = h15.load_pack_dict(args.pack_dir)
 
     out_dir = args.out.expanduser().resolve()
-    if args.force and out_dir.exists():
+    if out_dir.exists() and any(out_dir.iterdir()):
+        if not args.force:
+            raise SystemExit(f"Refusing to run into non-empty output directory without --force: {out_dir}")
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -161,10 +189,7 @@ def main(argv=None) -> int:
             })
             continue
         r = json.loads((tdir / "row.json").read_text(encoding="utf-8"))
-        sidecar = h15._verify_sidecars(
-            tdir, tdir / "replay",
-            ad_meta["s0_fingerprint"], ad_meta["policy_onnx_sha256"], ad_meta["policy_yaml_sha256"],
-        )
+        sidecar = _verify_route_a_sidecars(tdir, tdir / "replay", ad_meta)
         raw_turns = dojo_runner._turns(tdir)
         rmeta = json.loads((tdir / "runtime_audit.json").read_text(encoding="utf-8")) if (tdir / "runtime_audit.json").is_file() else None
         b2_aud = audit_b2_turns(raw_turns, runtime_meta=rmeta, require_runtime_meta=True)
@@ -217,9 +242,12 @@ def main(argv=None) -> int:
         "wall_s": round(time.monotonic() - t0, 2),
         "rows": rows,
     }
+    summary["infra_error"] = bool(infra_err is not None or any(r.get("infra_error") for r in rows))
+    if infra_err is not None:
+        summary["runner_exception"] = infra_err
     (out_dir / "route_a_dojo_summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
     print(json.dumps({k: v for k, v in summary.items() if k not in ("rows", "adapter_manifest")}, indent=2), flush=True)
-    return 0
+    return 1 if summary["infra_error"] else 0
 
 
 if __name__ == "__main__":

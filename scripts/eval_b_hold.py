@@ -350,34 +350,14 @@ def run_b_hold(policy_yaml, *, robot="unitree_g1", mode="fast", online_com_guard
     conditions = CONDITIONS if mode == "full" else ("dex3_1",)
     adapter_cfg = None
     if b2_adapter_json or route_a_arm or strict_b2 or reference_mode != "baseline":
-        from s0_bridge.agent_api.global_feedback import route_a_arm_config
-        from s0_bridge.runtime.b2_s0_adapter import B2S0AdapterConfig
+        from s0_bridge.runtime.route_a_adapter import make_adapter_config
 
-        if b2_adapter_json:
-            adapter_cfg = B2S0AdapterConfig.from_json(b2_adapter_json)
-            if adapter_cfg.policy_yaml is None:
-                adapter_cfg = B2S0AdapterConfig(
-                    release_mode_variant=adapter_cfg.release_mode_variant,
-                    reference_mode=adapter_cfg.reference_mode,
-                    g1_plus_flow=adapter_cfg.g1_plus_flow,
-                    policy_yaml=str(policy_yaml),
-                    global_feedback=adapter_cfg.global_feedback,
-                )
-        else:
-            ref = reference_mode
-            gf = None
-            if route_a_arm:
-                if route_a_arm.strip().lower() in ("a0+", "a0_plus"):
-                    ref = "flow_palm_v4"
-                else:
-                    gf_cfg = route_a_arm_config(route_a_arm)
-                    gf = None if gf_cfg is None else gf_cfg.to_dict()
-            adapter_cfg = B2S0AdapterConfig(
-                release_mode_variant="v6.2",
-                reference_mode=ref,
-                policy_yaml=str(policy_yaml),
-                global_feedback=gf,
-            )
+        adapter_cfg = make_adapter_config(
+            arm=route_a_arm,
+            policy_yaml=policy_yaml,
+            reference_mode=reference_mode,
+            b2_adapter_json=b2_adapter_json,
+        )
     report = {
         "suite": "B-Hold",
         "feedback_mode": feedback_mode,
@@ -430,8 +410,8 @@ def run_b_hold(policy_yaml, *, robot="unitree_g1", mode="fast", online_com_guard
                     neck_rotation_only=True,
                 )
         with WebSimSession(**sess_kwargs) as session:
-            if adapter_cfg is not None and hand == "none" and adapter_cfg.global_feedback is not None:
-                from s0_bridge.agent_api.global_feedback import build_global_feedback
+            if adapter_cfg is not None and hand == "none" and getattr(adapter_cfg, "global_feedback", None) is not None:
+                from s0_bridge.agent_api.global_feedback import build_global_feedback, build_localization_feed
 
                 session.global_fb = build_global_feedback(
                     session.model,
@@ -440,6 +420,7 @@ def run_b_hold(policy_yaml, *, robot="unitree_g1", mode="fast", online_com_guard
                     config=adapter_cfg.global_feedback,
                     palm_offsets=session._offsets,
                 )
+                session.loc_feed = build_localization_feed(adapter_cfg.global_feedback)
             if adapter_cfg is not None and hand == "none" and adapter_cfg.reference_mode != "baseline":
                 from s0_bridge.runtime.b2_s0_adapter import build_g1_plus_preview
 

@@ -38,34 +38,14 @@ def main(argv=None):
     families = [f.strip() for group in args.families for f in group.split(",")] if args.families else None
     extra: dict = {}
     if args.b2_adapter_json or args.route_a_arm or args.strict_b2:
-        from s0_bridge.agent_api.global_feedback import route_a_arm_config
-        from s0_bridge.runtime.b2_s0_adapter import B2S0AdapterConfig
+        from s0_bridge.runtime.route_a_adapter import make_adapter_config
 
-        if args.b2_adapter_json:
-            adapter = B2S0AdapterConfig.from_json(args.b2_adapter_json)
-            if adapter.policy_yaml is None:
-                adapter = B2S0AdapterConfig(
-                    release_mode_variant=adapter.release_mode_variant,
-                    reference_mode=adapter.reference_mode,
-                    g1_plus_flow=adapter.g1_plus_flow,
-                    policy_yaml=str(args.policy.expanduser().resolve()),
-                    global_feedback=adapter.global_feedback,
-                )
-        else:
-            ref_mode = args.reference
-            gf = None
-            if args.route_a_arm:
-                if args.route_a_arm.strip().lower() in ("a0+", "a0_plus"):
-                    ref_mode = "flow_palm_v4"
-                else:
-                    gf_cfg = route_a_arm_config(args.route_a_arm)
-                    gf = None if gf_cfg is None else gf_cfg.to_dict()
-            adapter = B2S0AdapterConfig(
-                release_mode_variant="v6.2",
-                reference_mode=ref_mode,
-                policy_yaml=str(args.policy.expanduser().resolve()),
-                global_feedback=gf,
-            )
+        adapter = make_adapter_config(
+            arm=args.route_a_arm,
+            policy_yaml=args.policy,
+            reference_mode=args.reference,
+            b2_adapter_json=args.b2_adapter_json,
+        )
         extra["b2_s0_adapter"] = adapter
         extra["strict_b2_contract"] = True
         extra["governor_drift_feedback"] = False

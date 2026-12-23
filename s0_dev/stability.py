@@ -118,9 +118,9 @@ class _Recorder:
         self.vel.append(data.qvel[self.dofs])
         self.sat.append(np.abs(data.ctrl[self.motors]) >= self.threshold)
 
-    def step(self, data, target, grip):
+    def step(self, data, target, grip, *, odometry=None):
         self.actions.append(target.copy())
-        result = self._control(data, target, grip, on_substep=self._substep)
+        result = self._control(data, target, grip, odometry=odometry, on_substep=self._substep)
         # Force-weighted tangential velocity at the actual support points, including toe roll.
         m = self.s.model
         force = np.empty(6)
@@ -328,16 +328,22 @@ def _episode(s, case, traces, fixed):
         raw = np.asarray([np.column_stack((f["sparse5_ref_pos"], f["sparse5_ref_quat"])) for f in s.frames])
         # Reconcile rebased flow_palm governor outputs back into the command/world
         # frame before comparing against simulator-world raw/measured positions.
-        governed = windows[rec.warmup:, 0, :, :3].copy()
+        governed_full = windows[rec.warmup:, 0, :, :].copy()
         if np.any(shifts):
-            governed[:, :, :2] -= shifts[rec.warmup:, None, :]
+            governed_full[:, :, :2] -= shifts[rec.warmup:, None, :]
+        if s.feedback_mode == "b2":
+            governed = np.asarray([s.judge_reference(g)[:, :3] for g in governed_full])
+            raw_world = np.asarray([s.judge_reference(r)[:, :3] for r in raw])
+        else:
+            governed = governed_full[:, :, :3]
+            raw_world = raw[:, :, :3]
         if replay is None:
             row["reference_sha256"] = _reference_sha256(windows, raw, meta, shifts)
         collisions = np.array([f["self_coll"] for f in s.frames])
         row["collision_ms"] = 1000*longest(collisions[:, None])/HZ
         row["collision_pct"] = float(100*collisions.mean())
         row["slip_mm"] = slip_mm(np.asarray(rec.slip))
-        row["governor_delta_mm"] = 1000*float(np.linalg.norm(governed-raw[:, :, :3], axis=-1).max())
+        row["governor_delta_mm"] = 1000*float(np.linalg.norm(governed-raw_world, axis=-1).max())
         row["tracking_rms_mm"] = 1000*float(np.mean(np.sum((measured-governed)**2, axis=-1))**.5)
         row["wrist_peak_mm"] = 1000*float(np.linalg.norm((measured-governed)[:, 2:4], axis=-1).max())
         if len(s.frames) >= 4:
@@ -359,7 +365,20 @@ def _episode(s, case, traces, fixed):
 
 def _start(options):
     global _worker
-    _worker = _session(options)
+    opts = dict(options)
+    gfb_cfg = opts.pop("global_feedback_config", None)
+    _worker = _session(opts)
+    if gfb_cfg is not None:
+        from s0_bridge.agent_api.global_feedback import build_global_feedback, build_localization_feed
+
+        _worker.global_fb = build_global_feedback(
+            _worker.model,
+            _worker.bids,
+            _worker.body.q,
+            config=gfb_cfg,
+            palm_offsets=_worker._offsets,
+        )
+        _worker.loc_feed = build_localization_feed(gfb_cfg)
     atexit.register(_worker.close)
 
 
@@ -384,6 +403,7 @@ SOURCE_PATTERNS = (
     "s0_data/agent_synth/online.py", "s0_data/agent_synth/core/*.py", "web/session.py",
     "web/composer.py", "s0_bridge/agent_api/governor.py", "s0_bridge/agent_api/motion_preview.py",
     "s0_bridge/agent_api/global_feedback.py", "s0_bridge/runtime/b2_s0_adapter.py",
+    "s0_bridge/runtime/route_a_adapter.py",
     "s0_bridge/runtime/sparse5_policy.py", "s0_bridge/runtime/math_utils.py",
     "s0_data/agent_synth/dsl.py", "s0_assets/unitree_g1/motion_prior.json",
     "s0_assets/hands.py", "s0_assets/registry.py", "web/hand_adapter.py",
@@ -434,43 +454,27 @@ def main():
     policy_path = args.policy.resolve(strict=True)
     adapter_cfg = None
     if args.route_a_arm or args.b2_adapter_json:
-        from s0_bridge.agent_api.global_feedback import route_a_arm_config
-        from s0_bridge.runtime.b2_s0_adapter import B2S0AdapterConfig
-        if args.b2_adapter_json:
-            adapter_cfg = B2S0AdapterConfig.from_json(args.b2_adapter_json)
-            if adapter_cfg.policy_yaml is None:
-                adapter_cfg = B2S0AdapterConfig(
-                    release_mode_variant=adapter_cfg.release_mode_variant,
-                    reference_mode=adapter_cfg.reference_mode,
-                    g1_plus_flow=adapter_cfg.g1_plus_flow,
-                    policy_yaml=str(policy_path),
-                    global_feedback=adapter_cfg.global_feedback,
-                )
-        else:
-            ref = "flow_palm_v4" if args.route_a_arm.strip().lower() in ("a0+", "a0_plus") else args.reference
-            gf = route_a_arm_config(args.route_a_arm)
-            adapter_cfg = B2S0AdapterConfig(
-                release_mode_variant="v6.2",
-                reference_mode=ref,
-                policy_yaml=str(policy_path),
-                global_feedback=None if gf is None else gf.to_dict(),
-            )
+        from s0_bridge.runtime.route_a_adapter import make_adapter_config
+
+        adapter_cfg = make_adapter_config(
+            arm=args.route_a_arm,
+            policy_yaml=policy_path,
+            reference_mode=args.reference,
+            b2_adapter_json=args.b2_adapter_json,
+        )
     options = dict(
         policy_yaml=policy_path,
         robot="unitree_g1_plus",
         neck_mode=args.neck,
         reference_mode=adapter_cfg.reference_mode if adapter_cfg is not None else args.reference,
         feedback_mode="b2",
+        governor_drift_feedback=False,
+        neck_rotation_only=True,
         pd_source="robot",
         effort_source="robot",
     )
-    if adapter_cfg is not None:
-        options.update(
-            strict_b2_contract=True,
-            governor_drift_feedback=False,
-            neck_rotation_only=True,
-            b2_s0_adapter=adapter_cfg,
-        )
+    if adapter_cfg is not None and getattr(adapter_cfg, "global_feedback", None) is not None:
+        options["global_feedback_config"] = adapter_cfg.global_feedback
     source = source_hashes()
     header = dict(schema="s0.stability.v5", split=args.split, manifest_sha256=digest(cases),
                   mode="fixed" if args.fixed else "end_to_end", neck=args.neck, feedback="b2",
