@@ -32,10 +32,22 @@ for extra in (V5_KIT, V6_P0B):
         sys.path.insert(0, str(extra))
 
 from s0_bridge.runtime.route_a_adapter import RouteAAdapterConfig, make_adapter_config
+from s0_bridge.runtime.route_b_adapter import RouteBAdapterConfig, make_route_b_adapter
 from web.session import WebSimSession
 
 
-def _make_adapter(arm: str, policy_yaml: Path, adapter_json: str | None = None):
+def _make_adapter(arm: str, policy_yaml: Path, adapter_json: str | None = None, policy_loc_mode: str | None = None):
+    if policy_loc_mode is not None:
+        from s0_bridge.agent_api.global_feedback import route_a_arm_config
+
+        ref_mode = "flow_palm_v4" if arm.strip().lower() in ("a0+", "a0_plus", "rb+") else "baseline"
+        gf_cfg = None if arm.strip().lower() in ("a0", "a0+", "a0_plus", "rb", "rb+", "none") else route_a_arm_config(arm)
+        return make_route_b_adapter(
+            policy_loc_mode=policy_loc_mode,
+            policy_yaml=policy_yaml,
+            reference_mode=ref_mode,
+            global_feedback=None if gf_cfg is None else gf_cfg.to_dict(),
+        )
     return make_adapter_config(arm=arm, policy_yaml=policy_yaml, b2_adapter_json=adapter_json)
 
 
@@ -75,14 +87,19 @@ def _eval_release_one(args: tuple[str, str, str, str]) -> dict[str, Any] | None:
                     if self.global_fb is not None
                     else None
                 )
-                self._p_views[self._seq] = (self._start(observation=True).obs_frame, self._judge_frame(), gfb_pair)
+                loc_pair = (
+                    (self.loc_estimator.fused_pos_xy, self._control_pose[0, :2].copy())
+                    if self.loc_estimator is not None
+                    else None
+                )
+                self._p_views[self._seq] = (self._start(observation=True).obs_frame, self._judge_frame(), gfb_pair, loc_pair)
 
         def _tick(self, window, settle=False, *, idle=False):
             super()._tick(window, settle, idle=idle)
             if self._p_ready:
                 self._p_cap()
 
-    adapter_cfg = RouteAAdapterConfig.from_json(adapter_json)
+    adapter_cfg = RouteBAdapterConfig.from_json(adapter_json)
     with ProdSession(
         robot=meta["robot"],
         hand_id=meta["hand"],
@@ -113,9 +130,12 @@ def _eval_release_one(args: tuple[str, str, str, str]) -> dict[str, Any] | None:
                 if e["exposure_sim_step"] not in s._p_views or s.fell:
                     stop = "prefix_err"
                     break
-                fr, ph, gfb_pair = s._p_views[e["exposure_sim_step"]]
+                fr, ph, gfb_pair, loc_pair = s._p_views[e["exposure_sim_step"]]
                 if gfb_pair is not None and s.global_fb is not None:
                     s.global_fb.set_exposure_anchor(*gfb_pair)
+                    s._replay_has_exposure_anchor = True
+                if loc_pair is not None and s.loc_estimator is not None:
+                    s.loc_estimator.set_exposure_anchor(*loc_pair)
                     s._replay_has_exposure_anchor = True
                 if idx == row:
                     rel_start_actual = len(s.frames)
@@ -211,14 +231,19 @@ def _eval_stress_one(args: tuple[str, str, str, str, int]) -> dict[str, Any] | N
                     if self.global_fb is not None
                     else None
                 )
-                self._p_views[self._seq] = (self._start(observation=True).obs_frame, self._judge_frame(), gfb_pair)
+                loc_pair = (
+                    (self.loc_estimator.fused_pos_xy, self._control_pose[0, :2].copy())
+                    if self.loc_estimator is not None
+                    else None
+                )
+                self._p_views[self._seq] = (self._start(observation=True).obs_frame, self._judge_frame(), gfb_pair, loc_pair)
 
         def _tick(self, window, settle=False, *, idle=False):
             super()._tick(window, settle, idle=idle)
             if self._p_ready:
                 self._p_cap()
 
-    adapter_cfg = RouteAAdapterConfig.from_json(adapter_json)
+    adapter_cfg = RouteBAdapterConfig.from_json(adapter_json)
     with ProdSession(
         robot=meta["robot"],
         hand_id=meta["hand"],
@@ -247,9 +272,12 @@ def _eval_stress_one(args: tuple[str, str, str, str, int]) -> dict[str, Any] | N
                 if e["exposure_sim_step"] not in s._p_views or s.fell:
                     stop = "prefix_err"
                     break
-                fr, ph, gfb_pair = s._p_views[e["exposure_sim_step"]]
+                fr, ph, gfb_pair, loc_pair = s._p_views[e["exposure_sim_step"]]
                 if gfb_pair is not None and s.global_fb is not None:
                     s.global_fb.set_exposure_anchor(*gfb_pair)
+                    s._replay_has_exposure_anchor = True
+                if loc_pair is not None and s.loc_estimator is not None:
+                    s.loc_estimator.set_exposure_anchor(*loc_pair)
                     s._replay_has_exposure_anchor = True
                 if idx == rel_row and delay_ticks > 0:
                     p0 = s.sparse5_meas[0, :2].copy()
@@ -399,6 +427,7 @@ def main(argv=None) -> int:
     parser.add_argument("--policy", type=Path, required=True)
     parser.add_argument("--suite", choices=("release100", "stress24", "la26a"), required=True)
     parser.add_argument("--arms", nargs="+", required=True)
+    parser.add_argument("--policy-loc-mode", default=None)
     parser.add_argument("--delays", type=int, nargs="+", default=[0, 1000, 15000])
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--out", type=Path, required=True)
@@ -409,7 +438,7 @@ def main(argv=None) -> int:
     if args.suite == "la26a":
         results = {}
         for arm in args.arms:
-            ad = _make_adapter(arm, pol)
+            ad = _make_adapter(arm, pol, policy_loc_mode=args.policy_loc_mode)
             results[arm] = run_la26a(pol, arm, ad)
             print(f"[la26a] {arm}: {results[arm]}", flush=True)
         payload = {"suite": "la26a", "wall_s": round(time.monotonic() - t0, 2), "arms": results}
@@ -419,7 +448,7 @@ def main(argv=None) -> int:
         summary = {}
         all_rows = []
         for arm in args.arms:
-            ad = _make_adapter(arm, pol)
+            ad = _make_adapter(arm, pol, policy_loc_mode=args.policy_loc_mode)
             jobs = [(k, arm, ad.to_json(), str(pol)) for k in keys]
             with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers) as pool:
                 raw_rows = list(pool.map(_eval_release_one, jobs))
@@ -448,7 +477,7 @@ def main(argv=None) -> int:
         summary = {}
         all_rows = []
         for arm in args.arms:
-            ad = _make_adapter(arm, pol)
+            ad = _make_adapter(arm, pol, policy_loc_mode=args.policy_loc_mode)
             for delay_ms in args.delays:
                 jobs = [(k, arm, ad.to_json(), str(pol), delay_ms) for k in keys]
                 with concurrent.futures.ProcessPoolExecutor(max_workers=args.workers) as pool:

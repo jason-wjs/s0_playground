@@ -19,7 +19,7 @@ def main(argv=None):
     add_control_args(parser)
     parser.add_argument("--policy", type=Path, required=True)
     parser.add_argument("--robot", choices=("unitree_g1_plus",), default="unitree_g1_plus")
-    parser.add_argument("--split", choices=("dev", "sealed"), default="dev")
+    parser.add_argument("--split", choices=("dev", "sealed", "sealed_v2"), default="dev")
     parser.add_argument("--feedback", choices=("b0", "b2"), default="b0")
     parser.add_argument(
         "--reference",
@@ -27,6 +27,7 @@ def main(argv=None):
         default="baseline",
     )
     parser.add_argument("--route-a-arm", default=None, help="Route A preset (A0, A0+, A1, A2, A3, A4, A4_stress, A4_dropout, A4_jump)")
+    parser.add_argument("--policy-loc-mode", default=None, help="Route B policy localization mode (relocate, oracle_sim, superodom_nominal, superodom_stress, superodom_dropout, superodom_jump)")
     parser.add_argument("--b2-adapter-json", default=None, help="Explicit B2S0AdapterConfig JSON string or @file")
     parser.add_argument("--strict-b2", action="store_true")
     parser.add_argument("--workers", type=int, default=1)
@@ -37,15 +38,40 @@ def main(argv=None):
     args = parser.parse_args(argv)
     families = [f.strip() for group in args.families for f in group.split(",")] if args.families else None
     extra: dict = {}
-    if args.b2_adapter_json or args.route_a_arm or args.strict_b2:
-        from s0_bridge.runtime.route_a_adapter import make_adapter_config
+    if args.policy_loc_mode is not None:
+        from s0_bridge.agent_api.global_feedback import route_a_arm_config
+        from s0_bridge.runtime.route_b_adapter import make_route_b_adapter
 
-        adapter = make_adapter_config(
-            arm=args.route_a_arm,
+        gf = None
+        if args.route_a_arm:
+            gf_cfg = route_a_arm_config(args.route_a_arm)
+            gf = None if gf_cfg is None else gf_cfg.to_dict()
+        adapter = make_route_b_adapter(
+            policy_loc_mode=args.policy_loc_mode,
             policy_yaml=args.policy,
             reference_mode=args.reference,
-            b2_adapter_json=args.b2_adapter_json,
+            global_feedback=gf,
         )
+        extra["b2_s0_adapter"] = adapter
+        if args.feedback == "b2":
+            extra["strict_b2_contract"] = True
+            extra["governor_drift_feedback"] = False
+            extra["neck_rotation_only"] = True
+    elif args.b2_adapter_json or args.route_a_arm or args.strict_b2:
+        from s0_bridge.runtime.route_b_adapter import RouteBAdapterConfig
+        from s0_bridge.runtime.route_a_adapter import make_adapter_config
+
+        if args.b2_adapter_json:
+            adapter = RouteBAdapterConfig.from_json(args.b2_adapter_json)
+            if adapter.policy_yaml is None:
+                from dataclasses import replace as _replace
+                adapter = _replace(adapter, policy_yaml=str(args.policy.expanduser().resolve()))
+        else:
+            adapter = make_adapter_config(
+                arm=args.route_a_arm,
+                policy_yaml=args.policy,
+                reference_mode=args.reference,
+            )
         extra["b2_s0_adapter"] = adapter
         extra["strict_b2_contract"] = True
         extra["governor_drift_feedback"] = False

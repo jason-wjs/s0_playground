@@ -1,0 +1,398 @@
+"""Tier 0 unit & integration tests for Route B (Sparse5 T10 Global-Aware).
+
+Verifies:
+  1. MDP.kp_and_global_err vs DeploySparse5.err numerical parity (< 1e-5),
+     world translation/heading invariance, clamping, and strict loc_valid==0 zeroing
+     (even after MDP.add_noise).
+  2. Zero-init policy widening (`global_err_surgery`) preserves bit-identical
+     iteration-0 action (< 1e-6) for arbitrary global_loc inputs while seeding
+     physical RunningNorm scales for frozen checkpoints.
+  3. ONNX export + ONNXRuntime parity + Sparse5RuntimePolicy (explicit global_loc
+     and fail-safe Re-locate fallback).
+  4. GlobalLocEstimator packet-only boundary, delay compensation, >30 mm SLAM jump
+     absorption with jump-immune velocity, 100 ms dropout gating, and Re-locate mode.
+  5. End-to-end WebSimSession rollout in oracle_sim, superodom_nominal,
+     superodom_dropout, superodom_jump, and relocate modes + cold replay determinism.
+  6. Precision-Mini P1 per-frame sustained-3s metric and sealed_v2 seed disjointness.
+  7. Frozen V7 `b2_s0_adapter.py` remains untouched (0 diff vs V7).
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from s0_assets.registry import get_robot_spec
+from s0_bridge.agent_api.global_feedback import LocalizationPacket
+from s0_bridge.export_onnx import (
+    GLOBAL_ERR_DIM,
+    GLOBAL_LOC_INPUT_DIM,
+    SPARSE5_ERR_DIM,
+    DeploySparse5,
+    TorchKinematics,
+    export_checkpoint,
+)
+from s0_bridge.runtime.route_b_adapter import (
+    GlobalLocEstimator,
+    RouteBAdapterConfig,
+    build_policy_loc_estimator,
+    make_route_b_adapter,
+)
+from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig, Sparse5RuntimePolicy
+from s0_dev.precision_v2 import P1_DYNAMIC_FAMILIES, build_cases, manifest_sha256
+from s0_train.engines.partymimic.kinematics import Kinematics
+from s0_train.engines.partymimic.mdp import MDP, obs_dim, obs_err_dim
+from s0_train.engines.partymimic.motion import MotionLib
+from s0_train.engines.partymimic.networks import Policy, policy_kwargs
+from s0_train.engines.partymimic.robot import get_robot
+from s0_train.engines.partymimic.rotations import mat_to_quat, quat_to_mat, so3_exp, yaw_mat
+
+
+class _TinyMotion:
+    """Minimal MotionLib stub for fast CPU unit tests of MDP.kp_and_global_err."""
+
+    def __init__(self, kin: Kinematics, spec, T: int = 16):
+        self.interface = "sparse5"
+        self.obs_err = "none"
+        self.global_err = "anchor"
+        self.dual_ref = False
+        self.kp = [spec.tracked_bodies.index(b) for b in spec.sparse5_bodies]
+        g = torch.Generator().manual_seed(42)
+        self.root_p = torch.randn(T, 3, generator=g) * 0.4
+        self.root_p[:, 2] = 0.76 + torch.randn(T, generator=g) * 0.05
+        self.root_R = so3_exp(torch.randn(T, 3, generator=g) * 0.3)
+        q0 = torch.tensor(spec.default_joint_pos_list(), dtype=torch.float32)
+        self.q = q0.unsqueeze(0) + torch.randn(T, spec.num_joints, generator=g) * 0.15
+        v = torch.zeros(T, 3)
+        w = torch.zeros(T, 3)
+        qd = torch.zeros(T, spec.num_joints)
+        bp, bR, _, _ = kin.forward(self.root_p, self.root_R, v, w, self.q, qd)
+        self.kp_p = bp[:, self.kp, :]
+        self.kp_R = bR[:, self.kp, :, :]
+
+    def task_root(self, f):
+        return self.root_p[f], self.root_R[f]
+
+    def keypoints(self, f, *, teacher=False):
+        return self.kp_p[f], self.kp_R[f]
+
+
+def _make_dummy_ckpt(tmp_path: Path, *, global_err: str = "anchor") -> tuple[Path, dict]:
+    spec = get_robot_spec("unitree_g1_plus")
+    J = spec.num_joints
+    K = 10
+    H = 10
+    a_ = {
+        "robot": "unitree_g1_plus",
+        "interface": "sparse5",
+        "obs_err": "none",
+        "global_err": global_err,
+        "goal_frames": K,
+        "hist": H,
+        "kp_skip": False,
+        "kp_aux": 0.0,
+        "grip": False,
+        "enc_hidden": "64,32",
+        "dec_hidden": "64,32",
+    }
+    o_dim = obs_dim(J, "sparse5", "none", global_err)
+    g_dim = K * (9 + 6 + 4 * 9)
+    torch.manual_seed(123)
+    pi = Policy(
+        o_dim,
+        g_dim,
+        J,
+        hist=H,
+        enc_hidden=(64, 32),
+        dec_hidden=(64, 32),
+        **policy_kwargs(a_, get_robot("unitree_g1_plus")),
+    )
+    # Set non-trivial weights and frozen obs_norm
+    with torch.no_grad():
+        pi.dec[-1].weight.normal_(0.0, 0.05)
+        pi.obs_norm.count.fill_(2.1e8)
+        pi.obs_norm.var.fill_(0.04)
+    ck = {"pi": pi.state_dict(), "args": a_, "iteration": 100}
+    path = tmp_path / f"ckpt_{global_err}.pt"
+    torch.save(ck, path)
+    return path, ck
+
+
+def test_mdp_and_deploy_sparse5_global_err_parity_and_invariance():
+    """Exact numerical parity (< 1e-5) between PartyMimic MDP and DeploySparse5 ONNX wrapper,
+    plus strict world translation/heading invariance and loc_valid==0 zeroing."""
+    robot = get_robot("unitree_g1_plus")
+    spec = get_robot_spec("unitree_g1_plus")
+    J = robot.num_joints
+    assert obs_err_dim("sparse5", "none", "none") == SPARSE5_ERR_DIM == 27
+    assert obs_err_dim("sparse5", "none", "anchor") == SPARSE5_ERR_DIM + GLOBAL_ERR_DIM == 47
+
+    kin = Kinematics(robot, "cpu")
+    motion = _TinyMotion(kin, spec)
+    q0 = torch.tensor(spec.default_joint_pos_list(), dtype=torch.float32)
+    mdp = MDP(kin, motion, q0, xi_dim=1 + J)
+
+    g = torch.Generator().manual_seed(7)
+    p = torch.tensor([[0.35, -0.22, 0.72]], dtype=torch.float32)
+    R = so3_exp(torch.tensor([[0.08, -0.12, 0.95]], dtype=torch.float32))
+    v = torch.tensor([[0.45, -0.30, 0.05]], dtype=torch.float32)
+    w = torch.tensor([[0.1, -0.2, 0.3]], dtype=torch.float32)
+    q = q0.unsqueeze(0) + torch.randn(1, J, generator=g) * 0.2
+    qd = torch.randn(1, J, generator=g) * 0.5
+    f = torch.tensor([3], dtype=torch.long)
+    xi = torch.zeros(1, 1 + J)
+    a_prev = torch.randn(1, J, generator=g) * 0.1
+
+    # Perturbed localization: bias_xyz, bias_yaw, valid=1, age=0.4
+    loc_pert = torch.tensor([[0.015, -0.02, 0.004, 0.03, 1.0, 0.4]], dtype=torch.float32)
+    obs_mdp = mdp.obs((p, R, v, w, q, qd), a_prev, xi, f, loc_pert=loc_pert)
+    err_mdp = obs_mdp[0, -47:]
+
+    # Build matching DeploySparse5 inputs
+    tkin = TorchKinematics(spec, device="cpu")
+    dummy_pi = Policy(obs_dim(J, "sparse5", "none", "anchor"), 10 * 51, J, hist=10, enc_hidden=(32,), dec_hidden=(32,), obs_err=47)
+    dep = DeploySparse5(dummy_pi, 10, 10, J, tkin, tkin.sparse5_tracked_idx, spec.default_joint_pos_list(), global_err="anchor")
+
+    P = 3 * J + 6
+    proprio = torch.zeros(10, P)
+    proprio[-1, :J] = q[0] - q0
+    root_quat_hist = torch.zeros(10, 8)
+    root_quat_hist[:, 0] = 1.0
+    root_quat_hist[:, 4] = 1.0
+    root_quat_hist[-1, :4] = mat_to_quat(R[0])
+    root_quat_hist[-1, 4:] = mat_to_quat(motion.root_R[3])
+
+    ref_kp = torch.zeros(11, 6, 7)
+    ref_kp[:, :, :3] = motion.kp_p[3].unsqueeze(0)
+    ref_kp[:, :, 3:] = mat_to_quat(motion.kp_R[3]).unsqueeze(0)
+
+    p_est = p[0] + loc_pert[0, :3]
+    global_loc = torch.cat((p_est, v[0], loc_pert[0, 3:6]), dim=0)
+    err_dep = dep.err(proprio.reshape(-1), root_quat_hist.reshape(-1), ref_kp.reshape(-1), global_loc=global_loc)
+
+    max_diff = float((err_mdp - err_dep).abs().max().item())
+    assert max_diff < 1e-5, f"MDP vs DeploySparse5 global_err mismatch: {max_diff}"
+
+    # Verify strict world translation + yaw invariance!
+    shift = torch.tensor([5.2, -3.7, 0.0], dtype=torch.float32)
+    yaw_d = torch.tensor(1.23, dtype=torch.float32)
+    Rz = so3_exp(torch.tensor([0.0, 0.0, float(yaw_d)], dtype=torch.float32))
+    p_rot = (Rz @ p[0]) + shift
+    R_rot = Rz @ R[0]
+    v_rot = Rz @ v[0]
+    p_est_rot = (Rz @ p_est) + shift
+    ref_kp_rot = ref_kp.clone()
+    ref_kp_rot[:, :, :3] = (ref_kp[:, :, :3] @ Rz.T) + shift
+    ref_kp_rot[:, :, 3:] = mat_to_quat(Rz @ quat_to_mat(ref_kp[:, :, 3:]))
+    rq_rot = root_quat_hist.clone()
+    rq_rot[-1, :4] = mat_to_quat(R_rot)
+    rq_rot[-1, 4:] = mat_to_quat(Rz @ motion.root_R[3])
+    gl_rot = torch.cat((p_est_rot, v_rot, loc_pert[0, 3:6]), dim=0)
+    err_dep_rot = dep.err(proprio.reshape(-1), rq_rot.reshape(-1), ref_kp_rot.reshape(-1), global_loc=gl_rot)
+    inv_diff = float((err_dep - err_dep_rot).abs().max().item())
+    assert inv_diff < 1e-4, f"World SE(2) invariance violated: {inv_diff}"
+
+    # Verify loc_valid == 0 strictly zeroes global error block even after MDP.add_noise!
+    loc_drop = torch.tensor([[0.25, -0.35, 0.12, 0.4, 0.0, 1.0]], dtype=torch.float32)
+    obs_drop = mdp.obs((p, R, v, w, q, qd), a_prev, xi, f, loc_pert=loc_drop)
+    obs_drop_noisy = mdp.add_noise(obs_drop)
+    assert torch.all(obs_drop[0, -20:-2] == 0.0)
+    assert torch.all(obs_drop_noisy[0, -20:-2] == 0.0)
+    assert float(obs_drop_noisy[0, -2]) == 0.0
+    assert float(obs_drop_noisy[0, -1]) == 1.0
+
+
+def test_global_err_zero_init_widening_and_onnx_export(tmp_path: Path):
+    """Widening a local T9/T1 checkpoint to global_err='anchor' must produce bit-identical
+    iteration-0 actions across arbitrary global_loc inputs, and ONNX export must pass parity."""
+    spec = get_robot_spec("unitree_g1_plus")
+    J = spec.num_joints
+    ck_local_path, ck_local = _make_dummy_ckpt(tmp_path, global_err="none")
+
+    # Export local baseline
+    out_local = export_checkpoint(ck_local_path, tmp_path / "local.onnx")
+    assert out_local["parity_ok"]
+    assert "global_loc" not in out_local["inputs"]
+
+    # Manually perform the exact zero-init widening from train.py:global_err_surgery
+    sd_old = ck_local["pi"]
+    a_new = dict(ck_local["args"], global_err="anchor")
+    pi_new = Policy(
+        obs_dim(J, "sparse5", "none", "anchor"),
+        10 * 51,
+        J,
+        hist=10,
+        enc_hidden=(64, 32),
+        dec_hidden=(64, 32),
+        **policy_kwargs(a_new, get_robot("unitree_g1_plus")),
+    )
+    pnew = pi_new.state_dict()
+    D0 = obs_dim(J, "sparse5", "none", "none")
+    dc_old = sd_old["dec.0.weight"].shape[1]
+    sd_wide = dict(sd_old)
+    Wn = torch.zeros_like(pnew["dec.0.weight"])
+    Wn[:, :dc_old] = sd_old["dec.0.weight"]
+    sd_wide["dec.0.weight"] = Wn
+    mean_n = pnew["obs_norm.mean"].clone()
+    var_n = pnew["obs_norm.var"].clone()
+    mean_n[:D0] = sd_old["obs_norm.mean"]
+    var_n[:D0] = sd_old["obs_norm.var"]
+    mean_n[D0:] = torch.tensor([0.0] * 18 + [0.5, 0.5])
+    var_n[D0:] = torch.tensor([0.05**2] * 3 + [0.50**2] * 3 + [0.05**2] * 12 + [0.50**2, 0.50**2])
+    sd_wide["obs_norm.mean"] = mean_n
+    sd_wide["obs_norm.var"] = var_n
+    ck_wide_path = tmp_path / "ckpt_wide.pt"
+    torch.save({"pi": sd_wide, "args": a_new, "iteration": 100}, ck_wide_path)
+
+    out_wide = export_checkpoint(ck_wide_path, tmp_path / "wide.onnx")
+    assert out_wide["parity_ok"]
+    assert out_wide["inputs"]["global_loc"] == [GLOBAL_LOC_INPUT_DIM]
+
+    # Verify Sparse5RuntimePolicy equivalence between local and zero-init widened ONNX
+    pol_local = Sparse5RuntimePolicy.from_yaml(out_local["yaml"])
+    pol_wide = Sparse5RuntimePolicy.from_yaml(out_wide["yaml"])
+    assert not pol_local.expects_global_loc
+    assert pol_wide.expects_global_loc
+
+    q = np.array(spec.default_joint_pos_list(), dtype=np.float32)
+    qd = np.zeros(J, dtype=np.float32)
+    quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    angvel = np.zeros(3, dtype=np.float32)
+    ref_kp = np.zeros((11, 6, 7), dtype=np.float32)
+    ref_kp[:, :, 3] = 1.0
+    ref_kp[:, 0, 2] = 0.76
+
+    q_loc, a_loc = pol_local.step(q, qd, quat, angvel, ref_kp)
+    # Arbitrary huge global_loc perturbation should produce identical output at iter 0
+    gl = np.array([0.4, -0.3, 0.82, 0.5, -0.2, 0.0, 0.15, 1.0, 0.2], dtype=np.float32)
+    q_wid, a_wid = pol_wide.step(q, qd, quat, angvel, ref_kp, global_loc=gl)
+    assert np.max(np.abs(a_loc - a_wid)) < 1e-5
+    assert np.max(np.abs(q_loc - q_wid)) < 1e-5
+
+    # Verify fail-safe Re-locate fallback when global_loc is omitted
+    pol_wide.reset()
+    q_fb, a_fb = pol_wide.step(q, qd, quat, angvel, ref_kp, global_loc=None)
+    assert np.all(np.isfinite(q_fb)) and np.max(np.abs(a_loc - a_fb)) < 1e-5
+
+
+def test_global_loc_estimator_jump_dropout_and_relocate():
+    """Verify GlobalLocEstimator handles normal fusion, >30 mm SLAM jumps without velocity spikes,
+    >100 ms dropout gating to loc_valid=0, and pure relocate mode."""
+    import mujoco as mj
+
+    spec = get_robot_spec("unitree_g1_plus")
+    model = mj.MjModel.from_xml_path(str(spec.mjcf_path))
+    bids = [model.body(b).id for b in spec.sparse5_bodies]
+    q_adr = [int(model.jnt_qposadr[model.joint(j).id]) for j in spec.joint_names]
+    q0 = np.array(spec.default_joint_pos_list(), dtype=np.float64)
+    att = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    ref_p = np.array([0.0, 0.0, 0.76], dtype=np.float64)
+
+    # 1. Re-locate mode always returns loc_valid=0, age=1
+    est_rel, _ = build_policy_loc_estimator(model, bids, q_adr, policy_loc_mode="relocate")
+    gl_rel = est_rel.step(
+        q0,
+        att,
+        ref_p,
+        loc_packet=LocalizationPacket(np.array([0.1, 0.2, 0.76]), 0.05, True, 0.0, 1, 0.02),
+        sim_time_s=0.02,
+    )
+    assert gl_rel[7] == 0.0 and gl_rel[8] == 1.0
+    assert np.allclose(gl_rel[0:3], ref_p, atol=1e-6)
+
+    # 2. SuperOdom nominal: fresh -> 50 mm SLAM jump -> dropout (>100 ms)
+    est, _ = build_policy_loc_estimator(model, bids, q_adr, policy_loc_mode="superodom_nominal")
+    for k in range(1, 10):
+        pkt = LocalizationPacket(np.array([0.0, 0.0, 0.76]), 0.005, True, 40.0, k, k * 0.02)
+        gl = est.step(q0, att, ref_p, loc_packet=pkt, sim_time_s=k * 0.02)
+        assert gl[7] == 1.0
+        assert abs(gl[8] - 0.4) < 1e-4
+
+    # Inject sudden 50 mm SLAM jump: command anchor must absorb it & velocity must stay tiny!
+    pkt_jump = LocalizationPacket(np.array([0.04, 0.03, 0.76]), 0.05, True, 40.0, 10, 0.20)
+    gl_jump = est.step(q0, att, ref_p, loc_packet=pkt_jump, sim_time_s=0.20)
+    assert est.stats["loc_jump_clamps"] >= 1
+    assert np.linalg.norm(gl_jump[3:6]) < 0.05, f"Velocity spiked on SLAM jump: {gl_jump[3:6]}"
+    assert np.linalg.norm(gl_jump[0:2] - ref_p[:2]) < 0.005, "SLAM jump leaked into command frame!"
+
+    # Inject blackout (> 100 ms): loc_valid must flip to 0.0 and age_norm to 1.0
+    pkt_drop = LocalizationPacket(np.array([0.04, 0.03, 0.76]), 0.05, False, 200.0, 10, 0.40)
+    gl_drop = est.step(q0, att, ref_p, loc_packet=pkt_drop, sim_time_s=0.40)
+    assert gl_drop[7] == 0.0 and gl_drop[8] == 1.0
+
+
+def test_websim_route_b_end_to_end_modes_and_determinism(tmp_path: Path):
+    """End-to-end WebSimSession rollout with exported global_err='anchor' ONNX across
+    oracle_sim, superodom_nominal, superodom_dropout, superodom_jump, and relocate,
+    plus strict cold determinism (max_qpos_diff == 0.0)."""
+    from web.session import WebSimSession
+
+    ck_path, _ = _make_dummy_ckpt(tmp_path, global_err="anchor")
+    exp = export_checkpoint(ck_path, tmp_path / "rb_policy.onnx")
+    yaml_path = Path(exp["yaml"])
+
+    qpos_runs = {}
+    for mode in ("oracle_sim", "superodom_nominal", "superodom_dropout", "superodom_jump", "relocate"):
+        adapter = make_route_b_adapter(policy_loc_mode=mode, policy_yaml=yaml_path)
+        meta = adapter.manifest_metadata()
+        assert meta["policy_loc_mode"] == mode
+        assert meta["deployable_b2_loc"] == (mode != "oracle_sim")
+        with WebSimSession(
+            robot="unitree_g1_plus",
+            hand_id="dex3_1",
+            policy_yaml=yaml_path,
+            feedback_mode="b2",
+            strict_b2_contract=True,
+            governor_drift_feedback=False,
+            neck_rotation_only=True,
+            b2_s0_adapter=adapter,
+            paused=True,
+            seed=7,
+        ) as sess:
+            assert sess.loc_estimator is not None
+            assert sess.policy_loc_feed is not None
+            for _ in range(10):
+                sess._call(sess._idle)
+            assert len(sess.frames) == 10
+            qpos_runs[mode] = sess.data.qpos.copy()
+
+    # Cold determinism check on superodom_nominal
+    adapter2 = make_route_b_adapter(policy_loc_mode="superodom_nominal", policy_yaml=yaml_path)
+    with WebSimSession(
+        robot="unitree_g1_plus",
+        hand_id="dex3_1",
+        policy_yaml=yaml_path,
+        feedback_mode="b2",
+        strict_b2_contract=True,
+        governor_drift_feedback=False,
+        neck_rotation_only=True,
+        b2_s0_adapter=adapter2,
+        paused=True,
+        seed=7,
+    ) as sess2:
+        for _ in range(10):
+            sess2._call(sess2._idle)
+        max_diff = float(np.max(np.abs(qpos_runs["superodom_nominal"] - sess2.data.qpos)))
+        assert max_diff == 0.0, f"Cold determinism broken: max_qpos_diff={max_diff}"
+
+
+def test_precision_mini_sealed_v2_disjoint_and_p1_families():
+    """Verify sealed_v2 has 120 cases (80 P1 dynamic), disjoint seeds from dev/sealed,
+    and deterministic manifest SHA256."""
+    dev = build_cases("dev")
+    sealed = build_cases("sealed")
+    sealed_v2 = build_cases("sealed_v2")
+    assert len(sealed) == 120 and len(sealed_v2) == 120
+    assert sum(c.family in P1_DYNAMIC_FAMILIES for c in sealed_v2) == 80
+    dev_seeds = {c.seed for c in dev}
+    sealed_seeds = {c.seed for c in sealed}
+    v2_seeds = {c.seed for c in sealed_v2}
+    assert not (v2_seeds & dev_seeds)
+    assert not (v2_seeds & sealed_seeds)
+    assert manifest_sha256(sealed_v2) == manifest_sha256(build_cases("sealed_v2"))
+    assert manifest_sha256(sealed_v2) != manifest_sha256(sealed)

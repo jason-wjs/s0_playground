@@ -696,9 +696,36 @@ class WebSimSession:
                 config=b2_s0_adapter.global_feedback,
             )
             self.loc_feed = build_localization_feed(b2_s0_adapter.global_feedback)
+        self.loc_estimator = None
+        self.policy_loc_feed = None
+        _wants_policy_loc = bool(
+            (self.policy is not None and getattr(self.policy, "expects_global_loc", False))
+            or (b2_s0_adapter is not None and hasattr(b2_s0_adapter, "policy_loc_mode"))
+        )
+        if _wants_policy_loc and self.policy is not None and getattr(self.policy, "expects_global_loc", False):
+            from s0_bridge.runtime.route_b_adapter import build_policy_loc_estimator
+
+            pl_mode = (
+                str(b2_s0_adapter.policy_loc_mode)
+                if (b2_s0_adapter is not None and hasattr(b2_s0_adapter, "policy_loc_mode"))
+                else "superodom_nominal"
+            )
+            pl_cfg = (
+                b2_s0_adapter.policy_loc_sensor_config
+                if (b2_s0_adapter is not None and hasattr(b2_s0_adapter, "policy_loc_sensor_config"))
+                else None
+            )
+            self.loc_estimator, self.policy_loc_feed = build_policy_loc_estimator(
+                self.model,
+                self.bids,
+                self.body.q,
+                policy_loc_mode=pl_mode,
+                config=pl_cfg,
+            )
         self._episode_world_frame = None
         self._last_policy_target = None
         self._gfb_tick_anchors: dict[int, tuple[np.ndarray | None, np.ndarray]] = {}
+        self._loc_tick_anchors: dict[int, tuple[np.ndarray | None, np.ndarray]] = {}
         self._replay_has_exposure_anchor = False
         self._adapter_config = (
             b2_s0_adapter
@@ -1003,7 +1030,12 @@ class WebSimSession:
             self.global_fb.reset(seed=seed)
         if self.loc_feed is not None:
             self.loc_feed.reset(seed=seed)
+        if self.loc_estimator is not None:
+            self.loc_estimator.reset(seed=seed)
+        if self.policy_loc_feed is not None:
+            self.policy_loc_feed.reset(seed=seed)
         self._gfb_tick_anchors = {}
+        self._loc_tick_anchors = {}
         self._replay_has_exposure_anchor = False
         self._last_policy_target = None
         if self.policy:
@@ -1040,10 +1072,16 @@ class WebSimSession:
             self.global_fb.reset(seed=seed)
         if self.loc_feed is not None:
             self.loc_feed.reset(seed=seed)
+        if self.loc_estimator is not None:
+            self.loc_estimator.reset(seed=seed)
+        if self.policy_loc_feed is not None:
+            self.policy_loc_feed.reset(seed=seed)
         self._clock_origin = time.monotonic()
         self._publish(0.0, False)
         if self.global_fb is not None:
             self._gfb_tick_anchors[0] = (self.global_fb.fused_pos_xy, self._control_pose[0, :2].copy())
+        if self.loc_estimator is not None:
+            self._loc_tick_anchors[0] = (self.loc_estimator.fused_pos_xy, self._control_pose[0, :2].copy())
 
     def _start(self, frame=None, *, observation=False):
         pose = self._estimated if observation and self.odometry is not None else self._control_pose
@@ -1102,7 +1140,7 @@ class WebSimSession:
         if self._idle_start is None:
             self._idle_start = self._palms(self.sparse5_meas)
         self.idle_ticks += 1
-        if self.preview is None and self.global_fb is None:
+        if self.preview is None and self.global_fb is None and self.loc_estimator is None:
             self._tick(self._hold())
         else:
             self._tick(self._hold(), idle=True)
@@ -1187,12 +1225,47 @@ class WebSimSession:
                 gyro = self.odometry.angular_velocity(d.sensor(self._prefix + "imu-pelvis-angular-velocity").data)
             else:
                 gyro = d.qvel[3:6]
+            pol_ref = self._policy_reference(governed)
+            global_loc = None
+            if self.loc_estimator is not None and self.policy_loc_feed is not None:
+                if settle:
+                    global_loc = np.zeros(9, dtype=np.float32)
+                    global_loc[0:3] = pol_ref[0, 0, :3].astype(np.float32)
+                    global_loc[7] = 0.0
+                    global_loc[8] = 1.0
+                else:
+                    ep_frame = self._episode_world_frame
+                    true_p_o = (
+                        ep_frame.world_to_O_point(self.sparse5_meas[0, :3])
+                        if ep_frame is not None
+                        else self.sparse5_meas[0, :3].copy()
+                    )
+                    neck_yaw = float(d.qpos[b.aux_q[1]]) if len(b.aux_q) >= 2 else 0.0
+                    pkt = self.policy_loc_feed.step(
+                        true_p_o,
+                        neck_yaw_rad=neck_yaw,
+                        sim_time_s=float(d.time),
+                    )
+                    yaw_off = (
+                        float(ep_frame.yaw_w)
+                        if (self.feedback_mode == "b0" and ep_frame is not None)
+                        else 0.0
+                    )
+                    global_loc = self.loc_estimator.step(
+                        d.qpos[b.q],
+                        pose[0, 3:],
+                        pol_ref[0, 0, :3],
+                        loc_packet=pkt,
+                        sim_time_s=float(d.time),
+                        frame_yaw_offset_rad=yaw_off,
+                    )
             target, _ = self.policy.step(
                 d.qpos[b.q],
                 d.qvel[b.v],
                 pose[0, 3:],
                 gyro,
-                self._policy_reference(governed),
+                pol_ref,
+                global_loc=global_loc,
                 input_in_target_order=True,
             )
             self._last_policy_target = np.asarray(target, dtype=np.float64).copy()
@@ -1241,6 +1314,11 @@ class WebSimSession:
         if self.global_fb is not None:
             self._gfb_tick_anchors[len(self.frames)] = (
                 self.global_fb.fused_pos_xy,
+                self._control_pose[0, :2].copy(),
+            )
+        if self.loc_estimator is not None:
+            self._loc_tick_anchors[len(self.frames)] = (
+                self.loc_estimator.fused_pos_xy,
                 self._control_pose[0, :2].copy(),
             )
 
@@ -1730,14 +1808,17 @@ class WebSimSession:
                     yaw=float(frame.yaw_w),
                     preserve_palm_corr=not bool(traj.notes.get("pure_grip_smooth")),
                 )
-            if t == 0 and self.global_fb is not None:
+            if t == 0 and (self.global_fb is not None or self.loc_estimator is not None):
                 use_exp = (observation_id is not None) or self._replay_has_exposure_anchor
                 self._replay_has_exposure_anchor = False
-                self.global_fb.begin(
-                    command,
-                    use_exposure_anchor=use_exp,
-                    preserve_wrist_corr=not bool(traj.notes.get("pure_grip_smooth")),
-                )
+                if self.global_fb is not None:
+                    self.global_fb.begin(
+                        command,
+                        use_exposure_anchor=use_exp,
+                        preserve_wrist_corr=not bool(traj.notes.get("pure_grip_smooth")),
+                    )
+                if self.loc_estimator is not None:
+                    self.loc_estimator.begin(command, use_exposure_anchor=use_exp)
             if t == 0 and self.feedback_mode == "b2" and (self.preview is not None or traj.notes.get("pure_grip_smooth")):
                 # Either G1PlusPreview owns reference conditioning or the smooth
                 # pure-grip trajectory already starts at the governed pose.
@@ -1975,6 +2056,8 @@ class WebSimSession:
         start = self._start(observation=True)
         if self.global_fb is not None:
             self.global_fb.on_exposure(start.obs_frame.origin_w[:2])
+        if self.loc_estimator is not None:
+            self.loc_estimator.on_exposure(start.obs_frame.origin_w[:2])
         params = {
             "fovy_deg": fovy,
             "obs_frame": start.obs_frame,

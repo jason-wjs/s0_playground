@@ -13,7 +13,7 @@ import torch
 
 from . import grip, terrain
 from .kinematics import Kinematics
-from .motion import CONTROL_DT, SPARSE5_ERR, MotionLib
+from .motion import CONTROL_DT, GLOBAL_ERR_DIM, SPARSE5_ERR, MotionLib
 from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, so3_log, yaw_mat
 from .sensing import SensingCfg, obs_noise
 
@@ -22,21 +22,30 @@ def state_dim(J: int) -> int:
     return 3 + 4 + 3 + 3 + J + J
 
 
-def obs_err_dim(interface: str = "joint", obs_err: str = "none") -> int:
-    """Size of the decoder-only block at the end of the observation (--interface sparse5 / --obs_err kp: MDP.kp_err)."""
-    return SPARSE5_ERR if interface == "sparse5" or obs_err == "kp" else 0
+def obs_err_dim(interface: str = "joint", obs_err: str = "none", global_err: str = "none") -> int:
+    """Size of the decoder-only block at the end of the observation (--interface sparse5 / --obs_err kp / --global_err anchor)."""
+    base = SPARSE5_ERR if interface == "sparse5" or obs_err == "kp" else 0
+    glob = GLOBAL_ERR_DIM if global_err == "anchor" else 0
+    return base + glob
 
 
-def obs_dim(J: int, interface: str = "joint", obs_err: str = "none") -> int:
-    return J + J + 3 + 3 + J + 6 + grip.hold_dim() + obs_err_dim(interface, obs_err)
+def obs_dim(J: int, interface: str = "joint", obs_err: str = "none", global_err: str = "none") -> int:
+    return J + J + 3 + 3 + J + 6 + grip.hold_dim() + obs_err_dim(interface, obs_err, global_err)
 
 
-def obs_scale(J: int, interface: str = "joint", obs_err: str = "none") -> torch.Tensor:
+def obs_scale(J: int, interface: str = "joint", obs_err: str = "none", global_err: str = "none") -> torch.Tensor:
     # normalization of the obs before the policy (qd and angular velocity are large)
     return torch.cat(
         (torch.ones(J), torch.full((J,), 0.1), torch.full((3,), 0.25), torch.ones(3), torch.ones(J), torch.ones(6),
-         torch.ones(grip.hold_dim()), torch.ones(obs_err_dim(interface, obs_err)))  # fmt: skip
+         torch.ones(grip.hold_dim()), torch.ones(obs_err_dim(interface, obs_err, global_err)))  # fmt: skip
     )
+
+
+def _z_rot_mat(yaw: torch.Tensor) -> torch.Tensor:
+    """Elementwise Z-axis rotation matrix (..., 3, 3) for angle tensor yaw (...)."""
+    c, s = torch.cos(yaw), torch.sin(yaw)
+    z, o = torch.zeros_like(c), torch.ones_like(c)
+    return torch.stack((c, -s, z, s, c, z, z, z, o), -1).reshape(yaw.shape + (3, 3))
 
 
 CONTACT_Z = 0.045  # ankle-roll link origin height below which a foot counts as in contact (as in tools/eval_metrics.py)
@@ -97,6 +106,12 @@ class RewardCfg:
     stillness_floor: float = 0.20
     stillness_world_w: float = 0.5
     """Tracking-gated stillness damping: suppresses joint velocity & action jitter once keypoint targets are met."""
+    # Optional unanchored world-frame accuracy kernels (0.0 = off in Round 1 causal baseline)
+    w_root_xy_fine: float = 0.0
+    root_xy_fine_std: float = 0.05
+    w_wrist_world: float = 0.0
+    wrist_world_std: float = 0.035
+    stillness_root_gate_m: float = 0.04
 
 
 def flatten_state(S) -> torch.Tensor:
@@ -134,16 +149,28 @@ def inv_dim(J: int) -> int:
 
 class MDP:
     def __init__(self, kin: Kinematics, motion: MotionLib, default_q: torch.Tensor, xi_dim: int,
-                 sensing: SensingCfg = SensingCfg(), cfg: RewardCfg = RewardCfg()):  # fmt: skip
+                 sensing: SensingCfg = SensingCfg(), cfg: RewardCfg = RewardCfg(),
+                 loc_drop_prob: float = 0.15, loc_bias_xy: float = 0.012,
+                 loc_bias_z: float = 0.004, loc_bias_yaw: float = 0.012):  # fmt: skip
         self.kin, self.motion, self.cfg = kin, motion, cfg
         self.default_q = default_q
+        self.loc_drop_prob = float(loc_drop_prob)
+        self.loc_bias_xy = float(loc_bias_xy)
+        self.loc_bias_z = float(loc_bias_z)
+        self.loc_bias_yaw = float(loc_bias_yaw)
         mid, half = (kin.q_lo + kin.q_hi) / 2, (kin.q_hi - kin.q_lo) / 2
         self.soft_lo, self.soft_hi = mid - half * cfg.soft_limit_factor, mid + half * cfg.soft_limit_factor
         dev = default_q.device
         J = default_q.shape[0]
         self.num_j = J
-        if not math.isfinite(cfg.stillness_gate_m) or cfg.stillness_gate_m <= 0.0:
-            raise ValueError(f"stillness_gate_m must be finite and > 0, got {cfg.stillness_gate_m}")
+        for name in ("root_pos_std", "root_xy_fine_std", "wrist_world_std", "stillness_gate_m", "stillness_root_gate_m"):
+            value = getattr(cfg, name)
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f"{name} must be finite and > 0, got {value}")
+        for name in ("w_root_xy_fine", "w_wrist_world"):
+            value = getattr(cfg, name)
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be finite and >= 0, got {value}")
         if not math.isfinite(cfg.w_torso_ori) or cfg.w_torso_ori < 0.0:
             raise ValueError(f"w_torso_ori must be finite and >= 0, got {cfg.w_torso_ori}")
         if not math.isfinite(cfg.torso_ori_std) or cfg.torso_ori_std <= 0.0:
@@ -153,7 +180,7 @@ class MDP:
         self._torso_idx: int | None = int(motion.kp[1]) if (motion.kp is not None and len(motion.kp) >= 2) else None
         if cfg.w_torso_ori > 0.0 and self._torso_idx is None:
             raise ValueError("w_torso_ori > 0 requires keypoint indices with a torso entry (e.g. sparse5 or obs_err='kp')")
-        if cfg.stillness_mode == "v2" and cfg.w_stillness > 0:
+        if cfg.stillness_mode in ("v2", "v3") and cfg.w_stillness > 0:
             # Kinematics in older engines exposes joint order through the motion library.
             names = getattr(kin, "joint_names", None) or getattr(motion, "joint_names", None) or ()
             groups = (("hip", "knee", "ankle"), ("waist",), ("shoulder", "elbow", "wrist"))
@@ -168,15 +195,16 @@ class MDP:
             )
         self.interface = motion.interface  # MotionLib.set_interface before the MDP is built
         self.obs_err = motion.obs_err
-        self.obs_dim, self.xi_dim = obs_dim(J, self.interface, self.obs_err), xi_dim
+        self.global_err = getattr(motion, "global_err", "none")
+        self.obs_dim, self.xi_dim = obs_dim(J, self.interface, self.obs_err, self.global_err), xi_dim
         self.critic_extra = J + len(kin.tracked_idx) * 3 + 3 + 6 + self.xi_dim
         if terrain.enabled:
             self.critic_extra += terrain.SCAN_DIM - terrain.XI_DIM
-        self.obs_noise = obs_noise(sensing, J, self.interface, self.obs_err).to(dev)
-        self.obs_scale = obs_scale(J, self.interface, self.obs_err).to(dev)
+        self.obs_noise = obs_noise(sensing, J, self.interface, self.obs_err, self.global_err).to(dev)
+        self.obs_scale = obs_scale(J, self.interface, self.obs_err, self.global_err).to(dev)
         self.wrists = [j for j, i in enumerate(kin.tracked_idx) if "_wrist_" in kin.body_names[i]]
         self._wrists_t = torch.tensor(self.wrists, dtype=torch.long, device=dev)
-        assert cfg.w_wrist == cfg.w_wrist_ori == 0 or len(self.wrists) == 2, self.wrists
+        assert cfg.w_wrist == cfg.w_wrist_ori == cfg.w_wrist_world == 0 or len(self.wrists) == 2, self.wrists
         assert cfg.wrist_frame in ("world", "pelvis"), cfg.wrist_frame
         # InstantTrack contact reward (training only): tracked-body indices of the feet, set by the trainer
         self._feet: list[int] = []
@@ -208,8 +236,18 @@ class MDP:
         self._legs_t = torch.tensor(self._legs, dtype=torch.long, device=self.default_q.device)
 
     # ---------------- observation ----------------
-    def obs(self, S, a_prev, xi, f) -> torch.Tensor:
-        """Noise-free proprioceptive observation (+ reference-relative root orientation)."""
+    def sample_loc_pert(self, n: int, device: torch.device | str) -> torch.Tensor:
+        """Sample per-episode / per-rollout localization bias & dropout (n, 6):
+        [bias_x, bias_y, bias_z, bias_yaw, loc_valid, loc_age_norm]. Zero host sync (CUDA-graph safe)."""
+        valid = (torch.rand((n, 1), device=device) >= self.loc_drop_prob).float()
+        b_xy = (2.0 * torch.rand((n, 2), device=device) - 1.0) * self.loc_bias_xy * valid
+        b_z = (2.0 * torch.rand((n, 1), device=device) - 1.0) * self.loc_bias_z * valid
+        b_yaw = (2.0 * torch.rand((n, 1), device=device) - 1.0) * self.loc_bias_yaw * valid
+        age = torch.where(valid > 0.5, torch.rand((n, 1), device=device) * 0.8, torch.ones((n, 1), device=device))
+        return torch.cat((b_xy, b_z, b_yaw, valid, age), -1)
+
+    def obs(self, S, a_prev, xi, f, loc_pert: torch.Tensor | None = None) -> torch.Tensor:
+        """Noise-free proprioceptive observation (+ reference-relative root orientation + decoder error block)."""
         p, R, v, w, q, qd = S
         Rt = R.transpose(-1, -2)
         dq0 = xi[..., 1 : 1 + q.shape[-1]]
@@ -219,7 +257,10 @@ class MDP:
         if grip.hold_dim():  # the hold flag (the interface's grasp command)
             o += (xi[..., grip.XI_ON : grip.XI_ON + 1],)
         if self.interface == "sparse5" or self.obs_err == "kp":
-            o += (self.kp_err(R, q - dq0, f),)
+            if self.global_err == "anchor":
+                o += (self.kp_and_global_err(p, R, v, q - dq0, f, loc_pert=loc_pert),)
+            else:
+                o += (self.kp_err(R, q - dq0, f),)
         return torch.cat(o, -1)
 
     def kp_err(self, R, q, f) -> torch.Tensor:
@@ -236,8 +277,42 @@ class MDP:
         e_R = so3_log(mm3(rR.transpose(-1, -2), bR))
         return torch.cat(((bp - rp)[..., 1:, :].flatten(-2), e_R[..., 1:, :].flatten(-2), e_R[..., 0, :]), -1)
 
+    def kp_and_global_err(self, p, R, v, q, f, loc_pert: torch.Tensor | None = None) -> torch.Tensor:
+        """Combined 27-dim local kp_err + 20-dim Anchor-style global error block in a single FK pass."""
+        m, kp = self.motion, self.motion.kp[1:]  # head, wrists, ankles
+        H_rob = yaw_mat(R)
+        bp, bR = self.kin.pose(mm3(H_rob.transpose(-1, -2), R), q, kp)
+        root_p, root_R = m.task_root(f)
+        kp_p, kp_R = m.keypoints(f)
+        Ht_ref = yaw_mat(root_R).transpose(-1, -2).unsqueeze(-3)
+        rp = mv3(Ht_ref, kp_p[..., 1:, :] - root_p.unsqueeze(-2))
+        rR = mm3(Ht_ref, kp_R[..., 1:, :, :])
+        e_R = so3_log(mm3(rR.transpose(-1, -2), bR))
+        local_err = torch.cat(((bp - rp)[..., 1:, :].flatten(-2), e_R[..., 1:, :].flatten(-2), e_R[..., 0, :]), -1)
+
+        if loc_pert is None:
+            p_est = p
+            H_est = H_rob
+            valid = torch.ones_like(p[..., :1])
+            age = torch.zeros_like(p[..., :1])
+        else:
+            p_est = p + loc_pert[..., 0:3]
+            H_est = mm3(_z_rot_mat(loc_pert[..., 3]), H_rob)
+            valid = loc_pert[..., 4:5]
+            age = loc_pert[..., 5:6]
+        H_est_t = H_est.transpose(-1, -2)
+        e_root = mv3(H_est_t, p_est - root_p).clamp(-0.5, 0.5) * valid
+        v_root = mv3(H_est_t, v).clamp(-3.0, 3.0) * valid
+        e_kp_glob = (bp[..., 1:, :] - mv3(H_est_t.unsqueeze(-3), kp_p[..., 2:, :] - p_est.unsqueeze(-2))).clamp(-0.5, 0.5).flatten(-2) * valid
+        return torch.cat((local_err, e_root, v_root, e_kp_glob, valid, age), -1)
+
     def add_noise(self, o: torch.Tensor) -> torch.Tensor:
-        return o + (2 * torch.rand_like(o) - 1) * self.obs_noise
+        noisy = o + (2 * torch.rand_like(o) - 1) * self.obs_noise
+        if self.global_err == "anchor":
+            # Keep localization-gated error features strictly zero when loc_valid == 0 (dropout / Re-locate)
+            valid = o[..., -2:-1]
+            noisy = torch.cat((noisy[..., :-GLOBAL_ERR_DIM], noisy[..., -GLOBAL_ERR_DIM:-2] * valid, o[..., -2:]), -1)
+        return noisy
 
     # ---------------- reward / termination ----------------
     def reward(
@@ -301,6 +376,19 @@ class MDP:
             aligned_R = mm3(task_dR, task_R)
         H_ref_yaw = yaw_mat(rR).unsqueeze(-3) if kp_dp is not None else None
         H_rob_yaw = yaw_mat(R).unsqueeze(-3) if kp_dp is not None else None
+        if c.w_root_xy_fine > 0 or c.stillness_mode == "v3":
+            e_rp_xy_task = (rp[..., :2] - p[..., :2]).square().sum(-1) if m.dual_ref else e_rp_xy
+            if c.w_root_xy_fine > 0:
+                r_track = r_track + c.w_root_xy_fine * torch.exp(-e_rp_xy_task / c.root_xy_fine_std**2)
+        if c.w_wrist_world > 0:
+            W = self._wrists_t
+            w_ref_world = mbp.index_select(-2, W)
+            if m.dual_ref:
+                w_ref_world = torch.where(mask, task_p[..., :2, :], w_ref_world)
+            if kp_dp is not None:
+                w_ref_world = w_ref_world + mv3(H_ref_yaw, kp_dp[..., :2, :])
+            e_wr_world = (w_ref_world - bp.index_select(-2, W)).square().sum(-1).mean(-1)
+            r_track = r_track + c.w_wrist_world * torch.exp(-e_wr_world / c.wrist_world_std**2)
         if c.w_wrist > 0 or c.w_wrist_ori > 0:
             W = self._wrists_t
             if c.wrist_frame == "pelvis":
@@ -366,7 +454,7 @@ class MDP:
         if c.w_stillness > 0:
             # Tracking-gated stillness damping (SparseToBody Sec. III-A)
             ref_speed = (m.root_v[f] ** 2).sum(-1) + 0.05 * (m.qd[f] ** 2).mean(-1)
-            if c.stillness_mode == "v2":
+            if c.stillness_mode in ("v2", "v3"):
                 # Include end-effector reference speed so active standing-base arm reaches are NOT misclassified as quiet.
                 ref_ee_sq = (
                     mbv.index_select(-2, self._ee_t).square().sum(-1).max(-1).values
@@ -380,9 +468,11 @@ class MDP:
                 ee_err = ((ref_bp.index_select(-2, self._ee_t) - bp.index_select(-2, self._ee_t)) ** 2).sum(-1).mean(-1)
             else:
                 ee_err = e_pos
-            if c.stillness_mode == "v2":
-                gate = quiet_ref * (c.stillness_floor + (1.0 - c.stillness_floor)
-                                    * torch.exp(-ee_err.detach() / (c.stillness_gate_m**2)))
+            if c.stillness_mode in ("v2", "v3"):
+                err_gate = torch.exp(-ee_err.detach() / (c.stillness_gate_m**2))
+                if c.stillness_mode == "v3":
+                    err_gate = err_gate * torch.exp(-e_rp_xy_task.detach() / (c.stillness_root_gate_m**2))
+                gate = quiet_ref * (c.stillness_floor + (1.0 - c.stillness_floor) * err_gate)
                 energy = qd.square() + (a - a_prev).square()
                 jitter = (energy.index_select(-1, self._still_idx) * self._still_weights).sum(-1)
                 pelvis_damp = torch.tanh((v[..., :2] ** 2).sum(-1) / 0.04)

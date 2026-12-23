@@ -82,7 +82,7 @@ class SensingCfg:
         return self.delay_hold_prob is not None or self.imu is not None or self.joint_vel_filter is not None
 
 
-def obs_noise(cfg: SensingCfg, J: int, interface: str = "joint", obs_err: str = "none") -> torch.Tensor:
+def obs_noise(cfg: SensingCfg, J: int, interface: str = "joint", obs_err: str = "none", global_err: str = "none") -> torch.Tensor:
     parts = [
         torch.full((J,), cfg.noise_joint_pos),
         torch.full((J,), cfg.noise_joint_vel),
@@ -97,6 +97,13 @@ def obs_noise(cfg: SensingCfg, J: int, interface: str = "joint", obs_err: str = 
         parts.append(torch.zeros(1))
     if interface == "sparse5" or obs_err == "kp":  # mdp.MDP.kp_err: 4 positions, 4 + 1 orientations
         parts += [torch.full((12,), cfg.noise_kp_pos), torch.full((15,), cfg.noise_kp_ori)]
+    if global_err == "anchor":  # e_root(3), v_root(3), e_kp_global(12), loc_valid(1), loc_age_norm(1)
+        parts += [
+            torch.full((3,), 0.005),
+            torch.full((3,), 0.08),
+            torch.full((12,), 0.006),
+            torch.zeros(2),
+        ]
     return torch.cat(parts)
 
 

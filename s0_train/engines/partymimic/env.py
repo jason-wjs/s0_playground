@@ -229,6 +229,8 @@ class TrackingSim:
                 self._nonsynth_uniform = non_bins.float() / non_bins.float().sum()
         self.done_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
         self.failed_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
+        self.loc_pert = torch.zeros(self.N, 6, device=dev)
+        self.loc_pert[:, 4] = 1.0  # default clean Global Oracle (valid=1, age=0, zero bias)
         self.reset(torch.arange(self.N, device=dev))
 
     @property
@@ -355,6 +357,12 @@ class TrackingSim:
             if seeded is not None:
                 self.grip.seeded[env_ids] = seeded
             self.grip.reset_masked(mask)
+        if self.mdp.global_err == "anchor":
+            if self.randomize:
+                self.loc_pert[env_ids] = self.mdp.sample_loc_pert(n, dev)
+            else:
+                self.loc_pert[env_ids] = 0.0
+                self.loc_pert[env_ids, 4] = 1.0
         self.obs_fresh.index_fill_(0, env_ids, True)
 
     def reset_masked(self, mask: torch.Tensor, frames: torch.Tensor | None = None):
@@ -433,6 +441,13 @@ class TrackingSim:
             self._place_terrain(self.xi[:, sl].unflatten(-1, (terrain.BOXES, terrain.BOX)))
         if self.grip is not None:
             self.grip.reset_masked(d)
+        if self.mdp.global_err == "anchor":
+            if self.randomize:
+                new_lp = self.mdp.sample_loc_pert(N, dev)
+            else:
+                new_lp = torch.zeros(N, 6, device=dev)
+                new_lp[:, 4] = 1.0
+            self.loc_pert.copy_(torch.where(d1, new_lp, self.loc_pert))
         self.obs_fresh |= d
 
     def _place_terrain(self, boxes: torch.Tensor, env_ids: torch.Tensor | None = None) -> None:
@@ -482,7 +497,8 @@ class TrackingSim:
         """Policy observation of the current state (training: noisy; eval: noise- and delay-free)."""
         S = self.state()
         if not self.pipe.stateful:
-            o = self.mdp.obs(S, self.a_prev, self.xi, self.f)
+            lp = self.loc_pert if self.mdp.global_err == "anchor" else None
+            o = self.mdp.obs(S, self.a_prev, self.xi, self.f, loc_pert=lp)
             self._obs = self.mdp.add_noise(o) if self.randomize else o
             return self._obs
         if self._obs_state is None or self.obs_fresh.any():

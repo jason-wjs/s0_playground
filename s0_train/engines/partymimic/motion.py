@@ -61,6 +61,9 @@ SPARSE5_FRAME = 9 + 6 + 4 * 9
 SPARSE5_ERR = 4 * 3 + 4 * 3 + 3
 # --obs_err (joint interface only): "kp" adds sparse5's keypoint-error block for the decoder
 OBS_ERRS = ("none", "kp")
+# --global_err (sparse5 only): "anchor" appends Anchor-style global root/velocity/4-limb error + loc validity/age
+GLOBAL_ERR_MODES = ("none", "anchor")
+GLOBAL_ERR_DIM = 3 + 3 + 4 * 3 + 1 + 1  # 20: e_root(3), v_root(3), e_kp_global(12), loc_valid(1), loc_age_norm(1)
 
 # Exact IsaacLab BFS 29-DoF joint order used by ECHO G1 `.npz` exports
 ECHO_G1_ISAACLAB_JOINTS: tuple[str, ...] = (
@@ -1854,10 +1857,12 @@ class MotionLib:
         tracked: tuple[str, ...],
         obs_err: str = "none",
         explicit_sparse5: tuple[str, ...] | None = None,
+        global_err: str = "none",
     ) -> None:
         assert interface in INTERFACES, interface
         assert obs_err in OBS_ERRS and (obs_err == "none" or interface == "joint"), (interface, obs_err)
-        self.interface, self.obs_err = interface, obs_err
+        assert global_err in GLOBAL_ERR_MODES and (global_err == "none" or interface == "sparse5"), (interface, global_err)
+        self.interface, self.obs_err, self.global_err = interface, obs_err, global_err
         if interface == "sparse5" or obs_err == "kp":
             self.kp = sparse5_bodies(tuple(tracked), explicit=explicit_sparse5)
             # Pre-materialized device index tensor so CUDA graph capture never copies a Python list from host

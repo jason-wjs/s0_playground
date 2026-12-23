@@ -59,6 +59,17 @@ parser.add_argument("--interface", type=str, default="joint", choices=("joint", 
 parser.add_argument("--obs_err", type=str, default="none", choices=("none", "kp"),
                     help="joint interface: kp = sparse5's wrist / ankle / head error block against the current reference "
                          "frame as a decoder input (newest step only, as sparse5's); computed from the deployed inputs")
+parser.add_argument("--global_err", type=str, default="none", choices=("none", "anchor"),
+                    help="sparse5 interface: anchor = append 20-dim Anchor-style global root/velocity/4-limb error + "
+                         "localization validity & age directly to the decoder input (encoder stays reference-only)")
+parser.add_argument("--loc_drop_prob", type=float, default=0.15,
+                    help="--global_err anchor: per-episode / per-rollout localization dropout probability (Re-locate mode)")
+parser.add_argument("--loc_bias_xy", type=float, default=0.012,
+                    help="--global_err anchor: uniform half-width of correlated XY localization bias (m)")
+parser.add_argument("--loc_bias_z", type=float, default=0.004,
+                    help="--global_err anchor: uniform half-width of correlated Z localization bias (m)")
+parser.add_argument("--loc_bias_yaw", type=float, default=0.012,
+                    help="--global_err anchor: uniform half-width of correlated yaw localization bias (rad)")
 parser.add_argument("--wrist_kernel", type=float, default=0.5,
                     help="weight of an extra wrist position kernel in the tracking reward (0 = off)")
 parser.add_argument("--wrist_std_mult", type=float, default=0.5,
@@ -256,7 +267,12 @@ parser.add_argument("--grip_est", type=float, default=1.0, help="--grip: weight 
 # ---- SparseToBody Sec. III-A Stage-2 Agentic-Editing Post-Training & Future-Pad ----
 parser.add_argument("--w_body_scale", type=float, default=1.0, help="Stage-2 scale on full-body tracking kernels")
 parser.add_argument("--w_root_pos", type=float, default=0.5, help="Weight on root position tracking kernel")
+parser.add_argument("--root_pos_std", type=float, default=0.3, help="Base root position kernel std before --std_scale (m)")
 parser.add_argument("--w_root_xy_scale", type=float, default=1.0, help="Stage-2 scale on horizontal pelvis error")
+parser.add_argument("--w_root_xy_fine", type=float, default=0.0, help="Unanchored fine horizontal pelvis kernel weight")
+parser.add_argument("--root_xy_fine_std", type=float, default=0.05, help="Unanchored fine horizontal pelvis kernel std (m)")
+parser.add_argument("--w_wrist_world", type=float, default=0.0, help="Unanchored world-frame wrist position kernel weight")
+parser.add_argument("--wrist_world_std", type=float, default=0.035, help="Unanchored world-frame wrist position kernel std (m)")
 parser.add_argument("--w_ankle", type=float, default=0.0, help="Stage-2 fine ankle position kernel weight")
 parser.add_argument("--ankle_std", type=float, default=0.04, help="Stage-2 ankle position kernel std (m)")
 parser.add_argument("--w_ankle_ori", type=float, default=0.0, help="Stage-2 fine ankle orientation kernel weight")
@@ -265,18 +281,29 @@ parser.add_argument("--w_torso_ori", type=float, default=0.0, help="Stage-2 fine
 parser.add_argument("--torso_ori_std", type=float, default=0.20, help="Stage-2 torso orientation kernel std (rad)")
 parser.add_argument("--w_foot_slip", type=float, default=0.0, help="Stage-2 stance-foot anti-slip penalty weight")
 parser.add_argument("--w_stillness", type=float, default=0.0, help="Stage-2 tracking-gated stillness damping weight")
-parser.add_argument("--stillness_mode", choices=("legacy", "v2"), default="legacy")
+parser.add_argument("--stillness_mode", choices=("legacy", "v2", "v3"), default="legacy")
 parser.add_argument("--stillness_floor", type=float, default=0.20)
 parser.add_argument("--stillness_world_w", type=float, default=0.5)
 parser.add_argument("--stillness_gate_m", type=float, default=0.04, help="Stage-2 stillness damping gate std (m)")
+parser.add_argument("--stillness_root_gate_m", type=float, default=0.04, help="v3 pelvis XY arrival gate std (m)")
 parser.add_argument("--future_pad_prob", type=float, default=0.0, help="Training-time future repeat-pad prob")
 parser.add_argument("--kp_perturb_pos", type=float, default=0.0, help="Stage-2 online keypoint pos perturb std (m)")
 parser.add_argument("--kp_perturb_ori", type=float, default=0.0, help="Stage-2 online keypoint ori perturb std (rad)")
 args = parser.parse_args()
 if args.max_episode_steps < 1:
     parser.error("--max_episode_steps must be positive")
-if not math.isfinite(args.stillness_gate_m) or args.stillness_gate_m <= 0.0:
-    parser.error("--stillness_gate_m must be finite and positive")
+if args.global_err != "none" and args.interface != "sparse5":
+    parser.error("--global_err anchor requires --interface sparse5")
+if not (0.0 <= args.loc_drop_prob <= 1.0):
+    parser.error("--loc_drop_prob must be in [0, 1]")
+for name in ("root_pos_std", "root_xy_fine_std", "wrist_world_std", "stillness_gate_m", "stillness_root_gate_m"):
+    value = getattr(args, name)
+    if not math.isfinite(value) or value <= 0.0:
+        parser.error(f"--{name} must be finite and positive")
+for name in ("w_root_xy_fine", "w_wrist_world", "loc_bias_xy", "loc_bias_z", "loc_bias_yaw"):
+    value = getattr(args, name)
+    if not math.isfinite(value) or value < 0.0:
+        parser.error(f"--{name} must be finite and nonnegative")
 if not math.isfinite(args.w_torso_ori) or args.w_torso_ori < 0.0:
     parser.error("--w_torso_ori must be finite and nonnegative")
 if args.w_torso_ori > 0.0 and args.interface != "sparse5" and args.obs_err != "kp":
@@ -285,7 +312,7 @@ if not math.isfinite(args.torso_ori_std) or args.torso_ori_std <= 0.0:
     parser.error("--torso_ori_std must be finite and positive")
 if not math.isfinite(args.w_root_pos) or args.w_root_pos < 0.0:
     parser.error("--w_root_pos must be finite and nonnegative")
-if args.stillness_mode == "v2":
+if args.stillness_mode in ("v2", "v3"):
     if not 0 <= args.stillness_floor <= 1:
         parser.error("--stillness_floor must be in [0, 1]")
     if not math.isfinite(args.stillness_world_w) or args.stillness_world_w < 0:
@@ -402,7 +429,9 @@ print(
     f"lazy_fk={motion.lazy_fk}, {motion.memory_bytes() / 2**30:.2f} GB",
     flush=True,
 )
-motion.set_interface(args.interface, robot.tracked_bodies, args.obs_err, explicit_sparse5=robot.sparse5_bodies)
+motion.set_interface(
+    args.interface, robot.tracked_bodies, args.obs_err, explicit_sparse5=robot.sparse5_bodies, global_err=args.global_err
+)
 motion.future_pad_prob = args.future_pad_prob
 motion.kp_perturb_pos = args.kp_perturb_pos
 motion.kp_perturb_ori = args.kp_perturb_ori
@@ -413,19 +442,24 @@ normalize_xi = layout.normalize
 _rc, _s = RewardCfg(), args.std_scale
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
           RewardCfg(body_pos_std=_rc.body_pos_std * _s, body_ori_std=_rc.body_ori_std * _s,
-                    root_pos_std=_rc.root_pos_std * _s, root_ori_std=_rc.root_ori_std * _s,
+                    root_pos_std=args.root_pos_std * _s, root_ori_std=_rc.root_ori_std * _s,
                     w_action_rate=args.w_action_rate,
                     w_wrist=args.wrist_kernel,
                     wrist_std=args.wrist_std or _rc.body_pos_std * _s * args.wrist_std_mult,
                     wrist_frame=args.wrist_frame, w_wrist_ori=args.wrist_ori_kernel, wrist_ori_std=args.wrist_ori_std,
                     w_rate_ref=-args.rate_ref, w_foot=args.foot_stance, contact_floor=args.contact_floor,
                     w_body_scale=args.w_body_scale, w_root_pos=args.w_root_pos, w_root_xy_scale=args.w_root_xy_scale,
+                    w_root_xy_fine=args.w_root_xy_fine, root_xy_fine_std=args.root_xy_fine_std,
+                    w_wrist_world=args.w_wrist_world, wrist_world_std=args.wrist_world_std,
+                    stillness_root_gate_m=args.stillness_root_gate_m,
                     w_ankle=args.w_ankle, ankle_std=args.ankle_std,
                     w_ankle_ori=args.w_ankle_ori, ankle_ori_std=args.ankle_ori_std,
                     w_torso_ori=args.w_torso_ori, torso_ori_std=args.torso_ori_std,
                     w_foot_slip=args.w_foot_slip, w_stillness=args.w_stillness,
                     stillness_gate_m=args.stillness_gate_m, stillness_mode=args.stillness_mode,
-                    stillness_floor=args.stillness_floor, stillness_world_w=args.stillness_world_w))
+                    stillness_floor=args.stillness_floor, stillness_world_w=args.stillness_world_w),
+          loc_drop_prob=args.loc_drop_prob, loc_bias_xy=args.loc_bias_xy,
+          loc_bias_z=args.loc_bias_z, loc_bias_yaw=args.loc_bias_yaw)
 if robot.wrist_bodies is not None:
     mdp.wrists = [robot.tracked_bodies.index(b) for b in robot.wrist_bodies]
 if GRIP:
@@ -630,6 +664,42 @@ def dr_surgery(ck: dict) -> dict:
     return ck
 
 
+def global_err_surgery(ck: dict) -> dict:
+    """--init --global_err anchor from a local-only sparse5 checkpoint: widen obs_norm and dec.0 with exact zero
+    weights on the 20 new decoder-only global error columns (iteration-0 policy is bit-identical to the parent), and
+    seed the 20 new obs_norm entries with physical scales matching kp_err so frozen RunningNorm stays well-scaled."""
+    from s0_train.engines.partymimic.motion import GLOBAL_ERR_DIM
+
+    ck = dict(ck)
+    pnew = pi.state_dict()
+    D1 = mdp.obs_dim
+    D0 = D1 - GLOBAL_ERR_DIM
+    dc_in_new = pnew["dec.0.weight"].shape[1]
+    dc_in_old = dc_in_new - GLOBAL_ERR_DIM
+    oc = torch.arange(D0, device=dev)
+    dc = torch.arange(dc_in_old, device=dev)
+    init_mean = torch.tensor([0.0] * 18 + [0.5, 0.5], dtype=torch.float32, device=dev)
+    init_var = torch.tensor([0.05**2] * 3 + [0.50**2] * 3 + [0.05**2] * 12 + [0.50**2, 0.50**2], dtype=torch.float32, device=dev)
+    for key in ("pi", "pi_live"):
+        sd = ck.get(key)
+        if sd is None:
+            continue
+        sd = _widen(sd, pnew, "dec.0", None, dc)
+        mean_new = pnew["obs_norm.mean"].clone()
+        var_new = pnew["obs_norm.var"].clone()
+        mean_new[oc] = sd["obs_norm.mean"]
+        var_new[oc] = sd["obs_norm.var"]
+        mean_new[D0:] = init_mean
+        var_new[D0:] = init_var
+        sd["obs_norm.mean"] = mean_new
+        sd["obs_norm.var"] = var_new
+        ck[key] = sd
+    if ck.get("pi_avg") is not None:
+        ck["pi_avg"] = None
+    print(f"--init --global_err anchor: widened policy (obs {D0} -> {D1}, dec.0 {dc_in_old} -> {dc_in_new}, zero-init)", flush=True)
+    return ck
+
+
 if args.resume:
     # needs the full training state: last.pt. "pi" is the Polyak average with --pi_ema (what evaluation uses), so the
     # live policy comes from "pi_live" and the average from "pi_avg"
@@ -666,11 +736,14 @@ elif args.init:
     assert "critic" in ck, f"--init {args.init}: no critic (use last.pt)"
     check_pruned(ck.get("args", {}), what=args.init)
     _grip_new = GRIP and not ck.get("args", {}).get("grip", False)
+    _global_err_new = args.global_err == "anchor" and ck.get("args", {}).get("global_err", "none") == "none"
     _dr_new = any(n in layout.slices and not ck.get("args", {}).get(_DR_ARG[n]) for n in DR_SLICES)
     assert not (_grip_new and _dr_new), (
         "--init: --grip and --dr_* both new to the checkpoint; fine-tune it with --grip first, then add --dr_*")
     if _grip_new:
         ck = grip_surgery(ck)
+    if _global_err_new:
+        ck = global_err_surgery(ck)
     ck = dr_surgery(ck)
     try:
         wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
@@ -719,11 +792,11 @@ def _wm_err(S_hat, s1, mask):
     return (e * mask).sum() / s1.shape[0], e[:, -1]
 
 
-def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g, z):
+def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g, z, loc_pert=None):
     a = pi(o_hist, g, z)
     S1 = wm.step(S, a, a_prev, xi_n)
     f1 = f + 1
-    o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1))
+    o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1, loc_pert=loc_pert))
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
     return S1, a, o_hist, f1
 
@@ -1088,13 +1161,15 @@ def policy_step():
     S = unflatten_state(s["s"])
     xi, f, a_prev = s["xi"], s["f"], s["a_prev"]
     xi_n = normalize_xi(xi)
+    B = args.pi_batch
+    loc_pert = mdp.sample_loc_pert(B, dev) if args.global_err == "anchor" else None
+    loc_pert_h = loc_pert.unsqueeze(1).expand(B, Hh, 6) if loc_pert is not None else None
     with torch.no_grad():
-        o_hist = mdp.obs(unflatten_state(h["s"]), h["a_prev"], h["xi"], h["f"])
+        o_hist = mdp.obs(unflatten_state(h["s"]), h["a_prev"], h["xi"], h["f"], loc_pert=loc_pert_h)
     o_hist = mdp.add_noise(o_hist)
     o_hist0 = o_hist
     set_requires_grad(wm, False)
     set_requires_grad(critic, False)
-    B = args.pi_batch
     G_all, Z_all, kp_dp, kp_dR = _imag_goals(f)
     g0, g = G_all[0], G_all[HZ]
     S0 = S
@@ -1107,7 +1182,7 @@ def policy_step():
         if GRIP:
             xi_n = normalize_xi(grip_xi(xi, gst, gzh, gvz))
             XNs.append(xi_n)
-        S, a_prev, o_hist, f = imag_step(S, o_hist, a_prev, f, xi, xi_n, G_all[t], Z_all[t])
+        S, a_prev, o_hist, f = imag_step(S, o_hist, a_prev, f, xi, xi_n, G_all[t], Z_all[t], loc_pert)
         if GRIP:
             gst, gc, gzh, gvz, rg = grip_imag(gst, gc, S)
             RG.append(rg)

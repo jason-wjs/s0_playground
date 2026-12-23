@@ -167,14 +167,32 @@ def _build_cases() -> list[dict[str, Any]]:
     return cases
 
 
-def run_probe(policy_yaml: Path, *, arm: str, b2_adapter_json: str | None = None) -> dict[str, Any]:
+def run_probe(policy_yaml: Path, *, arm: str, policy_loc_mode: str | None = None, b2_adapter_json: str | None = None) -> dict[str, Any]:
     t0 = time.monotonic()
     policy_yaml = policy_yaml.expanduser().resolve(strict=True)
-    adapter = make_adapter_config(
-        arm=arm,
-        policy_yaml=policy_yaml,
-        b2_adapter_json=b2_adapter_json,
-    )
+    if policy_loc_mode is not None:
+        from s0_bridge.agent_api.global_feedback import route_a_arm_config
+        from s0_bridge.runtime.route_b_adapter import make_route_b_adapter
+
+        gf_cfg = route_a_arm_config(arm) if arm else None
+        adapter = make_route_b_adapter(
+            policy_loc_mode=policy_loc_mode,
+            policy_yaml=policy_yaml,
+            global_feedback=None if gf_cfg is None else gf_cfg.to_dict(),
+        )
+    elif b2_adapter_json:
+        from dataclasses import replace as _replace
+        from s0_bridge.runtime.route_b_adapter import RouteBAdapterConfig
+
+        adapter = RouteBAdapterConfig.from_json(b2_adapter_json)
+        if adapter.policy_yaml is None:
+            adapter = _replace(adapter, policy_yaml=str(policy_yaml))
+    else:
+        adapter = make_adapter_config(
+            arm=arm,
+            policy_yaml=policy_yaml,
+            b2_adapter_json=b2_adapter_json,
+        )
 
     cases = _build_cases()
     rows: list[dict[str, Any]] = []
@@ -335,10 +353,11 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", type=Path, required=True)
     parser.add_argument("--arm", default="A4")
+    parser.add_argument("--policy-loc-mode", default=None)
     parser.add_argument("--b2-adapter-json", default=None)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
-    report = run_probe(args.policy, arm=args.arm, b2_adapter_json=args.b2_adapter_json)
+    report = run_probe(args.policy, arm=args.arm, policy_loc_mode=args.policy_loc_mode, b2_adapter_json=args.b2_adapter_json)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
     print(

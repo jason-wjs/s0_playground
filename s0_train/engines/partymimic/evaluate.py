@@ -88,7 +88,12 @@ kin = Kinematics(robot, dev)
 motion = MotionLib.from_dir(args.motion_dir or robot.motion_dir, robot, kin, dev)
 _args_json = os.path.join(os.path.dirname(args.ckpt) if args.ckpt else args.run_dir, "args.json")
 _run_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
-motion.set_interface(_run_args.get("interface", "joint"), robot.tracked_bodies, _run_args.get("obs_err") or "none")
+motion.set_interface(
+    _run_args.get("interface", "joint"),
+    robot.tracked_bodies,
+    _run_args.get("obs_err") or "none",
+    global_err=_run_args.get("global_err") or "none",
+)
 terrain.enabled = bool(_run_args.get("terrain"))
 grip.enabled = bool(_run_args.get("grip"))  # --grip policies: hold flag 0 throughout (no holds)
 if terrain.enabled:

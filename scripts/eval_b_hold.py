@@ -342,22 +342,42 @@ def _worst(rows):
 
 def run_b_hold(policy_yaml, *, robot="unitree_g1", mode="fast", online_com_guard=False, skip_latency=False,
                pd_source="policy", effort_source="policy", neck_mode="neutral_pd", allow_cross_robot=False,
-               feedback_mode="b0", reference_mode="baseline", route_a_arm=None, b2_adapter_json=None,
-               strict_b2=False):
+               feedback_mode="b0", reference_mode="baseline", route_a_arm=None, policy_loc_mode=None,
+               b2_adapter_json=None, strict_b2=False):
     policy_yaml = Path(policy_yaml).expanduser().resolve(strict=True)
     cases = scenarios(mode)
     seeds = range(3 if mode == "full" else 1)
     conditions = CONDITIONS if mode == "full" else ("dex3_1",)
     adapter_cfg = None
-    if b2_adapter_json or route_a_arm or strict_b2 or reference_mode != "baseline":
-        from s0_bridge.runtime.route_a_adapter import make_adapter_config
+    if policy_loc_mode is not None:
+        from s0_bridge.agent_api.global_feedback import route_a_arm_config
+        from s0_bridge.runtime.route_b_adapter import make_route_b_adapter
 
-        adapter_cfg = make_adapter_config(
-            arm=route_a_arm,
+        gf = None
+        if route_a_arm:
+            gf_cfg = route_a_arm_config(route_a_arm)
+            gf = None if gf_cfg is None else gf_cfg.to_dict()
+        adapter_cfg = make_route_b_adapter(
+            policy_loc_mode=policy_loc_mode,
             policy_yaml=policy_yaml,
             reference_mode=reference_mode,
-            b2_adapter_json=b2_adapter_json,
+            global_feedback=gf,
         )
+    elif b2_adapter_json or route_a_arm or strict_b2 or reference_mode != "baseline":
+        from s0_bridge.runtime.route_b_adapter import RouteBAdapterConfig
+        from s0_bridge.runtime.route_a_adapter import make_adapter_config
+
+        if b2_adapter_json:
+            adapter_cfg = RouteBAdapterConfig.from_json(b2_adapter_json)
+            if adapter_cfg.policy_yaml is None:
+                from dataclasses import replace as _replace
+                adapter_cfg = _replace(adapter_cfg, policy_yaml=str(policy_yaml))
+        else:
+            adapter_cfg = make_adapter_config(
+                arm=route_a_arm,
+                policy_yaml=policy_yaml,
+                reference_mode=reference_mode,
+            )
     report = {
         "suite": "B-Hold",
         "feedback_mode": feedback_mode,
@@ -421,6 +441,22 @@ def run_b_hold(policy_yaml, *, robot="unitree_g1", mode="fast", online_com_guard
                     palm_offsets=session._offsets,
                 )
                 session.loc_feed = build_localization_feed(adapter_cfg.global_feedback)
+            if (
+                adapter_cfg is not None
+                and hand == "none"
+                and hasattr(adapter_cfg, "policy_loc_mode")
+                and session.policy is not None
+                and getattr(session.policy, "expects_global_loc", False)
+            ):
+                from s0_bridge.runtime.route_b_adapter import build_policy_loc_estimator
+
+                session.loc_estimator, session.policy_loc_feed = build_policy_loc_estimator(
+                    session.model,
+                    session.bids,
+                    session.body.q,
+                    policy_loc_mode=str(adapter_cfg.policy_loc_mode),
+                    config=adapter_cfg.policy_loc_sensor_config,
+                )
             if adapter_cfg is not None and hand == "none" and adapter_cfg.reference_mode != "baseline":
                 from s0_bridge.runtime.b2_s0_adapter import build_g1_plus_preview
 
@@ -478,6 +514,7 @@ def main(argv=None):
         default="baseline",
     )
     parser.add_argument("--route-a-arm", default=None)
+    parser.add_argument("--policy-loc-mode", default=None)
     parser.add_argument("--b2-adapter-json", default=None)
     parser.add_argument("--strict-b2", action="store_true")
     add_control_args(parser)

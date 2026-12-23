@@ -52,6 +52,7 @@ class Sparse5PolicyConfig:
     joint_pos_upper: np.ndarray | None = None
     action_clip: float = 10.0
     grip: bool = False
+    global_err: str = "none"
     transition_duration_s: float = 2.0
     fade_out_duration_s: float = 2.0
     damping_kd: float = 8.0
@@ -80,6 +81,8 @@ class Sparse5PolicyConfig:
 
         inputs_cfg = raw.get("inputs", {})
         has_hold = "hold" in inputs_cfg if isinstance(inputs_cfg, dict) else ("hold" in inputs_cfg)
+        has_gloc = "global_loc" in inputs_cfg if isinstance(inputs_cfg, dict) else ("global_loc" in inputs_cfg)
+        global_err = str(raw.get("global_err", "anchor" if has_gloc else "none"))
         return cls(
             robot=str(raw["robot"]),
             interface=str(raw.get("interface", "sparse5")),
@@ -107,6 +110,7 @@ class Sparse5PolicyConfig:
             ),
             action_clip=float(raw.get("action_clip", 10.0)),
             grip=bool(raw.get("grip", has_hold)),
+            global_err=global_err,
             transition_duration_s=float(raw.get("transition_duration_s", 2.0)),
             fade_out_duration_s=float(raw.get("fade_out_duration_s", 2.0)),
             damping_kd=float(raw.get("damping_kd", 8.0)),
@@ -173,6 +177,7 @@ class Sparse5RuntimePolicy:
         )
         self._validate_onnx_signature()
         self.expects_hold = "hold" in self.module.input_names
+        self.expects_global_loc = "global_loc" in self.module.input_names
 
         target_names = tuple(target_joint_names) if target_joint_names is not None else config.joint_names
         self.mapper = JointMapper(config.joint_names, target_names, strict=strict_joint_mapping)
@@ -217,6 +222,10 @@ class Sparse5RuntimePolicy:
                 shape = self.module.input_shapes.get(name)
                 if shape and len(shape) == 1 and isinstance(shape[0], int) and shape[0] != expected_dim:
                     raise ValueError(f"ONNX input {name!r} dim {shape[0]} != expected {expected_dim}")
+        if "global_loc" in in_names and hasattr(self.module, "input_shapes"):
+            gshape = self.module.input_shapes.get("global_loc")
+            if gshape and len(gshape) == 1 and isinstance(gshape[0], int) and gshape[0] != 9:
+                raise ValueError(f"ONNX input 'global_loc' dim {gshape[0]} != expected 9")
         if "action" not in self.module.output_names:
             raise ValueError(f"ONNX model missing required output 'action'; got {self.module.output_names}")
         if hasattr(self.module, "output_shapes"):
@@ -319,6 +328,7 @@ class Sparse5RuntimePolicy:
         ref_kp: np.ndarray,
         *,
         hold: float = 0.0,
+        global_loc: np.ndarray | None = None,
         input_in_target_order: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Run one 50 Hz DeploySparse5 policy step.
@@ -383,6 +393,18 @@ class Sparse5RuntimePolicy:
         }
         if self.expects_hold:
             feed["hold"] = self.hold_hist.reshape(-1)
+        if self.expects_global_loc:
+            if global_loc is None:
+                # Fail-safe Re-locate fallback (loc_valid=0, age=1) when caller provides no localization
+                gl_arr = np.zeros(9, dtype=np.float32)
+                gl_arr[0:3] = ref_arr[0, 0, :3]
+                gl_arr[7] = 0.0
+                gl_arr[8] = 1.0
+            else:
+                gl_arr = np.asarray(global_loc, dtype=np.float32).reshape(9)
+                if not np.all(np.isfinite(gl_arr)):
+                    raise RuntimeError("Non-finite global_loc passed to Sparse5RuntimePolicy.step()")
+            feed["global_loc"] = gl_arr
 
         out = self.module(feed)
         raw_action = np.asarray(out["action"], dtype=np.float32).reshape(self.J)
@@ -413,6 +435,7 @@ class Sparse5RuntimePolicy:
         ref_kp: np.ndarray | None = None,
         *,
         hold: float = 0.0,
+        global_loc: np.ndarray | None = None,
     ) -> PolicyCommand:
         """Compute lifecycle-managed low-level joint command in target (hardware/sim) order."""
         n_target = len(self.mapper.to_names)
@@ -458,6 +481,7 @@ class Sparse5RuntimePolicy:
                 root_angvel_b,
                 ref_kp,
                 hold=hold,
+                global_loc=global_loc,
                 input_in_target_order=True,
             )
             return PolicyCommand(

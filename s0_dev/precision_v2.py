@@ -41,6 +41,7 @@ PRECISION_FAMILIES = (
     "interrupt_wait_resume",
 )
 STATIC, WALK, MIRROR, RESUME, WRENCH, INTERRUPT = PRECISION_FAMILIES
+P1_DYNAMIC_FAMILIES = (WALK, MIRROR, RESUME, INTERRUPT)
 SIDES = ("left", "right")
 LOADED = "dex3_1_load05kg"
 
@@ -84,9 +85,9 @@ def _nominal(command):
 
 def build_cases(split: str) -> list[PrecisionCase]:
     """Sample independently per case, sharing only the mirror pair's geometry."""
-    if split not in ("dev", "sealed"):
+    if split not in ("dev", "sealed", "sealed_v2"):
         raise ValueError(split)
-    n, namespace = (6, 10000) if split == "dev" else (20, 20000)
+    n, namespace = {"dev": (6, 10000), "sealed": (20, 20000), "sealed_v2": (20, 30000)}[split]
     cases = []
     for j, family in enumerate(PRECISION_FAMILIES):
         for i in range(n):
@@ -591,6 +592,69 @@ def _trial(session, case, probe, row):
         at = _arrival(target, _measured(session, tick), active)
         at["tick"] = tick + 1
         row["timepoints"][label] = at
+
+    # Exact per-frame sustained-3s precision evaluation (Route B P1 primary metric)
+    def _sustained_window_stats(t0: int, n_ticks: int, pos_mm_tol: float = 15.0, ori_deg_tol: float = 8.0):
+        t0 = max(0, min(t0, len(session.frames) - 1))
+        t1 = min(len(session.frames), t0 + n_ticks)
+        if t1 <= t0:
+            return {
+                "ticks": 0,
+                "start_ok": False,
+                "in_tol_frac": 0.0,
+                "max_consec_oob_ticks": n_ticks,
+                "max_consec_oob_ms": float(n_ticks * 1000.0 / HZ),
+                "ok": False,
+            }
+        in_tol = []
+        for idx in range(t0, t1):
+            at_f = _arrival(target, _measured(session, idx), active)
+            in_tol.append(at_f["world_palm_err_mm"] <= pos_mm_tol and at_f["world_palm_ori_deg"] <= ori_deg_tol)
+        max_oob = 0
+        cur_oob = 0
+        for ok_f in in_tol:
+            if ok_f:
+                cur_oob = 0
+            else:
+                cur_oob += 1
+                if cur_oob > max_oob:
+                    max_oob = cur_oob
+        frac = float(sum(in_tol)) / float(len(in_tol))
+        start_ok = bool(in_tol[0])
+        full_window = len(in_tol) >= n_ticks
+        passed_w = bool(full_window and start_ok and frac >= 0.95 and max_oob <= 5)
+        return {
+            "ticks": len(in_tol),
+            "start_ok": start_ok,
+            "in_tol_frac": round(frac, 6),
+            "max_consec_oob_ticks": int(max_oob),
+            "max_consec_oob_ms": round(float(max_oob * 1000.0 / HZ), 2),
+            "ok": passed_w,
+        }
+
+    dl_at = row["timepoints"]["deadline"]
+    row["deadline_palm_err_mm"] = dl_at["world_palm_err_mm"]
+    row["deadline_palm_ori_deg"] = dl_at["world_palm_ori_deg"]
+    row["deadline_pelvis_err_mm"] = dl_at["world_pelvis_err_mm"]
+    win_ticks = min(3 * HZ, case.post_ticks)
+    if case.wrench_ticks == 0 and win_ticks == 3 * HZ:
+        dl_tick = min(start + requested, end) - 1
+        arr_tick = end - 1
+        dl_s = _sustained_window_stats(dl_tick, 3 * HZ)
+        arr_s = _sustained_window_stats(arr_tick, 3 * HZ)
+        row["sustained_3s_deadline_frac"] = dl_s["in_tol_frac"]
+        row["sustained_3s_deadline_max_oob_ms"] = dl_s["max_consec_oob_ms"]
+        row["sustained_3s_deadline_window_ok"] = dl_s["ok"]
+        row["sustained_3s_arrival_frac"] = arr_s["in_tol_frac"]
+        row["sustained_3s_arrival_max_oob_ms"] = arr_s["max_consec_oob_ms"]
+        row["sustained_3s_arrival_window_ok"] = arr_s["ok"]
+    else:
+        row["sustained_3s_deadline_frac"] = None
+        row["sustained_3s_deadline_max_oob_ms"] = None
+        row["sustained_3s_deadline_window_ok"] = False
+        row["sustained_3s_arrival_frac"] = None
+        row["sustained_3s_arrival_max_oob_ms"] = None
+        row["sustained_3s_arrival_window_ok"] = False
     if case.family == RESUME:
         # Count from the first recovery tick, including any automatic slow-down.
         # The historical 1 s criterion checks both palms and the pelvis in position only.
@@ -700,6 +764,9 @@ def _run_case(session, case, feedback="b0", record_traces=False, include_offline
         governor_slew_mm=probe.slew_mm,
         timeout_tick=probe.timeout_tick,
     )
+    safe_ok = bool(row["status"] == "completed" and float(row["self_coll_pct"]) == 0.0)
+    row["p1_deadline_sustained_3s_ok"] = bool(safe_ok and row.get("sustained_3s_deadline_window_ok", False))
+    row["p1_arrival_sustained_3s_ok"] = bool(safe_ok and row.get("sustained_3s_arrival_window_ok", False))
     return row
 
 
@@ -802,8 +869,19 @@ def _family_summary(rows):
     result["total"] = len(rows)
     for mm, deg in ((15, 8), (25, 10)):
         result[f"arrived_{mm}mm_{deg}deg_pct"] = 100 * sum(_passed(r, mm, deg) for r in rows) / len(rows)
+    result["p1_deadline_sustained_3s_count"] = int(sum(bool(r.get("p1_deadline_sustained_3s_ok")) for r in rows))
+    result["p1_deadline_sustained_3s_pct"] = 100.0 * result["p1_deadline_sustained_3s_count"] / len(rows)
+    result["p1_arrival_sustained_3s_count"] = int(sum(bool(r.get("p1_arrival_sustained_3s_ok")) for r in rows))
+    result["p1_arrival_sustained_3s_pct"] = 100.0 * result["p1_arrival_sustained_3s_count"] / len(rows)
     for key, (field, percentile) in _QUANTILES.items():
         result[key] = float(np.percentile([r[field] for r in completed], percentile)) if completed else None
+    result["world_pelvis_p90_mm"] = (
+        float(np.percentile([r["world_pelvis_err_mm"] for r in completed], 90)) if completed else None
+    )
+    if completed and all(r.get("deadline_palm_err_mm") is not None for r in completed):
+        result["deadline_palm_p90_mm"] = float(np.percentile([r["deadline_palm_err_mm"] for r in completed], 90))
+    if completed and all(r.get("post_3s_palm_mm") is not None for r in completed):
+        result["post_3s_palm_p90_mm"] = float(np.percentile([r["post_3s_palm_mm"] for r in completed], 90))
     if rows[0]["family"] == MIRROR:
         result.update(_mirror(completed))
     return result
@@ -825,10 +903,40 @@ def summarize(rows):
     for row in rows:
         grouped.setdefault(row["family"], []).append(row)
     per_family = {k: _family_summary(v) for k, v in grouped.items()}
+    p1_rows = [r for r in rows if r["family"] in P1_DYNAMIC_FAMILIES]
+    p1_completed = [r for r in p1_rows if r["status"] == "completed"]
+    p1_dynamic = None
+    if p1_rows:
+        n_p1 = len(p1_rows)
+        dl_cnt = int(sum(bool(r.get("p1_deadline_sustained_3s_ok")) for r in p1_rows))
+        arr_cnt = int(sum(bool(r.get("p1_arrival_sustained_3s_ok")) for r in p1_rows))
+        p1_dynamic = {
+            "total": n_p1,
+            "completed": len(p1_completed),
+            "fell": int(sum(r["status"] == "fell" for r in p1_rows)),
+            "rejected": int(sum(r["status"] == "rejected" for r in p1_rows)),
+            "non_finite": int(sum(r["status"] == "non_finite" for r in p1_rows)),
+            "p1_deadline_sustained_3s_count": dl_cnt,
+            "p1_deadline_sustained_3s_pct": round(100.0 * dl_cnt / n_p1, 3),
+            "p1_arrival_sustained_3s_count": arr_cnt,
+            "p1_arrival_sustained_3s_pct": round(100.0 * arr_cnt / n_p1, 3),
+            "deadline_palm_p90_mm": (
+                float(np.percentile([r["deadline_palm_err_mm"] for r in p1_completed], 90)) if p1_completed else None
+            ),
+            "post_3s_palm_p90_mm": (
+                float(np.percentile([r["post_3s_palm_mm"] for r in p1_completed if r.get("post_3s_palm_mm") is not None], 90))
+                if p1_completed
+                else None
+            ),
+            "world_pelvis_p90_mm": (
+                float(np.percentile([r["world_pelvis_err_mm"] for r in p1_completed], 90)) if p1_completed else None
+            ),
+        }
     return {
         "per_family": per_family,
         "static_group": _group([per_family[STATIC]] if STATIC in per_family else []),
         "post_loco_contact_group": _group([v for k, v in per_family.items() if k != STATIC]),
+        "p1_dynamic_80": p1_dynamic,
     }
 
 

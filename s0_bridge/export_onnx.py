@@ -28,6 +28,8 @@ CONTROL_DT = 0.02
 GOAL_Q_OFFSET = 15
 SPARSE5_FRAME_DIM = 9 + 6 + 4 * 9  # 51
 SPARSE5_ERR_DIM = 4 * 3 + 4 * 3 + 3  # 27
+GLOBAL_ERR_DIM = 3 + 3 + 4 * 3 + 1 + 1  # 20
+GLOBAL_LOC_INPUT_DIM = 9  # [p_est(3), v_est(3), yaw_err_rad(1), loc_valid(1), loc_age_norm(1)]
 GRIP_EST_DIM = 3
 
 
@@ -129,6 +131,12 @@ def _yaw_mat(R: torch.Tensor) -> torch.Tensor:
     c, s = fx / n, fy / n
     o, one = torch.zeros_like(c), torch.ones_like(c)
     return torch.stack((c, -s, o, s, c, o, o, o, one), -1).reshape(R.shape[:-2] + (3, 3))
+
+
+def _z_rot_mat(yaw: torch.Tensor) -> torch.Tensor:
+    c, s = torch.cos(yaw), torch.sin(yaw)
+    o, one = torch.zeros_like(c), torch.ones_like(c)
+    return torch.stack((c, -s, o, s, c, o, o, o, one), -1).reshape(yaw.shape + (3, 3))
 
 
 def _mat_to_6d(R: torch.Tensor) -> torch.Tensor:
@@ -447,6 +455,7 @@ class DeploySparse5(nn.Module):
         kp: list[int],
         q0: list[float],
         grip: bool = False,
+        global_err: str = "none",
     ) -> None:
         super().__init__()
         self.pi = pi
@@ -458,6 +467,7 @@ class DeploySparse5(nn.Module):
         self.kin = kin
         self.kp = kp
         self.grip = grip
+        self.global_err = global_err
         self.register_buffer("q0", torch.tensor(q0, dtype=torch.float32))
         self.register_buffer("sel", torch.arange(1, K + 1, dtype=torch.long))
 
@@ -475,16 +485,38 @@ class DeploySparse5(nn.Module):
             dim=-1,
         ).reshape(1, -1)
 
-    def err(self, proprio: torch.Tensor, root_quat_hist: torch.Tensor, ref_kp: torch.Tensor) -> torch.Tensor:
+    def err(
+        self,
+        proprio: torch.Tensor,
+        root_quat_hist: torch.Tensor,
+        ref_kp: torch.Tensor,
+        global_loc: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         q = proprio.view(self.H, self.P)[-1, : self.J] + self.q0
         R = _quat_to_mat(root_quat_hist.view(self.H, 8)[-1, :4])
-        bp, bR = self.kin.pose(_mm3(_yaw_mat(R).transpose(-1, -2), R), q, self.kp[1:])
+        H_rob = _yaw_mat(R)
+        bp, bR = self.kin.pose(_mm3(H_rob.transpose(-1, -2), R), q, self.kp[1:])
         p, Rk = self._kp(ref_kp)
         Ht = _yaw_mat(Rk[0, 0]).transpose(-1, -2)
         rp = _mv3(Ht, p[0, 1:] - p[0, 0])
         rR = _mm3(Ht, Rk[0, 1:])
         e_R = _so3_log(_mm3(rR.transpose(-1, -2), bR))
-        return torch.cat(((bp - rp)[1:].flatten(), e_R[1:].flatten(), e_R[0]))
+        local_err = torch.cat(((bp - rp)[1:].flatten(), e_R[1:].flatten(), e_R[0]))
+        if self.global_err != "anchor":
+            return local_err
+        assert global_loc is not None, "global_loc [9] input required when global_err == 'anchor'"
+        gl = global_loc.reshape(GLOBAL_LOC_INPUT_DIM)
+        p_est = gl[0:3]
+        v_est = gl[3:6]
+        yaw_err = gl[6]
+        valid = torch.clamp(gl[7:8], 0.0, 1.0)
+        age = torch.clamp(gl[8:9], 0.0, 1.0)
+        H_est = _mm3(_z_rot_mat(yaw_err), H_rob)
+        H_est_t = H_est.transpose(-1, -2)
+        e_root = torch.clamp(_mv3(H_est_t, p_est - p[0, 0]), -0.5, 0.5) * valid
+        v_root = torch.clamp(_mv3(H_est_t, v_est), -3.0, 3.0) * valid
+        e_kp_glob = torch.clamp(bp[1:] - _mv3(H_est_t, p[0, 2:] - p_est), -0.5, 0.5).flatten() * valid
+        return torch.cat((local_err, e_root, v_root, e_kp_glob, valid, age))
 
     def obs(
         self,
@@ -492,10 +524,11 @@ class DeploySparse5(nn.Module):
         root_quat_hist: torch.Tensor,
         ref_kp: torch.Tensor,
         hold: torch.Tensor | None = None,
+        global_loc: torch.Tensor | None = None,
     ) -> torch.Tensor:
         qh = root_quat_hist.view(self.H, 8)
         rel = _mat_to_6d(_mm3(_quat_to_mat(qh[:, :4]).transpose(-1, -2), _quat_to_mat(qh[:, 4:])))
-        e = self.err(proprio, root_quat_hist, ref_kp).expand(self.H, -1)
+        e = self.err(proprio, root_quat_hist, ref_kp, global_loc=global_loc).expand(self.H, -1)
         parts: tuple[torch.Tensor, ...] = (proprio.view(self.H, self.P), rel)
         if hold is not None:
             parts = parts + (hold.view(self.H, 1),)
@@ -507,9 +540,18 @@ class DeploySparse5(nn.Module):
         proprio: torch.Tensor,
         root_quat_hist: torch.Tensor,
         ref_kp: torch.Tensor,
-        hold: torch.Tensor | None = None,
+        *extra: torch.Tensor,
     ):
-        o = self.obs(proprio, root_quat_hist, ref_kp, hold)
+        hold: torch.Tensor | None = None
+        global_loc: torch.Tensor | None = None
+        idx = 0
+        if self.grip:
+            hold = extra[idx]
+            idx += 1
+        if self.global_err == "anchor":
+            global_loc = extra[idx]
+            idx += 1
+        o = self.obs(proprio, root_quat_hist, ref_kp, hold=hold, global_loc=global_loc)
         a = self.pi(o, self.goal(ref_kp)).reshape(self.J)
         if not self.grip:
             return a
@@ -634,7 +676,14 @@ def load_checkpoint(
     H = int(args.get("hist", 10))
     grip_on = bool(args.get("grip", False))
     obs_err_mode = str(args.get("obs_err", "none"))
-    err_dim = SPARSE5_ERR_DIM if (interface == "sparse5" or obs_err_mode == "kp") else 0
+    global_err_mode = str(args.get("global_err", "none"))
+    if global_err_mode not in ("none", "anchor"):
+        raise ValueError(f"Unsupported global_err {global_err_mode!r}")
+    if global_err_mode == "anchor" and interface != "sparse5":
+        raise ValueError("global_err='anchor' requires interface='sparse5'")
+    err_dim = (SPARSE5_ERR_DIM if (interface == "sparse5" or obs_err_mode == "kp") else 0) + (
+        GLOBAL_ERR_DIM if global_err_mode == "anchor" else 0
+    )
 
     o_dim = 3 * J + 6 + 6 + (1 if grip_on else 0) + err_dim
     g_dim = K * SPARSE5_FRAME_DIM if interface == "sparse5" else K * (15 + 2 * J)
@@ -677,6 +726,7 @@ def load_checkpoint(
     args["hist"] = H
     args["grip"] = grip_on
     args["obs_err"] = obs_err_mode
+    args["global_err"] = global_err_mode
     return pi.eval(), args, spec
 
 
@@ -690,6 +740,7 @@ def build_deploy_yaml(
     input_shapes: dict[str, list[int]],
     output_shapes: dict[str, list[int]],
     grip: bool = False,
+    global_err: str = "none",
     action_clip: float = 10.0,
 ) -> dict[str, Any]:
     import mujoco
@@ -726,6 +777,7 @@ def build_deploy_yaml(
         "joint_pos_upper": j_hi,
         "action_clip": float(action_clip),
         "grip": bool(grip),
+        **({"global_err": str(global_err)} if global_err != "none" else {}),
         "standing_pelvis_z_m": float(spec.morphology.standing_pelvis_z_m),
         "arm_reach_m": float(spec.morphology.arm_reach_m),
         "inputs": input_shapes,
@@ -777,6 +829,7 @@ def export_checkpoint(
     P = 3 * J + 6
     grip_on = bool(args.get("grip", False))
     obs_err_mode = str(args.get("obs_err", "none"))
+    global_err_mode = str(args.get("global_err", "none"))
     q0 = spec.default_joint_pos_list()
     kin = TorchKinematics(spec, device="cpu")
 
@@ -793,22 +846,31 @@ def export_checkpoint(
 
     if iface == "sparse5":
         dep: nn.Module = DeploySparse5(
-            pi, H, K, J, kin, kin.sparse5_tracked_idx, q0, grip=grip_on
+            pi, H, K, J, kin, kin.sparse5_tracked_idx, q0, grip=grip_on, global_err=global_err_mode
         ).eval()
         # Generate physically plausible world keypoint poses (W+1, 6, 7)
         kp_p = torch.randn(K + 1, 6, 3, generator=g) * 0.2
         kp_p[:, :, 2] += spec.morphology.standing_pelvis_z_m
         kp_q = F.normalize(torch.randn(K + 1, 6, 4, generator=g), dim=-1)
         rk = torch.cat((kp_p, kp_q), dim=-1).reshape(-1)
+        inputs_list: list[torch.Tensor] = [prop, rq, rk]
+        input_names = ["proprio", "root_quat_hist", "ref_kp"]
+        output_names = ["action"]
         if grip_on:
             hold = (torch.rand(H, generator=g) < 0.5).float()
-            inputs: tuple[torch.Tensor, ...] = (prop, rq, rk, hold)
-            input_names = ["proprio", "root_quat_hist", "ref_kp", "hold"]
-            output_names = ["action", "load_est"]
-        else:
-            inputs = (prop, rq, rk)
-            input_names = ["proprio", "root_quat_hist", "ref_kp"]
-            output_names = ["action"]
+            inputs_list.append(hold)
+            input_names.append("hold")
+            output_names.append("load_est")
+        if global_err_mode == "anchor":
+            gl = torch.zeros(GLOBAL_LOC_INPUT_DIM, dtype=torch.float32)
+            gl[0:3] = kp_p[0, 0] + torch.randn(3, generator=g) * 0.03
+            gl[3:6] = torch.randn(3, generator=g) * 0.2
+            gl[6] = float(torch.randn((), generator=g).item()) * 0.05
+            gl[7] = 1.0
+            gl[8] = 0.25
+            inputs_list.append(gl)
+            input_names.append("global_loc")
+        inputs: tuple[torch.Tensor, ...] = tuple(inputs_list)
     else:
         dep = DeployJoint(
             pi,
@@ -863,6 +925,7 @@ def export_checkpoint(
         input_shapes=in_shapes,
         output_shapes=out_shapes,
         grip=grip_on,
+        global_err=global_err_mode,
         action_clip=action_clip,
     )
     yaml_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
