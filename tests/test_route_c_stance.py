@@ -110,6 +110,51 @@ def test_innovation_does_not_lock_residual_on_recovery():
         assert _tick(policy, pos, speed=speed) == pytest.approx(10., abs=3e-5)
 
 
+@pytest.mark.parametrize("release", ["invalid", "speed", "rotation", "qd", "ref", "jump", "reset"])
+def test_stance_zero_velocity_suppresses_only_output_and_immediately_releases(release):
+    pol = _policy(stance_xy_filter="innovation_zero_vxy")
+    original = _policy(stance_xy_filter="innovation")
+    ref = np.zeros((11, 6, 7), np.float32)
+    ref[:, :, 3] = 1.
+    xy = np.zeros(2)
+    speed = np.zeros(2)
+    for i in range(53):
+        raw = .012 * np.array([np.sin(i * .52), np.cos(i * .52)])
+        speed = .5 * (speed + raw)
+        xy += .02 * raw
+        loc = np.array([*xy, .75, *speed, .003, .012, 1., .4], dtype=np.float32)
+        loc[0] += .0002 * max(i - 12, 0)
+        gyro, qd = np.zeros(3), np.zeros(29)
+        if i == 51:
+            if release == "invalid":
+                loc[7] = 0.
+            elif release == "speed":
+                loc[4] = -.05
+            elif release == "rotation":
+                gyro[1] = .25
+            elif release == "qd":
+                qd[:] = .45
+            elif release == "ref":
+                ref[0, 4, 0] = .0001
+            elif release == "jump":
+                loc[1] += .012
+            else:
+                pol.reset_localization()
+                original.reset_localization()
+        unchanged = loc.copy()
+        for p in (original, pol):
+            p.step(np.zeros(29), qd, np.array([1., 0., 0., 0.]), gyro, ref, global_loc=loc)
+            np.testing.assert_array_equal(loc, unchanged)
+        expected = original.module.last.copy()
+        if 10 <= i <= 50:
+            expected[3:5] = 0.
+        np.testing.assert_array_equal(pol.module.last, expected)
+        # The estimator still sees the unmodified velocity, including the
+        # previous sample used to undo its exponential moving average.
+        if i == 50:
+            assert loc[0] - expected[0] == pytest.approx(.0076, abs=2e-7)
+
+
 @pytest.mark.parametrize("change", [{"ankle": .0001}, {"valid": 0}, {"mm": 23.}, {"reset": True}])
 def test_innovation_bound_and_frame_reset(change):
     policy = _policy(stance_xy_filter="innovation")

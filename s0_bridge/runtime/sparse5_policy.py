@@ -56,7 +56,7 @@ class Sparse5PolicyConfig:
     transition_duration_s: float = 2.0
     fade_out_duration_s: float = 2.0
     damping_kd: float = 8.0
-    stance_xy_filter: bool | Literal["innovation"] = False
+    stance_xy_filter: bool | Literal["innovation", "innovation_zero_vxy"] = False
 
     @property
     def num_joints(self) -> int:
@@ -142,8 +142,9 @@ class _StanceXYFilter:
     This cannot distinguish a slow common-mode foot slide from odometry drift.
     """
 
-    def __init__(self, *, innovation: bool = False) -> None:
-        self.innovation = innovation
+    def __init__(self, mode: bool | str) -> None:
+        self.innovation = mode in ("innovation", "innovation_zero_vxy")
+        self.zero_vxy = mode == "innovation_zero_vxy"
         self.reset()
 
     def reset(self) -> None:
@@ -197,6 +198,10 @@ class _StanceXYFilter:
                     self.delta *= .012 / max(.012, float(np.linalg.norm(self.delta)))
             out = packet.copy()
             out[:2] -= self.delta
+            if self.zero_vxy and self.quiet_ticks >= len(self.history):
+                # C4d tests a zero-velocity stance prior at the actor only.
+                # Keep raw odometry for bias estimation and motion detection.
+                out[3:5] = 0.
             return out
         if not fixed or moving or np.linalg.norm(xy - self.history[0]) > .006:
             self.history[:] = xy
@@ -269,15 +274,15 @@ class Sparse5RuntimePolicy:
         self._validate_onnx_signature()
         self.expects_hold = "hold" in self.module.input_names
         self.expects_global_loc = "global_loc" in self.module.input_names
-        if not isinstance(config.stance_xy_filter, bool) and config.stance_xy_filter != "innovation":
-            raise ValueError("stance_xy_filter must be a boolean or 'innovation'")
+        if not isinstance(config.stance_xy_filter, bool) and config.stance_xy_filter not in (
+            "innovation", "innovation_zero_vxy",
+        ):
+            raise ValueError("stance_xy_filter must be a boolean, 'innovation' or 'innovation_zero_vxy'")
         if config.stance_xy_filter and (
             not self.expects_global_loc or config.robot != "unitree_g1_plus" or config.control_freq_hz != 50.
         ):
             raise ValueError("stance_xy_filter requires 50 Hz G1 Plus global_loc input")
-        self._stance_filter = (
-            _StanceXYFilter(innovation=config.stance_xy_filter == "innovation") if config.stance_xy_filter else None
-        )
+        self._stance_filter = _StanceXYFilter(config.stance_xy_filter) if config.stance_xy_filter else None
 
         target_names = tuple(target_joint_names) if target_joint_names is not None else config.joint_names
         self.mapper = JointMapper(config.joint_names, target_names, strict=strict_joint_mapping)
