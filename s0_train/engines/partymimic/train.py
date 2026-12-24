@@ -65,6 +65,9 @@ parser.add_argument("--global_err", type=str, default="none", choices=("none", "
 parser.add_argument("--temporal_loc", action="store_true",
                     help="G1+ simulated localization packets and stance fusion in collection and imagination. "
                          "Replaces fixed loc_bias_* with the runtime noise profiles.")
+parser.add_argument("--align_reset_xy", action="store_true",
+                    help="Start the pelvis at command XY on flat ground. Keep all non-XY reset perturbations "
+                         "and subsequent disturbances. Used for matched localization ablations.")
 parser.add_argument("--loc_drop_prob", type=float, default=0.15,
                     help="--global_err anchor: per-episode / per-rollout localization dropout probability (Re-locate mode)")
 parser.add_argument("--loc_bias_xy", type=float, default=0.012,
@@ -313,6 +316,9 @@ if args.root_fine_xyz and not args.w_root_xy_fine > 0:
 if args.temporal_loc and (args.global_err != "anchor" or args.robot != "unitree_g1_plus"
                           or args.pipeline or args.sil != 0):
     parser.error("--temporal_loc requires G1+, --global_err anchor, --no-pipeline and --sil 0")
+if args.align_reset_xy and (args.global_err != "anchor" or args.robot != "unitree_g1_plus"
+                            or args.terrain or args.grip):
+    parser.error("--align_reset_xy requires G1+ with --global_err anchor, no terrain or grip")
 if args.root_window and (args.w_root_xy_fine <= 0 or args.horizon >= 50 or args.buffer_steps < 50
                          or args.pipeline or args.sil != 0):
     parser.error("--root_window requires a positive fine kernel, horizon <50, buffer >=50, --no-pipeline and --sil 0")
@@ -744,7 +750,7 @@ if args.resume:
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
     if ck["args"].get("anchor_only") != args.anchor_only:
         parser.error("--resume requires the original --anchor_only setting")
-    for key in ("root_window", "temporal_loc"):
+    for key in ("root_window", "temporal_loc", "align_reset_xy"):
         if ck["args"].get(key, False) != getattr(args, key):
             parser.error(f"--resume requires the original --{key} setting")
     check_pruned(ck.get("args", {}), what=args.resume)
@@ -1417,7 +1423,7 @@ mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(
 motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
                   max_episode_steps=args.max_episode_steps, div_k=args.div_k, div_tau=args.div_tau, synth_ratio=args.synth_ratio,
-                  aux_dr=args.aux_dr, resume_mix=args.resume_mix)
+                  aux_dr=args.aux_dr, resume_mix=args.resume_mix, align_reset_xy=args.align_reset_xy)
 print(f"robot: {robot.name}, policy={J}, auxiliary={robot.auxiliary_joint_names}, aux_dr={env.aux_dr}", flush=True)
 env.set_act_lag(*ACT_LAG)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}

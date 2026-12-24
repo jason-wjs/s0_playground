@@ -103,6 +103,26 @@ def test_batched_sensor_against_deployed_fusion_and_feed():
     assert deployed[2][0].stats["loc_dropout_ticks"] == 52
 
 
+def test_reset_xy_alignment_uses_command_without_changing_height_or_random_stream():
+    from types import SimpleNamespace
+
+    from s0_train.engines.partymimic.env import TrackingSim
+
+    targets = torch.tensor([[.1, .2, .71], [.3, -.4, .76]])
+    sim = SimpleNamespace(align_reset_xy=False, motion=SimpleNamespace(task_root=lambda f: (targets[f], None)))
+    p = torch.tensor([[.34, -.41, .73], [.05, .23, .77]])
+    before = p.clone()
+    frames = torch.tensor([1, 0])
+    assert TrackingSim._reset_position(sim, p, frames) is p
+    sim.align_reset_xy = True
+    rng = torch.random.get_rng_state()
+    result = TrackingSim._reset_position(sim, p, frames)
+    assert torch.equal(torch.random.get_rng_state(), rng)
+    assert torch.equal(result[:, :2], targets[frames, :2])
+    assert torch.equal(result[:, 2], p[:, 2])
+    assert torch.equal(p, before)
+
+
 def test_delay_and_reset_independent_of_absolute_origin():
     robot = get_robot("unitree_g1_plus")
     sim = TemporalLocalization(robot, Kinematics(robot, "cpu"), .1)

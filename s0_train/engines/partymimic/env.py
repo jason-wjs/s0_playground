@@ -123,7 +123,7 @@ class TrackingSim:
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, div_k: int = 0,
                  div_tau: float = 0.5, synth_ratio: float = 0.0, aux_dr: bool = False,
-                 resume_mix: float = 0.0):  # fmt: skip
+                 resume_mix: float = 0.0, align_reset_xy: bool = False):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
@@ -141,6 +141,7 @@ class TrackingSim:
         self.randomize = (not eval_mode) if randomize is None else randomize
         self.max_episode_steps = max_episode_steps if not eval_mode else 10**9
         self.reset_noise = reset_noise and not eval_mode
+        self.align_reset_xy = align_reset_xy and not eval_mode
         dev = self.device
         self.pol_idx = slice(0, self.J)
         self.aux_idx = slice(self.J, self.robot.num_joints)
@@ -319,6 +320,14 @@ class TrackingSim:
         max_f = torch.maximum(clip_start, clip_end - 1)
         return torch.minimum(f, max_f), bins
 
+    def _reset_position(self, p, frames):
+        # Command-relative localization cannot see a constant translation present
+        # before the first packet. Use the command pelvis even for dual references.
+        # Apply after drawing reset noise to preserve RNG consumption and height.
+        if not self.align_reset_xy:
+            return p
+        return torch.cat((self.motion.task_root(frames)[0][:, :2], p[:, 2:]), -1)
+
     def reset(self, env_ids: torch.Tensor, frames: torch.Tensor | None = None):
         if len(env_ids) == 0:
             return
@@ -344,6 +353,7 @@ class TrackingSim:
             if c.reset_joint_vel > 0:
                 qd = qd + torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel)
         q = torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
+        p = self._reset_position(p, frames)
         # mjlab's reset clears solver warm-start data and actuator targets, so it runs before the writes
         self.sim.reset(env_ids)
         self.scene.reset(env_ids)
@@ -419,6 +429,7 @@ class TrackingSim:
             if c.reset_joint_vel > 0:
                 qd = qd + torch.empty_like(qd).uniform_(-c.reset_joint_vel, c.reset_joint_vel)
         q = torch.clamp(q, self.mdp.kin.q_lo, self.mdp.kin.q_hi)
+        p = self._reset_position(p, frames)
         # Simulation.reset (solver warm start, controls, ...) of the masked worlds, before the writes
         sim = self.sim
         sim._reset_mask.copy_(d)

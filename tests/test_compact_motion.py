@@ -669,6 +669,21 @@ def test_p1_2_and_3_tracking_sim_explicit_reset_and_singleton_clip(
     env.reset_masked(mask, frames=explicit_f)
     assert env.start_bin.dtype == torch.long
 
+    # Command-relative resets must use the same XY in eager and graph collection.
+    # Use a nonzero task offset to distinguish the commanded from the teacher root.
+    env.align_reset_xy = True
+    teacher = motion.root_p[explicit_f].clone()
+    commands = motion.root_p + torch.tensor([.047, -.032, 0.], device=device)
+    monkeypatch.setattr(motion, "task_root", lambda f: (commands[f], motion.root_R[f]))
+    before = env.state()[0].clone()
+    env.reset_masked(mask, frames=explicit_f)
+    after = env.state()[0]
+    torch.testing.assert_close(after[~mask], before[~mask], atol=0, rtol=0)
+    torch.testing.assert_close(after[mask, :2], commands[explicit_f[mask], :2], atol=1e-5, rtol=0)
+    env.reset(ids, frames=explicit_f)
+    torch.testing.assert_close(env.state()[0][:, :2], commands[explicit_f, :2], atol=1e-5, rtol=0)
+    torch.testing.assert_close(motion.root_p[explicit_f], teacher, atol=0, rtol=0)
+
 
 def test_p1_4_atomic_cache_invalidates_on_middle_clip_change(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """[P1 #4] Modifying the middle clip of a 3-clip library invalidates the atomic cache and loads new values."""
