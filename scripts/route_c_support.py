@@ -35,7 +35,8 @@ class SupportVeto:
     level, continuous support with a 50 Hz policy and 500 Hz IMU.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, limit_rollback: bool = False) -> None:
+        self.limit_rollback = limit_rollback
         self._acc = np.empty((2000, 2))
         self._leg = np.empty((201, 2))
         self._history: deque[np.ndarray] = deque(maxlen=150)
@@ -81,6 +82,7 @@ class SupportVeto:
         if not stance.zero_vxy:
             raise ValueError("Requires the C4d stance filter")
         previous = stance.last_packet
+        old = stance.delta.copy() if self.limit_rollback else None
         reset = (packet[7] != 1 or previous is None or stance.last_ref is None
                  or not np.array_equal(stance.last_ref, ref[[0, 1, 4, 5]])
                  or np.linalg.norm(packet[:2] - previous[:2]) > .006)
@@ -94,9 +96,16 @@ class SupportVeto:
             self._hold = 100
         self.active = self._saved is not None
         if self.active:
-            stance.delta[:] = self._saved
+            if old is None:
+                stance.delta[:] = self._saved
+            else:
+                # C4f. Apply the stance filter's existing 0.5 mm per-tick
+                # bound to a rollback too. A packet reset still clears it.
+                change = self._saved - old
+                step = .0005 / max(.0005, float(np.linalg.norm(change)))
+                stance.delta[:] = old + step * change
             out = out.copy()
-            out[:2] = packet[:2] - self._saved
+            out[:2] = packet[:2] - stance.delta
             if not self.alarm:
                 self._hold -= 1
                 if self._hold == 0:

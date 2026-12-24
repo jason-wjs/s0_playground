@@ -72,6 +72,40 @@ def test_replay_localization_reset_clears_saved_rollback():
     np.testing.assert_array_equal(wrapped.step(packet, *inputs), packet)
 
 
+@pytest.mark.parametrize("limit, step_mm", [(False, 24.), (True, .5)])
+def test_rollback_during_motion_and_packet_reset(limit, step_mm):
+    """Reproduce opposite bias extremes, including an alarm on a moving tick."""
+    f = _StanceXYFilter("innovation_zero_vxy")
+    obj = SupportVeto(limit_rollback=limit)
+    packet = np.zeros(9, dtype=np.float32)
+    packet[7] = 1.
+    pose = np.zeros((6, 7))
+    gyro, qd = np.zeros(3), np.zeros(29)
+    for i in range(225):
+        # Build up +12 mm, hold it, then ramp back to -12 mm.
+        packet[0] = .0004 * np.clip(i-20, 0, 30) - .0004 * np.clip(i-100, 0, 60)
+        obj.step(f, packet, pose, gyro, qd)
+        obj.observe(*sample())
+    assert f.delta[0] == pytest.approx(-.012)
+    before = f.delta.copy()
+    gyro[0] = .21
+    obj.scores_mm[0] = [0., -6.]
+    out = obj.step(f, packet, pose, gyro, qd)
+    assert obj.active and obj.alarm and f.quiet_ticks == 0
+    assert abs(f.delta[0]-before[0])*1000 == pytest.approx(step_mm)
+    np.testing.assert_allclose(out[:2], packet[:2]-f.delta, atol=1.e-9)
+    obj.scores_mm[:] = 0.
+    for _ in range(48):
+        before = f.delta.copy()
+        obj.step(f, packet, pose, gyro, qd)
+        assert np.linalg.norm(f.delta - before) <= .000500001
+        assert np.linalg.norm(f.delta) <= .012000001
+    assert f.delta[0] == pytest.approx(.012)
+    packet[1] += .007
+    np.testing.assert_array_equal(obj.step(f, packet, pose, gyro, qd), packet)
+    assert not obj.active and not f.delta.any()
+
+
 @pytest.mark.parametrize("interruption", ["invalid", "jump", "command", "expire"])
 def test_only_rollback_recent_bias_then_release(interruption):
     obj = SupportVeto()

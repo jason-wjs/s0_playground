@@ -146,7 +146,7 @@ def run(s, args):
         target = s.judge_reference(s.sparse5_ref)[:, :3].copy()
         name = f"{source}_{dist}_{steps}"
         odom = s.odometry
-        guard = SupportVeto()
+        guard = SupportVeto(limit_rollback=args.arm == "C4f")
         integrator, module, stance = odom.integrate, pol.module, pol._stance_filter
         samples, legs, observations, velocity_gate, detector = [], [], [], [], []
         trajectory = {k: [] for k in ("platform", "qpos", "qvel", "xyz", "contacts", "collisions", "saturation")}
@@ -161,7 +161,7 @@ def run(s, args):
             samples.append(np.r_[odom.attitude, accel])
             return integrator(gyro, accel, dt)
 
-        measured = _ObservedStance(stance, guard if args.arm == "C4e" else None)
+        measured = _ObservedStance(stance, guard if args.arm in ("C4e", "C4f") else None)
         substeps = {k: [] for k in ("ctrl", "motor_force", "joint_torque", "joint_speed", "contact_flags")}
         physical_step = b.step
 
@@ -206,7 +206,7 @@ def run(s, args):
                 s._idle()
                 assert len(observations) == i+1 and len(samples) == 10*(i+1)
                 legs.append(site_position())
-                if args.arm == "C4e":
+                if args.arm in ("C4e", "C4f"):
                     group = np.asarray(samples[-10:])
                     guard.observe(group[:, :4], group[:, 4:], legs[-2], legs[-1])
                 hits = sum(1 for c in data.contact if support in c.geom and c.efc_address >= 0)
@@ -266,7 +266,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--policy", required=True, type=Path)
     p.add_argument("--staging-yaml", required=True, type=Path)
-    p.add_argument("--arm", required=True, choices=["B9a", "C4d", "C4e"])
+    p.add_argument("--arm", required=True, choices=["B9a", "C4d", "C4e", "C4f"])
     p.add_argument("--seed", required=True, type=int, choices=[7, 37, 83, 173])
     p.add_argument("--output", required=True, type=Path, help="New output stem for a JSON/NPZ pair")
     args = p.parse_args()
