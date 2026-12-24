@@ -730,11 +730,20 @@ def test_transfer_rejects_mixed_release_contracts(monkeypatch, tmp_path):
 
     adapter = {"reference_mode": "flow_palm_v4", "release_mode_variant": "v6.2"}
     run = dict(schema="s0.stability.v5", reference="flow_palm_v4", strict_b2_contract=True,
-               release_mode="v6.2", adapter_manifest=adapter, split="transfer_v2", manifest_sha256="case",
+               release_mode="v6", adapter_manifest=adapter, split="transfer_v2", manifest_sha256="case",
                mode="end_to_end", neck="sweep", feedback="b2", versions=[], limits={}, sources={})
     (tmp_path / "manifest.json").write_text(json.dumps(dict(run, release_mode="legacy")))
     with pytest.raises(ValueError, match="strict adapter"):
         sc.read_run(tmp_path)
+    sc._check_release(run)
+    with pytest.raises(ValueError, match="strict adapter"):
+        sc._check_release(dict(run, release_mode_variant="v6.1"))
+    for change in ({"reference": "baseline"}, {"route_a_arm": "A4"},
+                   *({"adapter_manifest": dict(adapter, **{key: "changed"})}
+                     for key in ("global_feedback", "policy_loc_mode", "policy_loc_sensor"))):
+        monkeypatch.setattr(sc, "read_run", lambda p: (dict(run, **change) if p == "candidate" else run, []))
+        with pytest.raises(ValueError, match="policy-only"):
+            sc.compare("parent", "candidate", policy_only=True)
     for change in ({"strict_b2_contract": False}, {"release_mode": "v5"}):
         monkeypatch.setattr(sc, "read_run", lambda p: (dict(run, **change) if p == "candidate" else run, []))
         with pytest.raises(ValueError, match="Different evaluation conditions"):

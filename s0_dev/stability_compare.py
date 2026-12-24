@@ -82,15 +82,24 @@ def _check_localization(result, rows):
             raise ValueError("Invalid localization tick coverage")
 
 
+def _check_release(header):
+    if header.get("strict_b2_contract"):
+        from s0_bridge.runtime.b2_s0_adapter import resolve_release_variant
+
+        adapter = header.get("adapter_manifest") or {}
+        release, variant = resolve_release_variant(
+            header.get("release_mode"), header.get("release_mode_variant"), strict_b2_contract=True
+        )
+        if (header.get("release_mode") != release or adapter.get("release_mode_variant") != variant
+                or header["reference"] != adapter.get("reference_mode")):
+            raise ValueError("Inconsistent strict adapter metadata")
+
+
 def read_run(path):
     header = json.loads((path / "manifest.json").read_text())
     if header.get("schema") != "s0.stability.v5" or header.get("reference") not in {"baseline", "flow", "flow_odom", "flow_palm", "flow_palm_v4"}:
         raise ValueError(f"Unsupported run schema or reference mode: {path}")
-    if header.get("strict_b2_contract"):
-        adapter = header.get("adapter_manifest") or {}
-        if (not header.get("release_mode") or header.get("release_mode") != adapter.get("release_mode_variant")
-                or header["reference"] != adapter.get("reference_mode")):
-            raise ValueError("Inconsistent strict adapter metadata")
+    _check_release(header)
     cases = header.pop("cases")
     result = json.loads((path / "result.json").read_text())
     if any(result.get(k) != v for k, v in header.items()) or header["manifest_sha256"] != digest(cases):
@@ -249,7 +258,18 @@ def summarize_op(rows, cases=None):
     )
 
 
-def compare(parent, candidate):
+def _contract(run):
+    adapter = run.get("adapter_manifest") or {}
+    info = {k: adapter.get(k) for k in ("policy_loc_mode", "policy_loc_sensor", "global_feedback",
+                                       "g1_plus_flow", "reference_mode", "release_mode_variant")}
+    return dict(reference=run["reference"], route_a_arm=run.get("route_a_arm"),
+                strict_b2_contract=run.get("strict_b2_contract", False),
+                release_mode=run.get("release_mode", "legacy"),
+                release_mode_variant=run.get("release_mode_variant"),
+                adapter=info)
+
+
+def compare(parent, candidate, *, policy_only=False):
     left, a = read_run(parent)
     right, b = read_run(candidate)
     for key in ("schema", "manifest_sha256", "split", "mode", "neck", "feedback", "versions", "limits", "sources"):
@@ -258,6 +278,12 @@ def compare(parent, candidate):
     for key, default in (("strict_b2_contract", False), ("release_mode", "legacy")):
         if left.get(key, default) != right.get(key, default):
             raise ValueError(f"Different evaluation conditions: {key}")
+    contracts = [_contract(left), _contract(right)]
+    if (left.get("strict_b2_contract")
+            and contracts[0]["adapter"]["release_mode_variant"] != contracts[1]["adapter"]["release_mode_variant"]):
+        raise ValueError("Different evaluation conditions: release_mode_variant")
+    if policy_only and contracts[0] != contracts[1]:
+        raise ValueError("Different reference or adapter settings in policy-only comparison")
     if left["mode"] == "fixed":
         for x, y in zip(a, b, strict=True):
             if {x["status"], y["status"]} & EVALUATOR_FAULTS:
@@ -288,6 +314,7 @@ def compare(parent, candidate):
         ),
     )
     return dict(parent=base, candidate=test, paired=change, valid=valid, split=left["split"], mode=left["mode"],
+                scope="policy_only" if policy_only else "system", contracts=contracts,
                 gain=gain, op_precision=op_precision, references=[left["reference"], right["reference"]],
                 manifest_sha256=left["manifest_sha256"], policies=[left["onnx"], right["onnx"]])
 
@@ -297,8 +324,9 @@ def main():
     parser.add_argument("parent", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--policy-only", action="store_true", help="Require identical reference and adapter settings")
     args = parser.parse_args()
-    result = compare(args.parent, args.candidate)
+    result = compare(args.parent, args.candidate, policy_only=args.policy_only)
     args.out.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     print(result["paired"], result["gain"], "valid", result["valid"])
     if not result["valid"]:
