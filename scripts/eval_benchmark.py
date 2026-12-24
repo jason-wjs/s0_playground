@@ -693,7 +693,7 @@ def _eval_sim2sim_stillness(evaluator: Any, policy: Any) -> dict[str, Any]:
         q_s, qd_s = evaluator.read_joint_state()
         quat_s, angvel_b = evaluator.read_root_imu()
         try:
-            q_target, _ = policy.step(q_s, qd_s, quat_s, angvel_b, ref_win, input_in_target_order=True)
+            q_target, _ = evaluator.policy_step(policy, q_s, qd_s, quat_s, angvel_b, ref_win)
         except Exception:
             completed, failure_code = False, "POLICY_ERR"
             break
@@ -1037,7 +1037,7 @@ def _rollout_sim2sim_clip(
         q_s, qd_s = evaluator.read_joint_state()
         quat_s, angvel_b = evaluator.read_root_imu()
         try:
-            q_target, _ = policy.step(q_s, qd_s, quat_s, angvel_b, ref_win, input_in_target_order=True)
+            q_target, _ = evaluator.policy_step(policy, q_s, qd_s, quat_s, angvel_b, ref_win)
         except Exception:
             if not fell:
                 fell, failure_code, t_fail = True, "POLICY_ERR", int(t)
@@ -1282,7 +1282,7 @@ def _eval_sim2sim_disturbance_test(
             q_s, qd_s = evaluator.read_joint_state()
             quat_s, angvel_b = evaluator.read_root_imu()
             try:
-                q_target, _ = policy.step(q_s, qd_s, quat_s, angvel_b, ref_win, input_in_target_order=True)
+                q_target, _ = evaluator.policy_step(policy, q_s, qd_s, quat_s, angvel_b, ref_win)
             except Exception:
                 stand_fell = True
                 break
@@ -2254,6 +2254,7 @@ def main(argv: list[str] | None = None) -> None:
         for opt_key in (
             "pelvis_pos_err_mm", "torso_ori_err_deg", "wrist_pos_err_mm",
             "policy_robot", "cross_robot_eval", "pd_source", "effort_source", "neck_mode",
+            "policy_loc_mode", "loc_ticks", "loc_fresh_ticks",
             "joint_names", "kp", "kd", "effort_limit", "action_scale", "auxiliary_joint_names",
             "auxiliary_kp", "auxiliary_kd", "auxiliary_effort_limit",
             "torque_saturation_pct", "velocity_saturation_pct", "neck_tracking",

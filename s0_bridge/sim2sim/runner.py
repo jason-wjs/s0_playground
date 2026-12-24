@@ -318,6 +318,8 @@ class Sim2SimEvaluator(JointControl):
         allow_cross_robot: bool = False,
     ) -> None:
         self.spec = spec
+        self._localization = None
+        self._loc_ticks = self._fresh_ticks = 0
         self.closed_chain = closed_chain
         self.control_freq_hz = float(control_freq_hz)
         self.physics_freq_hz = float(physics_freq_hz)
@@ -406,6 +408,7 @@ class Sim2SimEvaluator(JointControl):
         joint_pos: np.ndarray | None = None,
     ) -> None:
         self._action_queue.clear()
+        self._localization = None
         self.reset_control()
         self.last_step_blowup = False
         mujoco.mj_resetData(self.model, self.data)
@@ -449,6 +452,30 @@ class Sim2SimEvaluator(JointControl):
         """Compute standing world-frame sparse5 keypoints ``(6, 7)`` at default pose."""
         self.reset()
         return self.read_sparse5_keypoints()
+
+    def policy_step(self, policy, q, qd, attitude, gyro, ref_win, **kwargs):
+        """Drive global policies through the same simulated sensor as WebSimSession."""
+        if getattr(policy, "expects_global_loc", False):
+            if self._localization is None:
+                from s0_bridge.runtime.route_b_adapter import build_policy_loc_estimator
+
+                self._localization = build_policy_loc_estimator(self.model, self.sparse5_bids, self.j_qposadr)
+            estimator, feed = self._localization
+            t = float(self.data.time)
+            yaw = float(self.data.qpos[self.aux_q[1]]) if len(self.aux_q) >= 2 else 0.0
+            packet = feed.step(self.data.xpos[self.pelvis_body_id].copy(), neck_yaw_rad=yaw, sim_time_s=t)
+            loc = estimator.step(q, attitude, ref_win[0, 0, :3], loc_packet=packet, sim_time_s=t)
+            self._loc_ticks += 1
+            self._fresh_ticks += int(loc[7])
+            kwargs["global_loc"] = loc
+        return policy.step(q, qd, attitude, gyro, ref_win, input_in_target_order=True, **kwargs)
+
+    def metadata(self):
+        out = super().metadata()
+        if self._loc_ticks:
+            out.update(policy_loc_mode="superodom_nominal", loc_ticks=self._loc_ticks,
+                       loc_fresh_ticks=self._fresh_ticks)
+        return out
 
     def read_joint_state(self) -> tuple[np.ndarray, np.ndarray]:
         q = self.data.qpos[self.j_qposadr].astype(np.float32)
@@ -656,7 +683,7 @@ class Sim2SimEvaluator(JointControl):
             if policy is not None:
                 q, qd = self.read_joint_state()
                 quat_wxyz, angvel_b = self.read_root_imu()
-                q_target, _ = policy.step(q, qd, quat_wxyz, angvel_b, ref_win, input_in_target_order=True)
+                q_target, _ = self.policy_step(policy, q, qd, quat_wxyz, angvel_b, ref_win)
             else:
                 q_target = self.default_qpos
 
@@ -751,7 +778,7 @@ class Sim2SimEvaluator(JointControl):
                 if policy is not None:
                     q, qd = self.read_joint_state()
                     quat_wxyz, angvel_b = self.read_root_imu()
-                    q_target, _ = policy.step(q, qd, quat_wxyz, angvel_b, ref_win, hold=governor.last_hold, input_in_target_order=True)
+                    q_target, _ = self.policy_step(policy, q, qd, quat_wxyz, angvel_b, ref_win, hold=governor.last_hold)
                 else:
                     q_target = self.default_qpos
 

@@ -163,7 +163,7 @@ def _step_and_check(
         q, qd = evaluator.read_joint_state()
         quat_wxyz, angvel_b = evaluator.read_root_imu()
         try:
-            q_target, _ = policy.step(q, qd, quat_wxyz, angvel_b, ref_win, input_in_target_order=True)
+            q_target, _ = evaluator.policy_step(policy, q, qd, quat_wxyz, angvel_b, ref_win)
         except Exception:
             return evaluator.default_qpos.copy(), 0.0, True
         if not np.all(np.isfinite(q_target)):

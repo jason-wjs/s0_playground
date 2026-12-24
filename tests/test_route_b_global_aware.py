@@ -536,3 +536,37 @@ def test_b0_90deg_yaw_fusion_and_resolve_eval_adapter_and_historical_summarize()
     mdp_world = MDP(kin, motion, q0_t, xi_dim=1 + robot.num_joints, cfg=RewardCfg(w_root_xy_fine=1.5, w_wrist_world=2.0))
     assert abs((mdp_world.max_step_reward() - mdp_base.max_step_reward()) - (3.5 * 0.02)) < 1e-6
 
+
+
+def test_sim2sim_location_is_delayed_and_reset_per_clip():
+    from s0_bridge.sim2sim.runner import Sim2SimEvaluator
+
+    class Capture:
+        expects_global_loc = True
+
+        def step(self, *args, **kwargs):
+            assert kwargs.pop("input_in_target_order")
+            return kwargs
+
+    sim = Sim2SimEvaluator(get_robot_spec("unitree_g1_plus"))
+    policy = Capture()
+
+    def evaluate():
+        sim.reset()
+        ref = np.repeat(sim.read_sparse5_keypoints()[None], 11, axis=0)
+        packets = []
+        for tick in range(10):
+            sim.data.time = tick * 0.02
+            result = sim.policy_step(policy, *sim.read_joint_state(), *sim.read_root_imu(), ref)
+            packets.append(result["global_loc"])
+        return np.stack(packets)
+
+    packets = evaluate()
+    assert packets.shape == (10, 9)
+    np.testing.assert_array_equal(packets[:2, 7], 0)
+    np.testing.assert_array_equal(packets[2:, 7], 1)
+    np.testing.assert_array_equal(evaluate(), packets)
+    assert sim.metadata()["loc_fresh_ticks"] == 16
+    assert sim.metadata()["loc_ticks"] == 20
+    policy.expects_global_loc = False
+    assert sim.policy_step(policy, *sim.read_joint_state(), *sim.read_root_imu(), None) == {}

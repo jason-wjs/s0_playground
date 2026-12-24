@@ -220,6 +220,15 @@ def run_probe(
     ) as sess:
         desk_gid = sess.model.geom("desk_top").id
 
+        # Include the wrist link and its articulated descendants, never the other hand or torso.
+        hand_masks = {}
+        for side, bid in (("left", sess.bids[2]), ("right", sess.bids[3])):
+            in_hand = np.zeros(sess.model.nbody, dtype=bool)
+            in_hand[bid] = True
+            for body in range(bid + 1, sess.model.nbody):
+                in_hand[body] = in_hand[sess.model.body_parentid[body]]
+            hand_masks[side] = in_hand[sess.model.geom_bodyid] & sess.robot_geoms
+
         for idx, case in enumerate(cases):
             def run_one(c=case, seed=100 + idx):
                 sess._reset(seed)
@@ -262,9 +271,15 @@ def run_probe(
                             return {"case_id": c["case_id"], "status": ans["status"], "fell": bool(sess.fell), "passed": False}
 
                     hold_forces: list[float] = []
+                    hand_forces: list[float] = []
+                    gap = max_gap = 0
                     for _ in range(c["hold_ticks"]):
                         sess._idle()
                         hold_forces.append(_desk_contact_force_n(sess.model, sess.data, desk_gid, sess.robot_geoms))
+                        hand_force = _desk_contact_force_n(sess.model, sess.data, desk_gid, hand_masks[c["side"]])
+                        hand_forces.append(hand_force)
+                        gap = gap + 1 if hand_force < 5.0 else 0
+                        max_gap = max(max_gap, gap)
                         if sess.fell:
                             break
                     hold_peak_force = max(hold_forces) if hold_forces else 0.0
@@ -320,6 +335,10 @@ def run_probe(
                     "status": "completed" if not sess.fell else "fell",
                     "fell": bool(sess.fell),
                     "contact_verified": bool(contact_verified),
+                    "hand_hold_ticks": len(hand_forces),
+                    "hand_hold_5N_ticks": sum(f >= 5.0 for f in hand_forces),
+                    "hand_hold_max_below_5N_ms": max_gap * 20,
+                    "hand_hold_peak_N": round(max(hand_forces, default=0.0), 2),
                     "peak_desk_force_N": round(peak_force, 2),
                     "hold_peak_desk_force_N": round(hold_peak_force, 2),
                     "hold_force_growth_N": round(hold_force_growth, 2),
