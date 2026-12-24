@@ -56,6 +56,7 @@ class Sparse5PolicyConfig:
     transition_duration_s: float = 2.0
     fade_out_duration_s: float = 2.0
     damping_kd: float = 8.0
+    stance_xy_filter: bool = False
 
     @property
     def num_joints(self) -> int:
@@ -111,6 +112,7 @@ class Sparse5PolicyConfig:
             action_clip=float(raw.get("action_clip", 10.0)),
             grip=bool(raw.get("grip", has_hold)),
             global_err=global_err,
+            stance_xy_filter=raw.get("stance_xy_filter", False),
             transition_duration_s=float(raw.get("transition_duration_s", 2.0)),
             fade_out_duration_s=float(raw.get("fade_out_duration_s", 2.0)),
             damping_kd=float(raw.get("damping_kd", 8.0)),
@@ -129,6 +131,61 @@ class PolicyCommand:
     state: LifecycleState
     raw_action: np.ndarray
     load_est: np.ndarray | None = None
+
+
+class _StanceXYFilter:
+    """C4 experiment. Bound slow XY innovations during a quiet, fixed pose.
+
+    Only current/previous policy observations are used. The 9-D packet is
+    already expressed in the reference frame. A held target can still have a
+    nonzero tracking error, so lock to the measured position, never the goal.
+    This cannot distinguish a slow common-mode foot slide from odometry drift.
+    """
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.last_ref: np.ndarray | None = None
+        self.history = np.empty((10, 2), dtype=np.float64)
+        self.quiet_ticks = 0
+        self.anchor: np.ndarray | None = None
+        self.delta = np.zeros(2)
+
+    def step(self, packet: np.ndarray, ref: np.ndarray, gyro: np.ndarray, qd: np.ndarray) -> np.ndarray:
+        if packet[7] != 1.0:
+            self.reset()
+            return packet
+        xy = packet[:2]
+        # At 50 Hz a displacement of 6 mm in 200 ms is faster than the
+        # slow-drift profile. Also release immediately on sensed movement,
+        # including pushes before the delayed localization packet arrives.
+        fixed = self.last_ref is not None and np.array_equal(ref, self.last_ref)
+        self.last_ref = ref.copy()
+        moving = (np.linalg.norm(packet[3:6]) > .04 or np.linalg.norm(gyro) > .20
+                  or np.mean(qd * qd) > .4 ** 2)
+        if not fixed or moving or np.linalg.norm(xy - self.history[0]) > .006:
+            self.history[:] = xy
+            self.quiet_ticks = 0
+            self.anchor = None
+            return packet
+        self.history[:-1] = self.history[1:]
+        self.history[-1] = xy
+        self.quiet_ticks += 1
+        if self.quiet_ticks < len(self.history):
+            return packet
+        if self.anchor is None:
+            self.anchor = xy.copy()
+            self.delta.fill(0.)
+            return packet
+        # Short-memory displacement from velocity. No indefinite integration
+        # of bias. Never suppress more than 12 mm, even when stillness is
+        # misclassified. Height, velocity, yaw, validity and age stay intact.
+        self.delta = .85 * self.delta + .02 * packet[3:5]
+        shift = self.anchor + self.delta - xy
+        out = packet.copy()
+        out[:2] += shift * (.012 / max(.012, float(np.linalg.norm(shift))))
+        return out
 
 
 class Sparse5RuntimePolicy:
@@ -178,6 +235,13 @@ class Sparse5RuntimePolicy:
         self._validate_onnx_signature()
         self.expects_hold = "hold" in self.module.input_names
         self.expects_global_loc = "global_loc" in self.module.input_names
+        if not isinstance(config.stance_xy_filter, bool):
+            raise ValueError("stance_xy_filter must be a boolean")
+        if config.stance_xy_filter and (
+            not self.expects_global_loc or config.robot != "unitree_g1_plus" or config.control_freq_hz != 50.
+        ):
+            raise ValueError("stance_xy_filter requires 50 Hz G1 Plus global_loc input")
+        self._stance_filter = _StanceXYFilter() if config.stance_xy_filter else None
 
         target_names = tuple(target_joint_names) if target_joint_names is not None else config.joint_names
         self.mapper = JointMapper(config.joint_names, target_names, strict=strict_joint_mapping)
@@ -257,6 +321,8 @@ class Sparse5RuntimePolicy:
     # ---- Lifecycle transitions ---------------------------------------------
     def reset(self) -> None:
         self.proprio_hist.fill(0.0)
+        if self._stance_filter is not None:
+            self._stance_filter.reset()
         self.root_quat_hist.fill(0.0)
         self.root_quat_hist[:, 0] = 1.0
         self.root_quat_hist[:, 4] = 1.0
@@ -409,6 +475,8 @@ class Sparse5RuntimePolicy:
                 gl_arr = np.asarray(global_loc, dtype=np.float32).reshape(9)
                 if not np.all(np.isfinite(gl_arr)):
                     raise RuntimeError("Non-finite global_loc passed to Sparse5RuntimePolicy.step()")
+            if self._stance_filter is not None:
+                gl_arr = self._stance_filter.step(gl_arr, ref_arr[0], angvel_b, qd_pol)
             feed["global_loc"] = gl_arr
 
         out = self.module(feed)
