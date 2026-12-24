@@ -242,6 +242,7 @@ def _run_case(session, scenario, path, condition, seed):
         "hw_037m_clip_mm": None,
         "com_hip_shift_mm": None,
         "hold_ticks": 0,
+        "hold_self_coll_ticks": 0,
         "completed": False,
         "rejected": False,
         "error": None,
@@ -317,6 +318,7 @@ def _hold(session, probe, scenario, row):
             else:
                 session._idle()
             row["hold_ticks"] += 1
+            row["hold_self_coll_ticks"] += int(bool(session.frames[-1]["self_coll"]))
             if session.fell or not _finite(session):
                 return
             poses[i + 1] = session.sparse5_meas

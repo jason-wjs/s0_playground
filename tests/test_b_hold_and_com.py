@@ -249,6 +249,7 @@ def test_loaded_timeout_and_resume():
             lambda: _run_case(session, scenarios()[1], "hw_timeout_hold", "dex3_1_load05kg", 1)
         )
         assert result["completed"] and result["hold_ticks"] == 750
+        assert result["hold_self_coll_ticks"] == sum(bool(f["self_coll"]) for f in session.frames[-800:-50])
         assert result["timeout_tick"] == 13
         assert result["resume_ticks"] == 50 and result["resume_1s_palm_err_mm"] is not None
         assert not np.any(session.data.xfrc_applied)
