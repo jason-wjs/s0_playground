@@ -292,9 +292,17 @@ parser.add_argument("--stillness_root_gate_m", type=float, default=0.04, help="v
 parser.add_argument("--future_pad_prob", type=float, default=0.0, help="Training-time future repeat-pad prob")
 parser.add_argument("--kp_perturb_pos", type=float, default=0.0, help="Stage-2 online keypoint pos perturb std (m)")
 parser.add_argument("--kp_perturb_ori", type=float, default=0.0, help="Stage-2 online keypoint ori perturb std (rad)")
+parser.add_argument("--anchor_only", choices=("root", "pose", "motion"),
+                    help="freeze the deployed local parent and fit only new positional or kinematic decoder columns")
 parser.add_argument("--consistent_kp_edits", action="store_true",
                     help="Use the imagined goal edits for current and historical Anchor errors, too")
 args = parser.parse_args()
+if args.anchor_only and (args.global_err != "anchor" or args.grip or args.pi_opt != "adam" or args.pipeline
+                         or args.init_reset_wm or not (args.init or args.resume)):
+    parser.error("--anchor_only requires --init or matching --resume, --global_err anchor --pi_opt adam "
+                 "--no-pipeline, without --grip or --init_reset_wm")
+if args.anchor_only and (args.loc_drop_prob == 1 or not 0 <= args.pi_ema < 1):
+    parser.error("--anchor_only requires --loc_drop_prob < 1 and --pi_ema in [0, 1)")
 if args.root_fine_xyz and not args.w_root_xy_fine > 0:
     parser.error("--root_fine_xyz requires a positive --w_root_xy_fine")
 if args.resume_mix and args.grip and args.grip_seed > 0:
@@ -388,13 +396,14 @@ ldev = "cuda:1" if args.pipeline else dev  # the policy learner's GPU
 if args.dr_torsion == "auto":
     args.dr_torsion = "0.002,0.02" if args.robot.startswith("rp1") else ""
 os.makedirs(args.log_dir, exist_ok=True)
-json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
 
 robot = get_robot(args.robot)
 if args.wrist_payload is None:
     from s0_assets.registry import get_robot_spec
     args.wrist_payload = float(get_robot_spec(args.robot).morphology.wrist_payload_kg)
-    json.dump(vars(args), open(os.path.join(args.log_dir, "args.json"), "w"), indent=2)
+if not args.resume:
+    with open(os.path.join(args.log_dir, "args.json"), "w") as f_args:
+        json.dump(vars(args), f_args, indent=2)
 if args.wrist_payload > 0:
     robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, wrist_payload=args.wrist_payload,
                                                               payload_p0=args.payload_p0,
@@ -722,6 +731,8 @@ if args.resume:
     # live policy comes from "pi_live" and the average from "pi_avg"
     ck = torch.load(args.resume, map_location=dev, weights_only=False)
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
+    if ck["args"].get("anchor_only") != args.anchor_only:
+        parser.error("--resume requires the original --anchor_only setting")
     check_pruned(ck.get("args", {}), what=args.resume)
     wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
     pi_l.load_state_dict(ck.get("pi_live", ck["pi"]))
@@ -760,6 +771,10 @@ elif args.init:
     check_pruned(ck.get("args", {}), what=args.init)
     _grip_new = GRIP and not ck.get("args", {}).get("grip", False)
     _global_err_new = args.global_err == "anchor" and ck.get("args", {}).get("global_err", "none") == "none"
+    if args.anchor_only:
+        if not _global_err_new:
+            parser.error("--anchor_only must start from a local policy")
+        ck["pi_live"] = ck["pi"]  # start from deployed EMA, not the unaveraged training policy
     _dr_new = any(n in layout.slices and not ck.get("args", {}).get(_DR_ARG[n]) for n in DR_SLICES)
     assert not (_grip_new and _dr_new), (
         "--init: --grip and --dr_* both new to the checkpoint; fine-tune it with --grip first, then add --dr_*")
@@ -783,6 +798,14 @@ elif args.init:
         pi_avg.n_averaged.fill_(1)
     print(f"--init: weights of {args.init} (it {ck['iteration']})", flush=True)
     del ck
+
+
+if args.anchor_only:
+    pi.restrict_to_anchor(args.anchor_only)
+if args.resume:
+    # A rejected resume must not change the original run's metadata.
+    with open(os.path.join(args.log_dir, "args.json"), "w") as f_args:
+        json.dump(vars(args), f_args, indent=2)
 
 
 # per-component floors on the error normalization (pos, rot, lin vel, ang vel, q, qd increments)
@@ -1435,8 +1458,9 @@ def _collect_core():
     oh = CG["obs_hist"]
     oh_new = torch.where(fresh[:, None, None], o.unsqueeze(1).expand_as(oh), torch.cat((oh[:, 1:], o.unsqueeze(1)), 1))
     g = motion.goal(env.f, K)
-    pi.obs_norm.update(o)
-    pi.goal_norm.update(g)
+    if not args.anchor_only:
+        pi.obs_norm.update(o)
+        pi.goal_norm.update(g)
     a = pi(oh_new, g)
     a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
     out = env.step_core(a)

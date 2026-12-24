@@ -691,3 +691,31 @@ def test_fine_pelvis_xyz_uses_command_height_with_dual_reference():
         return mdp.reward(state, torch.arange(2), a, a)
 
     torch.testing.assert_close(reward(False) - reward(True), 0.02 * (1 - torch.exp(torch.tensor([0., -1.]))))
+
+
+@pytest.mark.parametrize("mode,n_active", [("root", 3), ("pose", 15), ("motion", 18)])
+def test_anchor_only_preserves_parent_on_missing_localization(mode, n_active):
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(521)
+        pi = Policy(50, 4, 3, hist=2, obs_err=47, enc_hidden=(8,), dec_hidden=(16,))
+        w = pi.dec[0].weight
+        with torch.no_grad():
+            w[:, -20:] = 0
+        pi.restrict_to_anchor(mode)
+        frozen = {k: v.clone() for k, v in pi.state_dict().items()}
+        opt = torch.optim.Adam(pi.parameters(), lr=1e-3)
+        obs, goal = torch.randn(16, 2, 50), torch.randn(16, 4)
+        lost = obs.clone()
+        lost[:, -1, -20:-2] = 0
+        parent = pi(lost, goal).detach()
+        for _ in range(2):
+            opt.zero_grad(set_to_none=True)
+            pi(obs, goal).square().mean().backward()
+            opt.step()
+        for k, v in pi.state_dict().items():
+            if k != "dec.0.weight":
+                assert torch.equal(v, frozen[k])
+        assert torch.equal(w[:, :-20], frozen["dec.0.weight"][:, :-20])
+        assert w[:, -20:].ne(0).any(0).sum() == n_active
+        assert torch.equal(parent, pi(lost, goal))
+        assert not torch.equal(parent, pi(obs, goal))

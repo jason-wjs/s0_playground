@@ -358,6 +358,26 @@ class Policy(nn.Module):
             self.register_buffer("kp_alpha", torch.tensor(kp_skip[0], dtype=torch.float32))
         self.aux = nn.Linear(z_dim, kp_aux) if kp_aux else None
 
+    def restrict_to_anchor(self, mode: str) -> None:
+        """Train a residual on the newest valid global features with zero-decay Adam.
+
+        Missing localization zeros the 18 measurements. Leaving validity and age
+        disconnected makes that input exactly the widened local parent.
+        """
+        from .motion import GLOBAL_ERR_DIM
+
+        if mode not in ("root", "pose", "motion") or self.est is not None or self.obs_err != 27 + GLOBAL_ERR_DIM:
+            raise ValueError("Expected Sparse5 Anchor without a grip estimator")
+        self.requires_grad_(False)
+        w = self.dec[0].weight.requires_grad_(True)
+        frozen = torch.ones(w.shape[1], device=w.device, dtype=torch.bool)
+        frozen[-GLOBAL_ERR_DIM:-17] = False  # root XYZ
+        if mode in ("pose", "motion"):
+            frozen[-14:-2] = False  # wrists and ankles
+        if mode == "motion":
+            frozen[-17:-14] = False  # root velocity
+        w.register_hook(lambda grad: grad.masked_fill(frozen, 0))
+
     def forward(self, obs_hist: torch.Tensor, goal: torch.Tensor, z: torch.Tensor | None = None) -> torch.Tensor:
         """obs_hist: (B, hist, obs_dim) noisy observations, newest last. ``z`` (optional) is
         ``encode(goal)`` computed beforehand."""
