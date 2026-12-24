@@ -103,13 +103,7 @@ def scenarios(mode="fast"):
     return cases
 
 
-def benchmark_online_latency(robot="unitree_g1", n=1000, enable_com_balance=False, *, feedback_mode="b0"):
-    """Time compilation alone. Alternate deterministic variations of all seven command families."""
-    if n < 1:
-        raise ValueError("n must be positive")
-    offset = [0.115, -0.047, 0] if robot == "unitree_g1_plus" else [0.11, -0.01, 0]
-    start = OnlineStartState.from_nominal(robot, hand_spec={"palm_offset_m": offset})
-    compiler = OnlineSparse5Compiler(enable_com_balance=enable_com_balance, g1_plus_motion=feedback_mode == "b2")
+def _latency_commands(n):
     commands = []
     wide = scenarios()[2].motion
     for i in range(20 + n):
@@ -124,6 +118,17 @@ def benchmark_online_latency(robot="unitree_g1", n=1000, enable_com_balance=Fals
             {"hands": {"left": {"home": True}, "right": {"home": True}}},
         )[i % 7]
         commands.append({"duration_s": 1.5, **command})
+    return commands
+
+
+def benchmark_online_latency(robot="unitree_g1", n=1000, enable_com_balance=False, *, feedback_mode="b0"):
+    """Time compilation alone. Alternate deterministic variations of all seven command families."""
+    if n < 1:
+        raise ValueError("n must be positive")
+    offset = [0.115, -0.047, 0] if robot == "unitree_g1_plus" else [0.11, -0.01, 0]
+    start = OnlineStartState.from_nominal(robot, hand_spec={"palm_offset_m": offset})
+    compiler = OnlineSparse5Compiler(enable_com_balance=enable_com_balance, g1_plus_motion=feedback_mode == "b2")
+    commands = _latency_commands(n)
     times = []
     for command in commands:
         t0 = perf_counter_ns()
