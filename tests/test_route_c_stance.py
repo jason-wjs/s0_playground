@@ -30,11 +30,12 @@ def _policy(**kw):
     return Sparse5RuntimePolicy(replace(cfg, **kw), onnx_module=_Recorder())
 
 
-def _tick(policy, mm, *, valid=1, gyro=0., qd=0., speed=0., target=0., future=0.):
+def _tick(policy, mm, *, valid=1, gyro=0., qd=0., speed=0., target=0., future=0., ankle=0.):
     loc = np.array([.016 + mm * .001, -.009, .75, speed, 0., 0., .005, valid, .4], dtype=np.float32)
     original = loc.copy()
     ref = np.zeros((11, 6, 7), np.float32)
     ref[:, :, 3] = 1.
+    ref[0, 5, 1] = ankle
     ref[0, 2, 0] = target
     ref[1:, 2, 0] = future
     policy.step(np.zeros(29), np.full(29, qd), np.array([1., 0., 0., 0.]),
@@ -82,3 +83,83 @@ def test_filter_requires_explicit_opt_in_and_compatible_model():
     for overrides in ({"stance_xy_filter": "false"}, {"control_freq_hz": 100.}, {"robot": "unitree_g1"}):
         with pytest.raises(ValueError, match="stance_xy_filter"):
             _policy(**({"stance_xy_filter": True} | overrides))
+
+
+def test_innovation_uses_leg_displacement_despite_wrist_servo_changes():
+    policy = _policy(stance_xy_filter="innovation")
+    speed, pos = 0., 0.
+    for i in range(181):
+        # Movement from stance kinematics, plus a separate localization ramp.
+        raw = .009 * np.cos(i / 8) if i > 20 else 0.
+        speed = .5 * (speed + raw)
+        pos += 20. * raw
+        noise = .2 * min(50, max(0, i - 20))
+        out = _tick(policy, pos + noise, speed=speed, target=i * .00001, future=-i)
+        assert out == pytest.approx(noise, abs=2e-5)
+
+
+def test_innovation_does_not_lock_residual_on_recovery():
+    policy = _policy(stance_xy_filter="innovation")
+    for i in range(71):
+        delta = _tick(policy, .2 * max(i - 20, 0))
+    assert delta == pytest.approx(10., abs=1e-5)
+    speed, pos = 0., 10.
+    for raw in [.15] * 10 + [0.] * 50 + [-.01] * 150 + [0.] * 120:
+        speed = .5 * (speed + raw)
+        pos += 20. * raw
+        assert _tick(policy, pos, speed=speed) == pytest.approx(10., abs=3e-5)
+
+
+@pytest.mark.parametrize("change", [{"ankle": .0001}, {"valid": 0}, {"mm": 23.}, {"reset": True}])
+def test_innovation_bound_and_frame_reset(change):
+    policy = _policy(stance_xy_filter="innovation")
+    for i in range(101):
+        out = _tick(policy, .2 * max(i - 20, 0))
+    assert out == pytest.approx(12., abs=1e-5)
+    if "reset" in change:
+        policy.reset()
+        change = {}
+    assert _tick(policy, **({"mm": 16.} | change)) == 0.
+    assert _tick(policy, 16.) == 0.
+
+
+@pytest.mark.parametrize("exposure", [False, True])
+def test_new_wait_origin_invalidates_small_bias_but_gaze_keeps_it(exposure):
+    import mujoco
+
+    from s0_assets.registry import get_robot_spec
+    from s0_bridge.agent_api.global_feedback import LocalizationPacket
+    from s0_bridge.runtime.route_b_adapter import GlobalLocEstimator
+
+    spec = get_robot_spec("unitree_g1_plus")
+    model = mujoco.MjModel.from_xml_path(str(spec.mjcf_path))
+    bids = [model.body(b).id for b in spec.sparse5_bodies]
+    enc = [int(model.jnt_qposadr[model.joint(j).id]) for j in spec.joint_names]
+    est = GlobalLocEstimator(model, bids, enc)
+    policy = _policy(stance_xy_filter="innovation")
+    ref = np.array([.016, -.009, .75])
+    q = np.array(spec.default_joint_pos_list())
+    quat = np.array([1., 0., 0., 0.])
+
+    def advance(i):
+        # Measured positions are in episode coordinates, not the reference frame.
+        pos = np.array([np.clip((i - 25) * .0001, 0., .005), 0., ref[2]])
+        pkt = LocalizationPacket(pos, 0., True, 0., i, i * .02)
+        obs = est.step(q, quat, ref, loc_packet=pkt, sim_time_s=i * .02)
+        return _tick(policy, 1000 * (float(obs[0]) - ref[0]))
+
+    for t in range(150):
+        value = advance(t)
+    assert value == pytest.approx(5., abs=.001)
+    assert not est.begin({"gaze": "ahead", "wait_s": 1.})
+    assert advance(150) == pytest.approx(5., abs=.001)
+    if exposure:
+        est.on_exposure(ref[:2])
+    history = policy.proprio_hist.copy()
+    assert est.begin({"wait_s": 2.}, use_exposure_anchor=exposure)
+    policy.reset_localization()
+    np.testing.assert_array_equal(history, policy.proprio_hist)
+    assert policy._initialized
+    for t in range(151, 252):
+        assert advance(t) == pytest.approx(0., abs=.001)
+        assert policy.module.last[0] == pytest.approx(ref[0], abs=1e-6)

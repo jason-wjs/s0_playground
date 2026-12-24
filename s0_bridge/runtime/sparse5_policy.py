@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Literal, Sequence
 
 import numpy as np
 import yaml
@@ -56,7 +56,7 @@ class Sparse5PolicyConfig:
     transition_duration_s: float = 2.0
     fade_out_duration_s: float = 2.0
     damping_kd: float = 8.0
-    stance_xy_filter: bool = False
+    stance_xy_filter: bool | Literal["innovation"] = False
 
     @property
     def num_joints(self) -> int:
@@ -142,7 +142,8 @@ class _StanceXYFilter:
     This cannot distinguish a slow common-mode foot slide from odometry drift.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, innovation: bool = False) -> None:
+        self.innovation = innovation
         self.reset()
 
     def reset(self) -> None:
@@ -151,6 +152,7 @@ class _StanceXYFilter:
         self.quiet_ticks = 0
         self.anchor: np.ndarray | None = None
         self.delta = np.zeros(2)
+        self.last_packet: np.ndarray | None = None
 
     def step(self, packet: np.ndarray, ref: np.ndarray, gyro: np.ndarray, qd: np.ndarray) -> np.ndarray:
         if packet[7] != 1.0:
@@ -160,10 +162,42 @@ class _StanceXYFilter:
         # At 50 Hz a displacement of 6 mm in 200 ms is faster than the
         # slow-drift profile. Also release immediately on sensed movement,
         # including pushes before the delayed localization packet arrives.
+        if self.innovation:
+            # The B2 palm servo continuously revises wrist targets even in
+            # idle. Test the commanded base, torso and both feet for stance.
+            ref = ref[[0, 1, 4, 5]]
         fixed = self.last_ref is not None and np.array_equal(ref, self.last_ref)
         self.last_ref = ref.copy()
         moving = (np.linalg.norm(packet[3:6]) > .04 or np.linalg.norm(gyro) > .20
                   or np.mean(qd * qd) > .4 ** 2)
+        if self.innovation:
+            previous = self.last_packet
+            self.last_packet = packet.copy()
+            if not fixed or previous is None or np.linalg.norm(xy - previous[:2]) > .006:
+                self.delta.fill(0.)
+                self.quiet_ticks = 0
+                self.history[:] = xy
+                return packet
+            # Keep a previously observed bias during a disturbance. Do not
+            # learn the transient or lock the body to its recovery position.
+            if moving or np.linalg.norm(xy - self.history[0]) > .006:
+                self.quiet_ticks = 0
+                self.history[:] = xy
+            else:
+                self.history[:-1] = self.history[1:]
+                self.history[-1] = xy
+                self.quiet_ticks += 1
+                if self.quiet_ticks >= len(self.history):
+                    # GlobalLocEstimator normally reports EMA(v_leg, .5).
+                    # Undo the EMA for just this interval. Only integrate
+                    # slow position increments unexplained by odometry.
+                    leg_step = .02 * (2. * packet[3:5] - previous[3:5])
+                    residual = xy - previous[:2] - leg_step
+                    self.delta += residual * (.0005 / max(.0005, float(np.linalg.norm(residual))))
+                    self.delta *= .012 / max(.012, float(np.linalg.norm(self.delta)))
+            out = packet.copy()
+            out[:2] -= self.delta
+            return out
         if not fixed or moving or np.linalg.norm(xy - self.history[0]) > .006:
             self.history[:] = xy
             self.quiet_ticks = 0
@@ -235,13 +269,15 @@ class Sparse5RuntimePolicy:
         self._validate_onnx_signature()
         self.expects_hold = "hold" in self.module.input_names
         self.expects_global_loc = "global_loc" in self.module.input_names
-        if not isinstance(config.stance_xy_filter, bool):
-            raise ValueError("stance_xy_filter must be a boolean")
+        if not isinstance(config.stance_xy_filter, bool) and config.stance_xy_filter != "innovation":
+            raise ValueError("stance_xy_filter must be a boolean or 'innovation'")
         if config.stance_xy_filter and (
             not self.expects_global_loc or config.robot != "unitree_g1_plus" or config.control_freq_hz != 50.
         ):
             raise ValueError("stance_xy_filter requires 50 Hz G1 Plus global_loc input")
-        self._stance_filter = _StanceXYFilter() if config.stance_xy_filter else None
+        self._stance_filter = (
+            _StanceXYFilter(innovation=config.stance_xy_filter == "innovation") if config.stance_xy_filter else None
+        )
 
         target_names = tuple(target_joint_names) if target_joint_names is not None else config.joint_names
         self.mapper = JointMapper(config.joint_names, target_names, strict=strict_joint_mapping)
@@ -319,10 +355,14 @@ class Sparse5RuntimePolicy:
         )
 
     # ---- Lifecycle transitions ---------------------------------------------
-    def reset(self) -> None:
-        self.proprio_hist.fill(0.0)
+    def reset_localization(self) -> None:
+        """Drop corrections in the old command frame without touching motor history."""
         if self._stance_filter is not None:
             self._stance_filter.reset()
+
+    def reset(self) -> None:
+        self.proprio_hist.fill(0.0)
+        self.reset_localization()
         self.root_quat_hist.fill(0.0)
         self.root_quat_hist[:, 0] = 1.0
         self.root_quat_hist[:, 4] = 1.0

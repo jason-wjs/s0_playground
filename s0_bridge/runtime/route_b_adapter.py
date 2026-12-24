@@ -194,14 +194,15 @@ class GlobalLocEstimator:
             self._exposure_loc_xy = adj
         self._exposure_ref_xy = None if ref_xy is None else np.asarray(ref_xy, dtype=np.float64).copy()
 
-    def begin(self, command: dict[str, Any], *, use_exposure_anchor: bool = False) -> None:
+    def begin(self, command: dict[str, Any], *, use_exposure_anchor: bool = False) -> bool:
+        """Return True when a new XY origin supersedes policy-side bias estimates."""
         cmd = command if isinstance(command, dict) else {}
         pure_gaze = (
             cmd.get("gaze") is not None
             and set(cmd.keys()) <= {"gaze", "duration_s", "wait_s", "observe_at", "pause_after_observe"}
         )
         if pure_gaze:
-            return
+            return False
         if use_exposure_anchor and self._exposure_loc_xy is not None:
             self._cmd_loc_origin_xy = self._exposure_loc_xy.copy()
             self._cmd_ref_origin_xy = (
@@ -214,6 +215,7 @@ class GlobalLocEstimator:
             self._cmd_loc_origin_xy = None
             self._cmd_ref_origin_xy = None
             self._needs_cmd_anchor = True
+        return True
 
     def _leg_pos_at_time(self, timestamp_s: float, fallback: np.ndarray) -> np.ndarray:
         if not self._leg_hist:

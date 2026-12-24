@@ -1817,7 +1817,8 @@ class WebSimSession:
                         preserve_wrist_corr=not bool(traj.notes.get("pure_grip_smooth")),
                     )
                 if self.loc_estimator is not None:
-                    self.loc_estimator.begin(command, use_exposure_anchor=use_exp)
+                    if self.loc_estimator.begin(command, use_exposure_anchor=use_exp):
+                        self.policy.reset_localization()
             if t == 0 and self.feedback_mode == "b2" and (self.preview is not None or traj.notes.get("pure_grip_smooth")):
                 # Either G1PlusPreview owns reference conditioning or the smooth
                 # pure-grip trajectory already starts at the governed pose.

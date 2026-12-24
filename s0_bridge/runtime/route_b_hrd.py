@@ -72,7 +72,8 @@ def activate_route_b_hrd_adapter(cfg: RouteBAdapterConfig):
         def prepare_motion(self, command_dict, observation_id, *, preview=False):
             result = prepare(self, command_dict, observation_id, preview=preview)
             if not preview and isinstance(result, tuple):
-                self._rb_estimator.begin(command_dict, use_exposure_anchor=observation_id is not None)
+                if self._rb_estimator.begin(command_dict, use_exposure_anchor=observation_id is not None):
+                    self._policy.reset_localization()
             return result
 
         def close_impl(self):
