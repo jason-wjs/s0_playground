@@ -32,6 +32,10 @@ for p in (V7_HOOK, ROOT, HRD_SRC, HRD_REPO, HRD_H15):
 
 
 def _make_adapter(arm: str, policy_yaml: Path, adapter_json: str | None = None, policy_loc_mode=None):
+    from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig
+
+    if Sparse5PolicyConfig.from_yaml(policy_yaml).global_err == "anchor" and policy_loc_mode is None:
+        raise ValueError("Global HRD policies require --policy-loc-mode (use relocate for the ablation)")
     if policy_loc_mode is not None:
         from s0_bridge.runtime.route_b_adapter import resolve_eval_adapter
 

@@ -438,7 +438,7 @@ SOURCE_PATTERNS = (
     "s0_data/agent_synth/online.py", "s0_data/agent_synth/core/*.py", "web/session.py",
     "web/composer.py", "s0_bridge/agent_api/governor.py", "s0_bridge/agent_api/motion_preview.py",
     "s0_bridge/agent_api/global_feedback.py", "s0_bridge/runtime/b2_s0_adapter.py",
-    "s0_bridge/runtime/route_a_adapter.py",
+    "s0_bridge/runtime/route_a_adapter.py", "s0_bridge/runtime/route_b_adapter.py",
     "s0_bridge/runtime/sparse5_policy.py", "s0_bridge/runtime/math_utils.py",
     "s0_data/agent_synth/dsl.py", "s0_assets/unitree_g1/motion_prior.json",
     "s0_assets/hands.py", "s0_assets/registry.py", "web/hand_adapter.py",
@@ -499,6 +499,15 @@ def main():
             reference_mode=args.reference,
             b2_adapter_json=args.b2_adapter_json,
         )
+    from s0_bridge.runtime.sparse5_policy import Sparse5PolicyConfig
+
+    if adapter_cfg and Path(adapter_cfg.policy_yaml).resolve() != policy_path:
+        parser.error("Adapter policy conflicts with --policy")
+    if args.split in ACCEPTANCE_SPLITS:
+        if getattr(adapter_cfg, "deployable_b2_loc", True) is not True:
+            parser.error("Final/transfer require deployable localization")
+        if Sparse5PolicyConfig.from_yaml(policy_path).global_err == "anchor" and not getattr(adapter_cfg, "policy_loc_mode", None):
+            parser.error("Specify the global policy localization mode explicitly")
     eff_ref = adapter_cfg.reference_mode if adapter_cfg is not None else args.reference
     options = dict(
         policy_yaml=policy_path,

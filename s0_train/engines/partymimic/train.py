@@ -837,7 +837,8 @@ def _imag_goals(f):
 
             kp_dR = so3_exp(torch.randn(B, 5, 3, device=f.device) * args.kp_perturb_ori)
             kp_dR_flat = kp_dR.unsqueeze(0).expand(HZ + 1, B, 5, 3, 3).reshape((HZ + 1) * B, 5, 3, 3)
-    G = motion.goal(fs, K, train_aug=True, kp_dp=kp_dp_flat, kp_dR=kp_dR_flat).view(HZ + 1, B, -1)
+    G = motion.goal(fs, K, train_aug=True, kp_dp=kp_dp_flat, kp_dR=kp_dR_flat,
+                    consistent_kp_edits=args.consistent_kp_edits).view(HZ + 1, B, -1)
     if args.ref_enc != "mlp":
         return G, [None] * HZ, kp_dp, kp_dR
     return G, pi.encode(G[:HZ].flatten(0, 1)).view(HZ, B, -1), kp_dp, kp_dR
@@ -1248,7 +1249,9 @@ def policy_step():
         loss = loss + args.sil * l_sil
         SIL_DIAG[1].copy_(l_sil.detach())
     if args.kp_aux > 0:
-        q_hat = pi.aux(pi.latent(o_hist0, G_all[0]))
+        # Joint labels describe the original, unpadded clip only.
+        aux_goal = motion.goal(s["f"], K) if args.consistent_kp_edits else G_all[0]
+        q_hat = pi.aux(pi.latent(o_hist0, aux_goal))
         l_kp = ((q_hat - (motion.q[motion.future_frames(s["f"], K)] - Q0).flatten(1)) ** 2).mean()
         loss = loss + args.kp_aux * l_kp
         KP_DIAG[0].copy_(l_kp.detach().sqrt())

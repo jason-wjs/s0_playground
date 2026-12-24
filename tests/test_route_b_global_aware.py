@@ -254,6 +254,28 @@ def test_global_err_zero_init_widening_and_onnx_export(tmp_path: Path):
     assert out_wide["inputs"]["global_loc"] == [GLOBAL_LOC_INPUT_DIM]
 
     # Verify Sparse5RuntimePolicy equivalence between local and zero-init widened ONNX
+    from scripts.eval_route_a_dojo import _make_adapter
+    from s0_dev.stability_compare import _check_localization
+
+    with pytest.raises(ValueError, match="require --policy-loc-mode"):
+        _make_adapter("A0", Path(out_wide["yaml"]))
+    result = {}
+    for mode in ("superodom_nominal", "relocate", "oracle_sim"):
+        manifest = _make_adapter("A0", Path(out_wide["yaml"]), policy_loc_mode=mode).manifest_metadata()
+        result.update(adapter_manifest=manifest, yaml=manifest["policy_yaml_sha256"], onnx=manifest["policy_onnx_sha256"])
+        fresh = 0 if mode == "relocate" else 98
+        stats = dict(ticks=100, loc_fresh_ticks=fresh, loc_dropout_ticks=100-fresh)
+        rows = [dict(status="completed", policy_loc_mode=mode, loc_stats=stats)]
+        if mode == "oracle_sim":
+            with pytest.raises(ValueError, match="Non-deployable"):
+                _check_localization(result, rows)
+        else:
+            _check_localization(result, rows)
+            with pytest.raises(ValueError, match="runtime policy"):
+                _check_localization(dict(result, onnx="bad"), rows)
+            stats["ticks"] = 101
+            with pytest.raises(ValueError, match="tick coverage"):
+                _check_localization(result, rows)
     pol_local = Sparse5RuntimePolicy.from_yaml(out_local["yaml"])
     pol_wide = Sparse5RuntimePolicy.from_yaml(out_wide["yaml"])
     assert not pol_local.expects_global_loc
@@ -551,8 +573,10 @@ def test_sim2sim_location_is_delayed_and_reset_per_clip():
     sim = Sim2SimEvaluator(get_robot_spec("unitree_g1_plus"))
     policy = Capture()
 
-    def evaluate():
-        sim.reset()
+    def evaluate(x=0.0):
+        pos = np.array(sim.spec.init_pos, dtype=float)
+        pos[0] += x
+        sim.reset(root_pos=pos)
         ref = np.repeat(sim.read_sparse5_keypoints()[None], 11, axis=0)
         packets = []
         for tick in range(10):
@@ -568,6 +592,10 @@ def test_sim2sim_location_is_delayed_and_reset_per_clip():
     np.testing.assert_array_equal(evaluate(), packets)
     assert sim.metadata()["loc_fresh_ticks"] == 16
     assert sim.metadata()["loc_ticks"] == 20
+    for x in (.020, .200):
+        shifted = evaluate(x)
+        shifted[:, 0] -= x
+        np.testing.assert_allclose(shifted, packets, rtol=0, atol=1e-6)
     policy.expects_global_loc = False
     assert sim.policy_step(policy, *sim.read_joint_state(), *sim.read_root_imu(), None) == {}
 
@@ -596,3 +624,23 @@ def test_edited_wrist_errors_agree_with_edited_reference_across_history():
     dropped = mdp.obs(S, q, xi, frames, loc_pert=torch.zeros(2, 3, 6), kp_dp=dp)
     assert not dropped[..., -20:-2].any()
     torch.testing.assert_close(mdp.obs(S, q, xi, frames), base)
+
+
+@pytest.mark.parametrize("elementwise", [True, False])
+def test_future_edits_follow_reference_turn(monkeypatch, elementwise):
+    from s0_train.engines.partymimic import rotations
+
+    monkeypatch.setattr(rotations, "ELEMENTWISE", elementwise)
+    kin = Kinematics(get_robot("unitree_g1_plus"), "cpu")
+    m = _TinyMotion(kin, get_robot_spec("unitree_g1_plus"))
+    m.future_frames = lambda f, k: f[:, None] + torch.arange(1, k + 1)
+    m.root_R[0] = torch.eye(3)
+    m.kp_R[1, 0] = so3_exp(torch.tensor([0., 0., math.pi / 2]))
+    dp = torch.zeros(1, 4, 3)
+    dp[0, 0, 0] = .012
+    f = torch.tensor([0])
+    base = MotionLib.goal(m, f, 2)
+    edited = MotionLib.goal(m, f, 2, kp_dp=dp, consistent_kp_edits=True)
+    torch.testing.assert_close((edited - base)[0, 15:18], torch.tensor([0., .012, 0.]))
+    old = MotionLib.goal(m, f, 2, kp_dp=dp)
+    torch.testing.assert_close((old - base)[0, 15:18], torch.tensor([.012, 0., 0.]))

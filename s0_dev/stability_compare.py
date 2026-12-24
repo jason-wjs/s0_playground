@@ -59,6 +59,29 @@ def low_stage_failed(stage):
     )
 
 
+def _check_localization(result, rows):
+    manifest = result.get("adapter_manifest") or {}
+    if manifest and any(manifest.get(f"policy_{key}_sha256") != result[key] for key in ("onnx", "yaml")):
+        raise ValueError("Adapter and runtime policy hashes differ")
+    mode = manifest.get("policy_loc_mode")
+    if mode:
+        from s0_bridge.runtime.route_b_adapter import verify_route_b_manifest
+
+        verify_route_b_manifest(manifest, manifest)
+        if mode == "oracle_sim" or manifest.get("deployable_b2_loc") is not True:
+            raise ValueError("Non-deployable policy localization")
+    for row in rows:
+        if row.get("policy_loc_mode") != mode:
+            raise ValueError("Localization evidence disagrees with manifest")
+        if not mode or row["status"] != "completed":
+            continue
+        stats = row.get("loc_stats") or {}
+        n, fresh = stats.get("ticks", 0), stats.get("loc_fresh_ticks", -1)
+        if (not 0 <= fresh <= n or n <= 0 or fresh + stats.get("loc_dropout_ticks", -1) != n
+                or (fresh == 0) != (mode in ("none", "relocate"))):
+            raise ValueError("Invalid localization tick coverage")
+
+
 def read_run(path):
     header = json.loads((path / "manifest.json").read_text())
     if header.get("schema") != "s0.stability.v5" or header.get("reference") not in {"baseline", "flow", "flow_odom", "flow_palm"}:
@@ -95,6 +118,8 @@ def read_run(path):
     if (result["passed"] != sum(not r["failed"] for r in rows)
             or result["completed"] != sum(r["status"] == "completed" for r in rows)):
         raise ValueError("Inconsistent pass or completion count")
+    if header["split"] in ACCEPTANCE_SPLITS:
+        _check_localization(result, rows)
     return result, rows
 
 

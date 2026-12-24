@@ -335,6 +335,8 @@ def run_probe(
                     "status": "completed" if not sess.fell else "fell",
                     "fell": bool(sess.fell),
                     "contact_verified": bool(contact_verified),
+                    "sustained_hand_pass": bool(passed and len(hand_forces) == 150
+                                                and sum(f >= 5 for f in hand_forces) >= 143 and max_gap <= 5),
                     "hand_hold_ticks": len(hand_forces),
                     "hand_hold_5N_ticks": sum(f >= 5.0 for f in hand_forces),
                     "hand_hold_max_below_5N_ms": max_gap * 20,
@@ -359,6 +361,7 @@ def run_probe(
         "policy_loc_mode": getattr(adapter, "policy_loc_mode", None),
         "adapter_manifest": adapter.manifest_metadata(),
         "passed": sum(int(r["passed"]) for r in rows),
+        "sustained_hand_passed": sum(bool(r.get("sustained_hand_pass")) for r in rows),
         "total": len(rows),
         "all_passed": all(r["passed"] for r in rows),
         "max_desk_force_N": max(r.get("peak_desk_force_N", 0.0) for r in rows),

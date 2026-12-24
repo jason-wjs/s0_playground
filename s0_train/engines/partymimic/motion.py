@@ -1928,6 +1928,7 @@ class MotionLib:
         kp_dp: torch.Tensor | None = None,
         kp_dR: torch.Tensor | None = None,
         teacher: bool = False,
+        consistent_kp_edits: bool = False,
     ) -> torch.Tensor:
         """Goal features from the reference only: K future frames relative to the current reference frame.
 
@@ -1955,7 +1956,13 @@ class MotionLib:
             r_mat = mm3(Hk, kp_R)  # (B, K, 6, 3, 3)
             if kp_dp is not None:
                 p = p.clone()
-                p[:, :, 2:] = p[:, :, 2:] + kp_dp.unsqueeze(1)
+                delta = kp_dp.unsqueeze(1)
+                if consistent_kp_edits:
+                    # Edits are local to each future heading, but goal features
+                    # are expressed in the current heading.
+                    future_yaw = yaw_mat(kp_R[:, :, 0]).unsqueeze(2)
+                    delta = mv3(Hk, mv3(future_yaw, delta))
+                p[:, :, 2:] = p[:, :, 2:] + delta
             if kp_dR is not None:
                 r_mat = r_mat.clone()
                 r_mat[:, :, 1:] = mm3(r_mat[:, :, 1:], kp_dR.unsqueeze(1))

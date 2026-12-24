@@ -422,6 +422,7 @@ class Sim2SimEvaluator(JointControl):
         self.data.qvel[:] = 0.0
         self.data.xfrc_applied[:] = 0.0
         mujoco.mj_forward(self.model, self.data)
+        self._loc_origin_xy = self.data.xpos[self.pelvis_body_id, :2].copy()
         if self.closed_chain and self.model.neq > 0:
             # Project parallel closed-chain auxiliary DOFs (motor shafts & pushrods) onto loop-closure
             # constraints at the requested serial pose before the first evaluation tick.
@@ -463,7 +464,10 @@ class Sim2SimEvaluator(JointControl):
             estimator, feed = self._localization
             t = float(self.data.time)
             yaw = float(self.data.qpos[self.aux_q[1]]) if len(self.aux_q) >= 2 else 0.0
-            packet = feed.step(self.data.xpos[self.pelvis_body_id].copy(), neck_yaw_rad=yaw, sim_time_s=t)
+            # The legs start at XY zero while delayed packets are still in flight.
+            pos = self.data.xpos[self.pelvis_body_id].copy()
+            pos[:2] -= self._loc_origin_xy
+            packet = feed.step(pos, neck_yaw_rad=yaw, sim_time_s=t)
             loc = estimator.step(q, attitude, ref_win[0, 0, :3], loc_packet=packet, sim_time_s=t)
             self._loc_ticks += 1
             self._fresh_ticks += int(loc[7])
