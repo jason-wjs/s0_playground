@@ -20,12 +20,23 @@ from typing import Any
 ENV_ADAPTER_SPEC = "HRD_B2_S0_ADAPTER_SPEC"
 
 
-def _spec_has_global_feedback(raw: str) -> bool:
+def _install_from_spec(raw: str) -> None:
     text = raw.strip()
     if text.startswith("@"):
         text = Path(text[1:]).read_text(encoding="utf-8")
     data = json.loads(text)
-    return isinstance(data, dict) and data.get("global_feedback") is not None
+    if "policy_loc_mode" in data:
+        from s0_bridge.runtime.route_b_hrd import install_route_b_hrd_adapter_global
+
+        install_route_b_hrd_adapter_global(text)
+    elif data.get("global_feedback") is not None:
+        from s0_bridge.runtime.route_a_adapter import RouteAAdapterConfig, install_route_a_hrd_adapter_global
+
+        install_route_a_hrd_adapter_global(RouteAAdapterConfig.from_dict(data))
+    else:
+        from s0_bridge.runtime.b2_s0_adapter import B2S0AdapterConfig, install_hrd_b2_s0_adapter_global
+
+        install_hrd_b2_s0_adapter_global(B2S0AdapterConfig.from_dict(data))
 
 
 class _PostImportEnvLoader(importlib.abc.Loader):
@@ -44,22 +55,7 @@ class _PostImportEnvLoader(importlib.abc.Loader):
         raw = os.environ.get(self._env_var, "").strip()
         if not raw:
             return
-        if _spec_has_global_feedback(raw):
-            from s0_bridge.runtime.route_a_adapter import (
-                RouteAAdapterConfig,
-                install_route_a_hrd_adapter_global,
-            )
-
-            cfg = RouteAAdapterConfig.from_json(raw)
-            install_route_a_hrd_adapter_global(cfg)
-        else:
-            from s0_bridge.runtime.b2_s0_adapter import (
-                B2S0AdapterConfig,
-                install_hrd_b2_s0_adapter_global,
-            )
-
-            cfg = B2S0AdapterConfig.from_json(raw)
-            install_hrd_b2_s0_adapter_global(cfg)
+        _install_from_spec(raw)
 
 
 class _LazyHrdEnvFinder(importlib.abc.MetaPathFinder):
@@ -107,22 +103,7 @@ def install_hrd_b2_s0_adapter_from_env_lazy(env_var: str = ENV_ADAPTER_SPEC) -> 
     if not raw:
         return False
     if "hrd.g1plus.session" in sys.modules:
-        if _spec_has_global_feedback(raw):
-            from s0_bridge.runtime.route_a_adapter import (
-                RouteAAdapterConfig,
-                install_route_a_hrd_adapter_global,
-            )
-
-            cfg = RouteAAdapterConfig.from_json(raw)
-            install_route_a_hrd_adapter_global(cfg)
-            return True
-        from s0_bridge.runtime.b2_s0_adapter import (
-            B2S0AdapterConfig,
-            install_hrd_b2_s0_adapter_global,
-        )
-
-        cfg = B2S0AdapterConfig.from_json(raw)
-        install_hrd_b2_s0_adapter_global(cfg)
+        _install_from_spec(raw)
         return True
     for finder in sys.meta_path:
         if isinstance(finder, _LazyHrdEnvFinder) and finder.env_var == env_var:

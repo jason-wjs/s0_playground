@@ -371,6 +371,8 @@ def _episode(s, case, traces, fixed):
                 compiled=raw, measured=measured, qpos=np.asarray([f["qpos"] for f in s.frames]),
                 sat=rec.sat, slip=rec.slip,
             )
+    if s.loc_estimator is not None:
+        row.update(policy_loc_mode=s._effective_policy_loc_mode, loc_stats=dict(s.loc_estimator.stats))
     return row
 
 
@@ -380,6 +382,8 @@ def _start(options):
     gfb_cfg = opts.pop("global_feedback_config", None)
     flow_ref = opts.pop("non_strict_flow_ref", None)
     _worker = _session(opts)
+    if opts.get("policy_loc_mode") and _worker._effective_policy_loc_mode != opts["policy_loc_mode"]:
+        raise ValueError("Requested localization feed is inactive")
     if flow_ref is not None:
         from s0_bridge.runtime.b2_s0_adapter import build_g1_plus_preview
 
@@ -463,12 +467,13 @@ def main():
     parser.add_argument("--reference", choices=("baseline", "flow", "flow_odom", "flow_palm", "flow_palm_v4"), default="baseline")
     parser.add_argument("--route-a-arm", default=None, help="Route A arm preset (A0, A0+, A1, A2, A3, A4, ...)")
     parser.add_argument("--b2-adapter-json", default=None, help="Serialized B2S0AdapterConfig JSON")
+    parser.add_argument("--policy-loc-mode", help="Localization feed for Route B policies")
     parser.add_argument("--traces", action="store_true")
     parser.add_argument("--fixed", type=Path, help="Directory of recorded post-governor NPZ windows")
     parser.add_argument("--limits", type=Path, help="Frozen event thresholds, required for final/transfer")
     parser.add_argument("--mass", type=float, choices=(.5, 1., 1.5), default=.5)
     args = parser.parse_args()
-    if args.fixed and (args.reference != "baseline" or args.route_a_arm or args.b2_adapter_json):
+    if args.fixed and (args.reference != "baseline" or args.route_a_arm or args.b2_adapter_json or args.policy_loc_mode):
         parser.error("Fixed replay bypasses reference generation")
     if args.split in ACCEPTANCE_SPLITS and (not args.limits or args.mass != .5 or args.fixed):
         parser.error("Final/transfer require limits and standard closed-loop conditions")
@@ -484,11 +489,12 @@ def main():
         traces.mkdir()
     policy_path = args.policy.resolve(strict=True)
     adapter_cfg = None
-    if args.route_a_arm or args.b2_adapter_json:
-        from s0_bridge.runtime.route_a_adapter import make_adapter_config
+    if args.route_a_arm or args.b2_adapter_json or args.policy_loc_mode:
+        from s0_bridge.runtime.route_b_adapter import resolve_eval_adapter
 
-        adapter_cfg = make_adapter_config(
-            arm=args.route_a_arm,
+        adapter_cfg = resolve_eval_adapter(
+            route_a_arm=args.route_a_arm,
+            policy_loc_mode=args.policy_loc_mode,
             policy_yaml=policy_path,
             reference_mode=args.reference,
             b2_adapter_json=args.b2_adapter_json,
@@ -509,6 +515,9 @@ def main():
         options["non_strict_flow_ref"] = eff_ref
     if adapter_cfg is not None and getattr(adapter_cfg, "global_feedback", None) is not None:
         options["global_feedback_config"] = adapter_cfg.global_feedback
+    if getattr(adapter_cfg, "policy_loc_mode", None) is not None:
+        options.update(policy_loc_mode=adapter_cfg.policy_loc_mode,
+                       policy_loc_sensor_config=adapter_cfg.policy_loc_sensor_config)
     source = source_hashes()
     header = dict(schema="s0.stability.v5", split=args.split, manifest_sha256=digest(cases),
                   mode="fixed" if args.fixed else "end_to_end", neck=args.neck, feedback="b2",
