@@ -652,12 +652,15 @@ def test_resume_mix_only_uses_valid_synthetic_recovery_bins():
     from s0_train.engines.partymimic.env import _resume_bins
 
     motion = SimpleNamespace(names=["dual_0_rb_crouch_hold_resume", "walk", "copy_rb_crouch_hold_resume"],
-                             bin_clip=torch.tensor([0, 0, 0, 1, 2]))
+                             bin_clip=torch.tensor([0, 0, 0, 1, 2]), clip_len=torch.tensor([150, 25, 1]))
     valid_syn = torch.tensor([True, True, False, True, False])
     p = _resume_bins(motion, valid_syn)
     torch.testing.assert_close(p, torch.tensor([0.5, 0.5, 0.0, 0.0, 0.0]))
     with pytest.raises(ValueError, match="No valid"):
         _resume_bins(motion, ~torch.ones_like(valid_syn))
+    motion.clip_len.fill_(1)
+    with pytest.raises(ValueError, match="No valid"):
+        _resume_bins(motion, torch.ones_like(valid_syn))
     with pytest.raises(ValueError, match="both reset pools"):
         _resume_bins(motion, None)
 

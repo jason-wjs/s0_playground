@@ -295,6 +295,10 @@ parser.add_argument("--kp_perturb_ori", type=float, default=0.0, help="Stage-2 o
 parser.add_argument("--consistent_kp_edits", action="store_true",
                     help="Use the imagined goal edits for current and historical Anchor errors, too")
 args = parser.parse_args()
+if args.root_fine_xyz and not args.w_root_xy_fine > 0:
+    parser.error("--root_fine_xyz requires a positive --w_root_xy_fine")
+if args.resume_mix and args.grip and args.grip_seed > 0:
+    parser.error("--resume_mix requires --grip_seed 0 when --grip could overwrite sampled reset frames")
 if args.consistent_kp_edits and (args.global_err != "anchor" or args.sil != 0):
     parser.error("--consistent_kp_edits requires --global_err anchor --sil 0 (recorded actions are unedited)")
 if args.max_episode_steps < 1:

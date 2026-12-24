@@ -108,7 +108,7 @@ def _resume_bins(motion: MotionLib, synth_bins: torch.Tensor | None) -> torch.Te
         raise ValueError("resume_mix requires synth_ratio and both reset pools")
     clips = torch.tensor([name.endswith("_rb_crouch_hold_resume") for name in motion.names],
                          device=synth_bins.device, dtype=torch.bool)
-    bins = clips[motion.bin_clip] & synth_bins
+    bins = clips[motion.bin_clip] & synth_bins & (motion.clip_len[motion.bin_clip] >= 2)
     count = int(bins.sum().item())
     if count == 0:
         raise ValueError("No valid rb_crouch_hold_resume training bins")
