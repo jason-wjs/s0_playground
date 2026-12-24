@@ -19,9 +19,10 @@ from .rotations import mv3
 
 
 class TemporalLocalization:
-    def __init__(self, robot, kin, drop_prob):
+    def __init__(self, robot, kin, drop_prob, *, registered_origin_xy=False):
         self.kin = kin
         self.drop_prob = drop_prob
+        self.registered_origin_xy = registered_origin_xy
         feet = ("left_ankle_roll_link", "right_ankle_roll_link")
         self.feet = [robot.tracked_bodies.index(b) for b in feet]
         m = mujoco.MjModel.from_xml_path(robot.mjcf_path)
@@ -78,7 +79,10 @@ class TemporalLocalization:
             direction = torch.cat((angle.cos(), angle.sin(), torch.where(u[:, 2:3] < .5, -1., 1.)), -1)
             bias = torch.where(first, direction, bias)
             origin = torch.where(first, p[:, :2], origin)
-            ref = torch.where(first, ref_xy, ref)
+            # Diagnostic only. Give the simulated map a perfect initial XY
+            # registration once per reset. All later packet errors, delays,
+            # velocity estimates and frame changes follow the common path.
+            ref = torch.where(first, p[:, :2] if self.registered_origin_xy else ref_xy, ref)
             yaw_neck = neck  # In imagination, hold the last measured auxiliary yaw.
         params = self.params[profile[:, 0].long()]
         stress, clean = profile == 1, profile == 4

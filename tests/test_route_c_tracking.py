@@ -62,6 +62,37 @@ def test_replay_restores_measurements_and_fifo_without_crossing_episode():
     torch.testing.assert_close(hist["loc_pert"], target[:, :, None].expand(-1, -1, 9))
 
 
+def test_registered_origin_only_changes_xy_at_reset_and_propagates_through_replay():
+    robot = get_robot("unitree_g1_plus")
+    kin = Kinematics(robot, "cpu")
+    rel = TemporalLocalization(robot, kin, .1)
+    reg = TemporalLocalization(robot, kin, .1, registered_origin_xy=True)
+    # Nominal, stress, blackout, jump, perfect packets and continuous dropout.
+    u = torch.tensor([[x, .25, .2] for x in (.0, .55, .65, .75, .85, .95)])
+    n = len(u)
+    a = b = torch.zeros(n, rel.dim)
+    ref = torch.tensor([[.4, -.2]]).expand(n, 2)
+    shift = torch.zeros_like(ref)
+    R = torch.eye(3).expand(n, 3, 3)
+    q = torch.zeros(n, 29)
+    for k in range(145):
+        p = torch.tensor([[.35 + .001 * k, -.17, .77]]).expand(n, 3)
+        reset = torch.full((n,), k == 0)
+        reset[0] |= k == 10
+        shift = torch.where(reset[:, None], p[:, :2] - ref, shift)
+        # Last 15 steps are imagination without a new reference, as in train.py.
+        args = dict(uniform=u, normal=torch.zeros(n, 4))
+        if k < 130:
+            args.update(reset=reset, ref_xy=ref, neck=torch.zeros(n, 1))
+        a = rel.step(a, p, R, q, **args)
+        b = reg.step(b, p, R, q, **args)
+        torch.testing.assert_close(b[:, :2] - a[:, :2], shift, atol=1e-7, rtol=0)
+        torch.testing.assert_close(b[:, 2:16], a[:, 2:16], atol=0, rtol=0)
+        torch.testing.assert_close(b[:, 16:18] - a[:, 16:18], shift, atol=1e-7, rtol=0)
+        torch.testing.assert_close(b[:, 18:], a[:, 18:], atol=0, rtol=0)
+    assert b[:, 10].tolist() == list(range(6))
+
+
 def test_batched_sensor_against_deployed_fusion_and_feed():
     """Identical innovations, foot motion, packet timing and mid-rollout resets."""
     spec = get_robot_spec("unitree_g1_plus")

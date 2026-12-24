@@ -65,6 +65,9 @@ parser.add_argument("--global_err", type=str, default="none", choices=("none", "
 parser.add_argument("--temporal_loc", action="store_true",
                     help="G1+ simulated localization packets and stance fusion in collection and imagination. "
                          "Replaces fixed loc_bias_* with the runtime noise profiles.")
+parser.add_argument("--registered_origin_xy", action="store_true",
+                    help="Temporal localization ablation with simulator-known initial XY registration. "
+                         "Training only. Leaves the physical reset and deployed interface unchanged.")
 parser.add_argument("--align_reset_xy", action="store_true",
                     help="Start the pelvis at command XY on flat ground. Keep all non-XY reset perturbations "
                          "and subsequent disturbances. Used for matched localization ablations.")
@@ -316,6 +319,8 @@ if args.root_fine_xyz and not args.w_root_xy_fine > 0:
 if args.temporal_loc and (args.global_err != "anchor" or args.robot != "unitree_g1_plus"
                           or args.pipeline or args.sil != 0):
     parser.error("--temporal_loc requires G1+, --global_err anchor, --no-pipeline and --sil 0")
+if args.registered_origin_xy and (not args.temporal_loc or args.align_reset_xy):
+    parser.error("--registered_origin_xy requires --temporal_loc and excludes --align_reset_xy")
 if args.align_reset_xy and (args.global_err != "anchor" or args.robot != "unitree_g1_plus"
                             or args.terrain or args.grip):
     parser.error("--align_reset_xy requires G1+ with --global_err anchor, no terrain or grip")
@@ -750,7 +755,7 @@ if args.resume:
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
     if ck["args"].get("anchor_only") != args.anchor_only:
         parser.error("--resume requires the original --anchor_only setting")
-    for key in ("root_window", "temporal_loc", "align_reset_xy"):
+    for key in ("root_window", "temporal_loc", "align_reset_xy", "registered_origin_xy"):
         if ck["args"].get(key, False) != getattr(args, key):
             parser.error(f"--resume requires the original --{key} setting")
     check_pruned(ck.get("args", {}), what=args.resume)
@@ -1484,7 +1489,7 @@ localization = None
 if args.temporal_loc:
     from s0_train.engines.partymimic.localization import TemporalLocalization
 
-    localization = TemporalLocalization(robot, kin, args.loc_drop_prob)
+    localization = TemporalLocalization(robot, kin, args.loc_drop_prob, registered_origin_xy=args.registered_origin_xy)
     collect_loc = torch.compile(localization.step)
     sensor_state = torch.zeros(args.num_envs, localization.dim, device=dev)
     neck_idx = J + robot.auxiliary_joint_names.index("neck_yaw_joint")
