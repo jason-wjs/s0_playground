@@ -570,3 +570,29 @@ def test_sim2sim_location_is_delayed_and_reset_per_clip():
     assert sim.metadata()["loc_ticks"] == 20
     policy.expects_global_loc = False
     assert sim.policy_step(policy, *sim.read_joint_state(), *sim.read_root_imu(), None) == {}
+
+
+def test_edited_wrist_errors_agree_with_edited_reference_across_history():
+    spec = get_robot_spec("unitree_g1_plus")
+    kin = Kinematics(get_robot("unitree_g1_plus"), "cpu")
+    motion = _TinyMotion(kin, spec)
+    mdp = MDP(kin, motion, torch.tensor(spec.default_joint_pos_list()), xi_dim=1 + spec.num_joints)
+    frames = torch.arange(6).reshape(2, 3)
+    p, R = motion.task_root(frames)
+    q = motion.q[frames]
+    S = p, R, torch.zeros_like(p), torch.zeros_like(p), q, torch.zeros_like(q)
+    xi = torch.zeros(2, 3, 1 + spec.num_joints)
+    dp = torch.zeros(2, 1, 4, 3)
+    dp[:, 0, 0, 0] = torch.tensor([.012, -.012])
+    rv = torch.zeros(2, 1, 5, 3)
+    rv[:, 0, 1, 2] = .04
+    base = mdp.obs(S, q, xi, frames)
+    edited = mdp.obs(S, q, xi, frames, kp_dp=dp, kp_dR=so3_exp(rv))
+    delta = (edited - base)[..., -47:]
+    expected = torch.zeros_like(delta)
+    expected[..., 0] = expected[..., 33] = -dp[:, :, 0, 0]
+    expected[..., 14] = -.04
+    torch.testing.assert_close(delta, expected, atol=1e-5, rtol=0)
+    dropped = mdp.obs(S, q, xi, frames, loc_pert=torch.zeros(2, 3, 6), kp_dp=dp)
+    assert not dropped[..., -20:-2].any()
+    torch.testing.assert_close(mdp.obs(S, q, xi, frames), base)

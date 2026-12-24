@@ -246,7 +246,8 @@ class MDP:
         age = torch.where(valid > 0.5, torch.rand((n, 1), device=device) * 0.8, torch.ones((n, 1), device=device))
         return torch.cat((b_xy, b_z, b_yaw, valid, age), -1)
 
-    def obs(self, S, a_prev, xi, f, loc_pert: torch.Tensor | None = None) -> torch.Tensor:
+    def obs(self, S, a_prev, xi, f, loc_pert: torch.Tensor | None = None,
+            *, kp_dp=None, kp_dR=None) -> torch.Tensor:
         """Noise-free proprioceptive observation (+ reference-relative root orientation + decoder error block)."""
         p, R, v, w, q, qd = S
         Rt = R.transpose(-1, -2)
@@ -258,7 +259,8 @@ class MDP:
             o += (xi[..., grip.XI_ON : grip.XI_ON + 1],)
         if self.interface == "sparse5" or self.obs_err == "kp":
             if self.global_err == "anchor":
-                o += (self.kp_and_global_err(p, R, v, q - dq0, f, loc_pert=loc_pert),)
+                o += (self.kp_and_global_err(p, R, v, q - dq0, f, loc_pert=loc_pert,
+                                             kp_dp=kp_dp, kp_dR=kp_dR),)
             else:
                 o += (self.kp_err(R, q - dq0, f),)
         return torch.cat(o, -1)
@@ -277,7 +279,8 @@ class MDP:
         e_R = so3_log(mm3(rR.transpose(-1, -2), bR))
         return torch.cat(((bp - rp)[..., 1:, :].flatten(-2), e_R[..., 1:, :].flatten(-2), e_R[..., 0, :]), -1)
 
-    def kp_and_global_err(self, p, R, v, q, f, loc_pert: torch.Tensor | None = None) -> torch.Tensor:
+    def kp_and_global_err(self, p, R, v, q, f, loc_pert: torch.Tensor | None = None,
+            *, kp_dp=None, kp_dR=None) -> torch.Tensor:
         """Combined 27-dim local kp_err + 20-dim Anchor-style global error block in a single FK pass."""
         m, kp = self.motion, self.motion.kp[1:]  # head, wrists, ankles
         H_rob = yaw_mat(R)
@@ -285,6 +288,13 @@ class MDP:
         root_p, root_R = m.task_root(f)
         kp_p, kp_R = m.keypoints(f)
         Ht_ref = yaw_mat(root_R).transpose(-1, -2).unsqueeze(-3)
+        # Same edit as MotionLib.goal and reward: position in the reference
+        # heading frame, rotation on the right. Never mutate the motion cache.
+        if kp_dp is not None:
+            edited = kp_p[..., 2:, :] + mv3(Ht_ref.transpose(-1, -2), kp_dp)
+            kp_p = torch.cat((kp_p[..., :2, :], edited), -2)
+        if kp_dR is not None:
+            kp_R = torch.cat((kp_R[..., :1, :, :], mm3(kp_R[..., 1:, :, :], kp_dR)), -3)
         rp = mv3(Ht_ref, kp_p[..., 1:, :] - root_p.unsqueeze(-2))
         rR = mm3(Ht_ref, kp_R[..., 1:, :, :])
         e_R = so3_log(mm3(rR.transpose(-1, -2), bR))

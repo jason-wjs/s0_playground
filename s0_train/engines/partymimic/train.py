@@ -289,7 +289,11 @@ parser.add_argument("--stillness_root_gate_m", type=float, default=0.04, help="v
 parser.add_argument("--future_pad_prob", type=float, default=0.0, help="Training-time future repeat-pad prob")
 parser.add_argument("--kp_perturb_pos", type=float, default=0.0, help="Stage-2 online keypoint pos perturb std (m)")
 parser.add_argument("--kp_perturb_ori", type=float, default=0.0, help="Stage-2 online keypoint ori perturb std (rad)")
+parser.add_argument("--consistent_kp_edits", action="store_true",
+                    help="Use the imagined goal edits for current and historical Anchor errors, too")
 args = parser.parse_args()
+if args.consistent_kp_edits and (args.global_err != "anchor" or args.sil != 0):
+    parser.error("--consistent_kp_edits requires --global_err anchor --sil 0 (recorded actions are unedited)")
 if args.max_episode_steps < 1:
     parser.error("--max_episode_steps must be positive")
 if args.global_err != "none" and args.interface != "sparse5":
@@ -806,11 +810,11 @@ def _wm_err(S_hat, s1, mask):
     return (e * mask).sum() / s1.shape[0], e[:, -1]
 
 
-def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g, z, loc_pert=None):
+def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g, z, loc_pert=None, kp_dp=None, kp_dR=None):
     a = pi(o_hist, g, z)
     S1 = wm.step(S, a, a_prev, xi_n)
     f1 = f + 1
-    o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1, loc_pert=loc_pert))
+    o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1, loc_pert=loc_pert, kp_dp=kp_dp, kp_dR=kp_dR))
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
     return S1, a, o_hist, f1
 
@@ -1178,13 +1182,20 @@ def policy_step():
     B = args.pi_batch
     loc_pert = mdp.sample_loc_pert(B, dev) if args.global_err == "anchor" else None
     loc_pert_h = loc_pert.unsqueeze(1).expand(B, Hh, 6) if loc_pert is not None else None
+    dp = dR = None
+    if args.consistent_kp_edits:
+        G_all, Z_all, kp_dp, kp_dR = _imag_goals(f)
+        dp, dR = kp_dp, kp_dR
     with torch.no_grad():
-        o_hist = mdp.obs(unflatten_state(h["s"]), h["a_prev"], h["xi"], h["f"], loc_pert=loc_pert_h)
+        o_hist = mdp.obs(unflatten_state(h["s"]), h["a_prev"], h["xi"], h["f"], loc_pert=loc_pert_h,
+                         kp_dp=None if dp is None else dp[:, None],
+                         kp_dR=None if dR is None else dR[:, None])
     o_hist = mdp.add_noise(o_hist)
     o_hist0 = o_hist
     set_requires_grad(wm, False)
     set_requires_grad(critic, False)
-    G_all, Z_all, kp_dp, kp_dR = _imag_goals(f)
+    if not args.consistent_kp_edits:
+        G_all, Z_all, kp_dp, kp_dR = _imag_goals(f)
     g0, g = G_all[0], G_all[HZ]
     S0 = S
     Ss, As, Aps, Fs = [], [], [], []
@@ -1196,7 +1207,7 @@ def policy_step():
         if GRIP:
             xi_n = normalize_xi(grip_xi(xi, gst, gzh, gvz))
             XNs.append(xi_n)
-        S, a_prev, o_hist, f = imag_step(S, o_hist, a_prev, f, xi, xi_n, G_all[t], Z_all[t], loc_pert)
+        S, a_prev, o_hist, f = imag_step(S, o_hist, a_prev, f, xi, xi_n, G_all[t], Z_all[t], loc_pert, dp, dR)
         if GRIP:
             gst, gc, gzh, gvz, rg = grip_imag(gst, gc, S)
             RG.append(rg)
