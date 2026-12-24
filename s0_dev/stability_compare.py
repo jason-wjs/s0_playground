@@ -84,8 +84,13 @@ def _check_localization(result, rows):
 
 def read_run(path):
     header = json.loads((path / "manifest.json").read_text())
-    if header.get("schema") != "s0.stability.v5" or header.get("reference") not in {"baseline", "flow", "flow_odom", "flow_palm"}:
+    if header.get("schema") != "s0.stability.v5" or header.get("reference") not in {"baseline", "flow", "flow_odom", "flow_palm", "flow_palm_v4"}:
         raise ValueError(f"Unsupported run schema or reference mode: {path}")
+    if header.get("strict_b2_contract"):
+        adapter = header.get("adapter_manifest") or {}
+        if (not header.get("release_mode") or header.get("release_mode") != adapter.get("release_mode_variant")
+                or header["reference"] != adapter.get("reference_mode")):
+            raise ValueError("Inconsistent strict adapter metadata")
     cases = header.pop("cases")
     result = json.loads((path / "result.json").read_text())
     if any(result.get(k) != v for k, v in header.items()) or header["manifest_sha256"] != digest(cases):
@@ -249,6 +254,9 @@ def compare(parent, candidate):
     right, b = read_run(candidate)
     for key in ("schema", "manifest_sha256", "split", "mode", "neck", "feedback", "versions", "limits", "sources"):
         if left[key] != right[key]:
+            raise ValueError(f"Different evaluation conditions: {key}")
+    for key, default in (("strict_b2_contract", False), ("release_mode", "legacy")):
+        if left.get(key, default) != right.get(key, default):
             raise ValueError(f"Different evaluation conditions: {key}")
     if left["mode"] == "fixed":
         for x, y in zip(a, b, strict=True):
