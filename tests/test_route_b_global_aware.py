@@ -694,13 +694,15 @@ def test_fine_pelvis_xyz_uses_command_height_with_dual_reference():
 
 
 @pytest.mark.parametrize("mode,n_active", [("root", 3), ("pose", 15), ("motion", 18)])
-def test_anchor_only_preserves_parent_on_missing_localization(mode, n_active):
+@pytest.mark.parametrize("local_parent", [True, False])
+def test_anchor_only_preserves_parent_on_missing_localization(mode, n_active, local_parent):
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(521)
         pi = Policy(50, 4, 3, hist=2, obs_err=47, enc_hidden=(8,), dec_hidden=(16,))
         w = pi.dec[0].weight
-        with torch.no_grad():
-            w[:, -20:] = 0
+        if local_parent:
+            with torch.no_grad():
+                w[:, -20:] = 0
         pi.restrict_to_anchor(mode)
         frozen = {k: v.clone() for k, v in pi.state_dict().items()}
         opt = torch.optim.Adam(pi.parameters(), lr=1e-3)
@@ -716,7 +718,8 @@ def test_anchor_only_preserves_parent_on_missing_localization(mode, n_active):
             if k != "dec.0.weight":
                 assert torch.equal(v, frozen[k])
         assert torch.equal(w[:, :-20], frozen["dec.0.weight"][:, :-20])
-        assert w[:, -20:].ne(0).any(0).sum() == n_active
+        changed = (w[:, -20:] != frozen["dec.0.weight"][:, -20:]).any(0)
+        assert changed.sum() == n_active and not changed[-2:].any()
         assert torch.equal(parent, pi(lost, goal))
         assert not torch.equal(parent, pi(obs, goal))
 
@@ -736,3 +739,9 @@ def test_transfer_rejects_mixed_release_contracts(monkeypatch, tmp_path):
         monkeypatch.setattr(sc, "read_run", lambda p: (dict(run, **change) if p == "candidate" else run, []))
         with pytest.raises(ValueError, match="Different evaluation conditions"):
             sc.compare("parent", "candidate")
+
+def test_anchor_residual_rejects_nonzero_missing_signal():
+    pi = Policy(50, 4, 3, hist=2, obs_err=47, enc_hidden=(8,), dec_hidden=(16,))
+    pi.obs_norm.mean[-20] = 0.01
+    with pytest.raises(ValueError, match="zero-centered"):
+        pi.restrict_to_anchor("root")

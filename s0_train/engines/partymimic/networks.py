@@ -361,13 +361,15 @@ class Policy(nn.Module):
     def restrict_to_anchor(self, mode: str) -> None:
         """Train a residual on the newest valid global features with zero-decay Adam.
 
-        Missing localization zeros the 18 measurements. Leaving validity and age
-        disconnected makes that input exactly the widened local parent.
+        Missing localization zeros the 18 measurements. The validity and
+        age weights stay at their deployed values, including for Anchor parents.
         """
         from .motion import GLOBAL_ERR_DIM
 
         if mode not in ("root", "pose", "motion") or self.est is not None or self.obs_err != 27 + GLOBAL_ERR_DIM:
             raise ValueError("Expected Sparse5 Anchor without a grip estimator")
+        if self.obs_norm.mean[-GLOBAL_ERR_DIM:-2].ne(0).any():
+            raise ValueError("Anchor measurements must be zero-centered for missing-packet equivalence")
         self.requires_grad_(False)
         w = self.dec[0].weight.requires_grad_(True)
         frozen = torch.ones(w.shape[1], device=w.device, dtype=torch.bool)

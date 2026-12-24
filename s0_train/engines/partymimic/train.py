@@ -293,7 +293,7 @@ parser.add_argument("--future_pad_prob", type=float, default=0.0, help="Training
 parser.add_argument("--kp_perturb_pos", type=float, default=0.0, help="Stage-2 online keypoint pos perturb std (m)")
 parser.add_argument("--kp_perturb_ori", type=float, default=0.0, help="Stage-2 online keypoint ori perturb std (rad)")
 parser.add_argument("--anchor_only", choices=("root", "pose", "motion"),
-                    help="freeze the deployed local parent and fit only new positional or kinematic decoder columns")
+                    help="start from the deployed policy and fit only Anchor measurement columns")
 parser.add_argument("--consistent_kp_edits", action="store_true",
                     help="Use the imagined goal edits for current and historical Anchor errors, too")
 args = parser.parse_args()
@@ -772,8 +772,6 @@ elif args.init:
     _grip_new = GRIP and not ck.get("args", {}).get("grip", False)
     _global_err_new = args.global_err == "anchor" and ck.get("args", {}).get("global_err", "none") == "none"
     if args.anchor_only:
-        if not _global_err_new:
-            parser.error("--anchor_only must start from a local policy")
         ck["pi_live"] = ck["pi"]  # start from deployed EMA, not the unaveraged training policy
     _dr_new = any(n in layout.slices and not ck.get("args", {}).get(_DR_ARG[n]) for n in DR_SLICES)
     assert not (_grip_new and _dr_new), (
