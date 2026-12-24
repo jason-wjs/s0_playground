@@ -133,6 +133,8 @@ parser.add_argument("--div_k", type=int, default=24,
 parser.add_argument("--div_tau", type=float, default=0.0)
 parser.add_argument("--synth_ratio", type=float, default=0.0,
                     help="explicit Stage-2 dual-pool reset share reserved for agent_synth clips (0 = off, e.g. 0.25)")
+parser.add_argument("--resume_mix", type=float, default=0.0,
+                    help="fraction of synth resets mixed from uniform rb_crouch_hold_resume bins")
 # ---- adaptive clip allocation (off by default)
 parser.add_argument("--reset_alloc", type=str, default="none", choices=("none", "lp", "sgs"),
                     help="lp: a share --alloc_lambda of the reset distribution follows the cluster allocation of spot.Cover "
@@ -270,6 +272,7 @@ parser.add_argument("--w_root_pos", type=float, default=0.5, help="Weight on roo
 parser.add_argument("--root_pos_std", type=float, default=0.3, help="Base root position kernel std before --std_scale (m)")
 parser.add_argument("--w_root_xy_scale", type=float, default=1.0, help="Stage-2 scale on horizontal pelvis error")
 parser.add_argument("--w_root_xy_fine", type=float, default=0.0, help="Unanchored fine horizontal pelvis kernel weight")
+parser.add_argument("--root_fine_xyz", action="store_true", help="Include commanded height in the fine pelvis kernel")
 parser.add_argument("--root_xy_fine_std", type=float, default=0.05, help="Unanchored fine horizontal pelvis kernel std (m)")
 parser.add_argument("--w_wrist_world", type=float, default=0.0, help="Unanchored world-frame wrist position kernel weight")
 parser.add_argument("--wrist_world_std", type=float, default=0.035, help="Unanchored world-frame wrist position kernel std (m)")
@@ -453,7 +456,7 @@ mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev),
                     wrist_frame=args.wrist_frame, w_wrist_ori=args.wrist_ori_kernel, wrist_ori_std=args.wrist_ori_std,
                     w_rate_ref=-args.rate_ref, w_foot=args.foot_stance, contact_floor=args.contact_floor,
                     w_body_scale=args.w_body_scale, w_root_pos=args.w_root_pos, w_root_xy_scale=args.w_root_xy_scale,
-                    w_root_xy_fine=args.w_root_xy_fine, root_xy_fine_std=args.root_xy_fine_std,
+                    root_fine_xyz=args.root_fine_xyz, w_root_xy_fine=args.w_root_xy_fine, root_xy_fine_std=args.root_xy_fine_std,
                     w_wrist_world=args.w_wrist_world, wrist_world_std=args.wrist_world_std,
                     stillness_root_gate_m=args.stillness_root_gate_m,
                     w_ankle=args.w_ankle, ankle_std=args.ankle_std,
@@ -1355,7 +1358,7 @@ mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(
 motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
                   max_episode_steps=args.max_episode_steps, div_k=args.div_k, div_tau=args.div_tau, synth_ratio=args.synth_ratio,
-                  aux_dr=args.aux_dr)
+                  aux_dr=args.aux_dr, resume_mix=args.resume_mix)
 print(f"robot: {robot.name}, policy={J}, auxiliary={robot.auxiliary_joint_names}, aux_dr={env.aux_dr}", flush=True)
 env.set_act_lag(*ACT_LAG)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}

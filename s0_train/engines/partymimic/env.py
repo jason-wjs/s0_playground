@@ -102,13 +102,28 @@ def _bin_ema(stat: torch.Tensor, bins: torch.Tensor, x: torch.Tensor, old: float
     return torch.where(cnt > 0, old * stat + (1 - old) * sums / cnt.clamp(min=1), stat)
 
 
+def _resume_bins(motion: MotionLib, synth_bins: torch.Tensor | None) -> torch.Tensor:
+    """Uniform over valid Route B crouch/recovery bins inside the existing synth pool."""
+    if synth_bins is None:
+        raise ValueError("resume_mix requires synth_ratio and both reset pools")
+    clips = torch.tensor([name.endswith("_rb_crouch_hold_resume") for name in motion.names],
+                         device=synth_bins.device, dtype=torch.bool)
+    bins = clips[motion.bin_clip] & synth_bins
+    count = int(bins.sum().item())
+    if count == 0:
+        raise ValueError("No valid rb_crouch_hold_resume training bins")
+    print(f"resume_mix: {count} of {int(synth_bins.sum().item())} synthetic bins", flush=True)
+    return bins.float() / count
+
+
 class TrackingSim:
     """Batched motion-tracking simulator for the robot of ``robot``."""
 
     def __init__(self, sim_cfg: SimulationCfg, num_envs: int, robot: RobotSpec, motion: MotionLib, mdp: MDP,
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, div_k: int = 0,
-                 div_tau: float = 0.5, synth_ratio: float = 0.0, aux_dr: bool = False):  # fmt: skip
+                 div_tau: float = 0.5, synth_ratio: float = 0.0, aux_dr: bool = False,
+                 resume_mix: float = 0.0):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
@@ -227,6 +242,11 @@ class TrackingSim:
                 self._nonsynth_bin_mask = non_bins
                 self._synth_bin_p = syn_bins.float() / syn_bins.float().sum()
                 self._nonsynth_uniform = non_bins.float() / non_bins.float().sum()
+        if not 0 <= resume_mix <= 1:
+            raise ValueError("resume_mix must be in [0, 1]")
+        self.resume_mix = resume_mix
+        if resume_mix:
+            self._resume_p = _resume_bins(motion, self._synth_bin_mask)
         self.done_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
         self.failed_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
         self.loc_pert = torch.zeros(self.N, 6, device=dev)
@@ -283,6 +303,8 @@ class TrackingSim:
             p_syn = torch.where(self._synth_bin_mask, probs, torch.zeros_like(probs))
             p_syn_sum = p_syn.sum()
             p_syn = torch.where(p_syn_sum > 0, p_syn / p_syn_sum.clamp(min=1e-12), self._synth_bin_p)
+            if self.resume_mix:
+                p_syn = (1.0 - self.resume_mix) * p_syn + self.resume_mix * self._resume_p
             probs = (1.0 - self.synth_ratio) * p_base + self.synth_ratio * p_syn
         if self.alloc is not None:
             self.alloc.record_mixed(probs)

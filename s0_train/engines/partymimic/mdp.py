@@ -109,6 +109,7 @@ class RewardCfg:
     # Optional unanchored world-frame accuracy kernels (0.0 = off in Round 1 causal baseline)
     w_root_xy_fine: float = 0.0
     root_xy_fine_std: float = 0.05
+    root_fine_xyz: bool = False
     w_wrist_world: float = 0.0
     wrist_world_std: float = 0.035
     stillness_root_gate_m: float = 0.04
@@ -392,7 +393,11 @@ class MDP:
         if c.w_root_xy_fine > 0 or c.stillness_mode == "v3":
             e_rp_xy_task = (rp[..., :2] - p[..., :2]).square().sum(-1) if m.dual_ref else e_rp_xy
             if c.w_root_xy_fine > 0:
-                r_track = r_track + c.w_root_xy_fine * torch.exp(-e_rp_xy_task / c.root_xy_fine_std**2)
+                # Keep the v3 horizontal stillness gate independent of the precision objective.
+                e_fine = e_rp_xy_task
+                if c.root_fine_xyz:
+                    e_fine = e_fine + (rp[..., 2] - p[..., 2]).square()
+                r_track = r_track + c.w_root_xy_fine * torch.exp(-e_fine / c.root_xy_fine_std**2)
         if c.w_wrist_world > 0:
             W = self._wrists_t
             w_ref_world = mbp.index_select(-2, W)

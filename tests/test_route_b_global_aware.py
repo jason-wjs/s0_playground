@@ -644,3 +644,47 @@ def test_future_edits_follow_reference_turn(monkeypatch, elementwise):
     torch.testing.assert_close((edited - base)[0, 15:18], torch.tensor([0., .012, 0.]))
     old = MotionLib.goal(m, f, 2, kp_dp=dp)
     torch.testing.assert_close((old - base)[0, 15:18], torch.tensor([.012, 0., 0.]))
+
+
+def test_resume_mix_only_uses_valid_synthetic_recovery_bins():
+    from types import SimpleNamespace
+
+    from s0_train.engines.partymimic.env import _resume_bins
+
+    motion = SimpleNamespace(names=["dual_0_rb_crouch_hold_resume", "walk", "copy_rb_crouch_hold_resume"],
+                             bin_clip=torch.tensor([0, 0, 0, 1, 2]))
+    valid_syn = torch.tensor([True, True, False, True, False])
+    p = _resume_bins(motion, valid_syn)
+    torch.testing.assert_close(p, torch.tensor([0.5, 0.5, 0.0, 0.0, 0.0]))
+    with pytest.raises(ValueError, match="No valid"):
+        _resume_bins(motion, ~torch.ones_like(valid_syn))
+    with pytest.raises(ValueError, match="both reset pools"):
+        _resume_bins(motion, None)
+
+
+def test_fine_pelvis_xyz_uses_command_height_with_dual_reference():
+    from s0_train.engines.partymimic.mdp import RewardCfg
+    from s0_train.engines.partymimic.rotations import mat_to_quat
+
+    robot = get_robot("unitree_g1_plus")
+    spec = get_robot_spec("unitree_g1_plus")
+    kin = Kinematics(robot, "cpu")
+    m = _TinyMotion(kin, spec, T=2)
+    m.dual_ref = True
+    task = m.kp_p.clone()
+    task[1, 0, 2] += 0.05
+    m.task_root = lambda f: (task[f, 0], m.root_R[f])
+    m.task_lookup = lambda f: (torch.ones_like(f, dtype=torch.bool), task[f], mat_to_quat(m.kp_R[f]))
+    v = torch.zeros_like(m.root_p)
+    a = torch.zeros_like(m.q)
+    state = (m.root_p, m.root_R, v, v, m.q, a)
+    bodies = kin.forward(*state)
+    m.bodies = lambda f: tuple(b[f] for b in bodies)
+    q0 = torch.tensor(spec.default_joint_pos_list(), dtype=torch.float32)
+
+    def reward(xyz):
+        cfg = RewardCfg(w_root_xy_fine=1.0, root_xy_fine_std=0.05, root_fine_xyz=xyz)
+        mdp = MDP(kin, m, q0, xi_dim=1 + robot.num_joints, cfg=cfg)
+        return mdp.reward(state, torch.arange(2), a, a)
+
+    torch.testing.assert_close(reward(False) - reward(True), 0.02 * (1 - torch.exp(torch.tensor([0., -1.]))))
