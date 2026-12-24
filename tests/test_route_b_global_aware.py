@@ -177,6 +177,15 @@ def test_mdp_and_deploy_sparse5_global_err_parity_and_invariance():
 
     max_diff = float((err_mdp - err_dep).abs().max().item())
     assert max_diff < 1e-5, f"MDP vs DeploySparse5 global_err mismatch: {max_diff}"
+    # A causal sensor supplies absolute positions AND velocities. Altering the
+    # simulator-only root pose/velocity cannot change that observation.
+    sensor = global_loc[[0, 1, 2, 6, 7, 8, 3, 4, 5]].unsqueeze(0)
+    for shift in (0., 11.):
+        state = ((p + shift).requires_grad_(), R, (v - shift).requires_grad_(), w, q, qd)
+        observation = mdp.obs(state, a_prev, xi, f, loc_pert=sensor)
+        torch.testing.assert_close(observation, obs_mdp, rtol=0., atol=1e-6)
+        grads = torch.autograd.grad(observation.sum(), (state[0], state[2]))
+        assert all(torch.isfinite(g).all() and g.abs().max() > 0. for g in grads)
 
     # Verify strict world translation + yaw invariance!
     shift = torch.tensor([5.2, -3.7, 0.0], dtype=torch.float32)
@@ -754,3 +763,35 @@ def test_anchor_residual_rejects_nonzero_missing_signal():
     pi.obs_norm.mean[-20] = 0.01
     with pytest.raises(ValueError, match="zero-centered"):
         pi.restrict_to_anchor("root")
+
+
+def test_window_offsets_change_only_fine_xy_and_preserve_height_and_gradients():
+    from s0_train.engines.partymimic.mdp import RewardCfg
+
+    robot = get_robot("unitree_g1_plus")
+    spec = get_robot_spec("unitree_g1_plus")
+    kin = Kinematics(robot, "cpu")
+    m = _TinyMotion(kin, spec, T=3)
+    m.dual_ref = True
+    task = m.kp_p.clone()
+    task[:, 0] = m.root_p + torch.tensor([[-0.05, 0., 0.], [0., -0.05, 0.05], [0., 0., 0.]])
+    m.task_lookup = lambda f: (torch.ones_like(f, dtype=torch.bool), task[f], mat_to_quat(m.kp_R[f]))
+    m.task_root = lambda f: (task[f, 0], m.root_R[f])
+    v, a = torch.zeros_like(m.root_p), torch.zeros_like(m.q)
+    m.root_v, m.qd = v, a
+    p = m.root_p.clone().requires_grad_()
+    state = (p, m.root_R, v, v, m.q, a)
+    bodies = kin.forward(m.root_p, *state[1:])
+    m.bodies = lambda f: tuple(b[f] for b in bodies)
+    mdp = MDP(kin, m, torch.tensor(spec.default_joint_pos_list()), xi_dim=1 + robot.num_joints,
+              cfg=RewardCfg(w_root_xy_fine=2., root_xy_fine_std=0.05, root_fine_xyz=True,
+                            w_wrist_world=3., w_stillness=0.85, stillness_mode="v3"))
+    offset = torch.tensor([[0.05, 0.], [0., 0.05], [0., 0.]])
+    absolute = mdp.reward(state, torch.arange(3), a, a)
+    window = mdp.reward(state, torch.arange(3), a, a, root_offset=offset)
+    torch.testing.assert_close(absolute, mdp.reward(state, torch.arange(3), a, a, root_offset=offset*0))
+    err = p - task[:, 0]
+    expected = .04 * (torch.exp(-err[:, 2].square() / .05**2) - torch.exp(-err.square().sum(-1) / .05**2))
+    torch.testing.assert_close(window - absolute, expected)
+    grad = torch.autograd.grad((window - absolute).sum(), p)[0]
+    torch.testing.assert_close(grad, torch.autograd.grad(expected.sum(), p)[0], atol=1e-5, rtol=1e-4)

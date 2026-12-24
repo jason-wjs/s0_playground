@@ -32,9 +32,11 @@ def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: i
 
 class ReplayBuffer:
     def __init__(self, T: int, N: int, device: str, num_j: int, xi_dim: int, obs_dim: int | None = None,
-                 obs_state_dim: int | None = None):  # fmt: skip
+                 obs_state_dim: int | None = None, *, loc_dim: int | None = None):  # fmt: skip
         self.T, self.N, self.device = T, N, device
         self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim)
+        if loc_dim is not None:
+            self.fields["loc_state"] = (loc_dim, torch.float32)
         self.data = {}
         for k, (shape, dt) in self.fields.items():
             shp = (T, N) + ((shape,) if isinstance(shape, int) else shape)
@@ -86,6 +88,23 @@ class ReplayBuffer:
         size = self.size_t if self.size_t is not None else self.size
         return (ptr - size + age) % self.T
 
+    def root_offsets(self, motion, age, env, ep_step, horizon):
+        """World XY tracking errors one second before each predicted *next* state.
+
+        For a rollout starting at i, the first reward at i+1 uses i-49. All
+        anchors predate the rollout. No history across resets or the oldest
+        retained transition: use the usual absolute reward until a full
+        window exists. Collection passes the next unwritten age (size).
+        """
+        if not 0 < horizon < 50:
+            raise ValueError("1 s root windows need a horizon of 1..49 at 50 Hz")
+        lag = torch.arange(49, 49 - horizon, -1, device=self.device)[:, None]
+        available = (lag <= age) & (lag <= ep_step)
+        rows = self._row((age - lag).clamp_min(0))
+        xy = self.data["s"][rows, env, :2]
+        ref = motion.task_root(self.data["f"][rows, env])[0][..., :2]
+        return torch.where(available[..., None], xy - ref, 0.0)
+
     def sample_windows(self, B: int, k: int):
         """k-step windows; returns dict of (B, k, ...) tensors and a validity mask (B, k)."""
         t0 = self._randint((self.size_t if self.size_t is not None else self.size) - k + 1, B)
@@ -120,6 +139,9 @@ class ReplayBuffer:
         start = {k: self.data[k][row, env] for k in ("s", "a_prev", "xi", "f") + (("obs_state",) if stateful else ())}
         start["age"], start["env"] = age, env
         hist_d = {k: self.data[k][hrows, henv] for k in ("s", "a_prev", "xi", "f") + (("o",) if stateful else ())}
+        if "loc_state" in self.data:
+            start["loc_state"] = self.data["loc_state"][row, env]
+            hist_d["loc_pert"] = self.data["loc_state"][hrows, henv, :9]
         return start, hist_d
 
     def forward_from(self, age: torch.Tensor, env: torch.Tensor, k: int, keys: tuple):

@@ -62,6 +62,9 @@ parser.add_argument("--obs_err", type=str, default="none", choices=("none", "kp"
 parser.add_argument("--global_err", type=str, default="none", choices=("none", "anchor"),
                     help="sparse5 interface: anchor = append 20-dim Anchor-style global root/velocity/4-limb error + "
                          "localization validity & age directly to the decoder input (encoder stays reference-only)")
+parser.add_argument("--temporal_loc", action="store_true",
+                    help="G1+ simulated localization packets and stance fusion in collection and imagination. "
+                         "Replaces fixed loc_bias_* with the runtime noise profiles.")
 parser.add_argument("--loc_drop_prob", type=float, default=0.15,
                     help="--global_err anchor: per-episode / per-rollout localization dropout probability (Re-locate mode)")
 parser.add_argument("--loc_bias_xy", type=float, default=0.012,
@@ -273,6 +276,8 @@ parser.add_argument("--root_pos_std", type=float, default=0.3, help="Base root p
 parser.add_argument("--w_root_xy_scale", type=float, default=1.0, help="Stage-2 scale on horizontal pelvis error")
 parser.add_argument("--w_root_xy_fine", type=float, default=0.0, help="Unanchored fine horizontal pelvis kernel weight")
 parser.add_argument("--root_fine_xyz", action="store_true", help="Include commanded height in the fine pelvis kernel")
+parser.add_argument("--root_window", action="store_true",
+                    help="Use 1 s horizontal command displacement for the fine pelvis reward (50 Hz)")
 parser.add_argument("--root_xy_fine_std", type=float, default=0.05, help="Unanchored fine horizontal pelvis kernel std (m)")
 parser.add_argument("--w_wrist_world", type=float, default=0.0, help="Unanchored world-frame wrist position kernel weight")
 parser.add_argument("--wrist_world_std", type=float, default=0.035, help="Unanchored world-frame wrist position kernel std (m)")
@@ -305,6 +310,12 @@ if args.anchor_only and (args.loc_drop_prob == 1 or not 0 <= args.pi_ema < 1):
     parser.error("--anchor_only requires --loc_drop_prob < 1 and --pi_ema in [0, 1)")
 if args.root_fine_xyz and not args.w_root_xy_fine > 0:
     parser.error("--root_fine_xyz requires a positive --w_root_xy_fine")
+if args.temporal_loc and (args.global_err != "anchor" or args.robot != "unitree_g1_plus"
+                          or args.pipeline or args.sil != 0):
+    parser.error("--temporal_loc requires G1+, --global_err anchor, --no-pipeline and --sil 0")
+if args.root_window and (args.w_root_xy_fine <= 0 or args.horizon >= 50 or args.buffer_steps < 50
+                         or args.pipeline or args.sil != 0):
+    parser.error("--root_window requires a positive fine kernel, horizon <50, buffer >=50, --no-pipeline and --sil 0")
 if args.resume_mix and args.grip and args.grip_seed > 0:
     parser.error("--resume_mix requires --grip_seed 0 when --grip could overwrite sampled reset frames")
 if args.consistent_kp_edits and (args.global_err != "anchor" or args.sil != 0):
@@ -733,6 +744,9 @@ if args.resume:
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
     if ck["args"].get("anchor_only") != args.anchor_only:
         parser.error("--resume requires the original --anchor_only setting")
+    for key in ("root_window", "temporal_loc"):
+        if ck["args"].get(key, False) != getattr(args, key):
+            parser.error(f"--resume requires the original --{key} setting")
     check_pruned(ck.get("args", {}), what=args.resume)
     wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
     pi_l.load_state_dict(ck.get("pi_live", ck["pi"]))
@@ -838,13 +852,16 @@ def _wm_err(S_hat, s1, mask):
     return (e * mask).sum() / s1.shape[0], e[:, -1]
 
 
-def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g, z, loc_pert=None, kp_dp=None, kp_dR=None):
+def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g, z, loc_pert=None, kp_dp=None, kp_dR=None, loc_state=None):
     a = pi(o_hist, g, z)
     S1 = wm.step(S, a, a_prev, xi_n)
     f1 = f + 1
+    if args.temporal_loc:
+        loc_state = localization.step(loc_state, S1[0], S1[1], S1[4] - xi[:, 1:1 + J])
+        loc_pert = loc_state[:, :9]
     o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1, loc_pert=loc_pert, kp_dp=kp_dp, kp_dR=kp_dR))
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
-    return S1, a, o_hist, f1
+    return S1, a, o_hist, f1, loc_state
 
 
 def _imag_goals(f):
@@ -872,8 +889,9 @@ def _imag_goals(f):
     return G, pi.encode(G[:HZ].flatten(0, 1)).view(HZ, B, -1), kp_dp, kp_dR
 
 
-def _reward_term(S, f, a, a_prev, kp_dp=None, kp_dR=None):
-    return mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward, kp_dp=kp_dp, kp_dR=kp_dR), mdp.soft_termination(S, f)
+def _reward_term(S, f, a, a_prev, kp_dp=None, kp_dR=None, root_offset=None):
+    r = mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward, kp_dp=kp_dp, kp_dR=kp_dR, root_offset=root_offset)
+    return r, mdp.soft_termination(S, f)
 
 
 def _gae_targets(V, rews, dones):
@@ -1036,6 +1054,10 @@ def sample_valid_starts(B: int):
     f = s["f"]
     cid = motion.clip_id[f].long()
     ok = f + HZ <= motion.clip_end[cid]
+    if args.temporal_loc or args.root_window:
+        # A shifted reference without its matching history would corrupt
+        # both the packet FIFO and displacement anchors. Fail before training.
+        torch._assert_async(ok.any(), "no valid full-horizon replay starts")
     if lp:  # B starts without replacement, probability ~ target share / data share of their group (Gumbel top-k)
         gum = -torch.log(-torch.log(torch.rand(f.shape, device=f.device).clamp(1e-20, 1 - 1e-7)))
         key = torch.where(ok, ALLOC.start_weight(f).log() + gum, torch.full_like(gum, -1e9))
@@ -1134,7 +1156,8 @@ def _gc_scale(S_c, B):
     return torch.cat([v.flatten(2) for v in d], -1).flatten(0, 1).std(0).clamp(min=1e-6)
 
 
-def value_grad_targets(Ss, r, d, c_t, v_boot, S_all, f_all, A_flat, Ap_flat, kp_dp_all=None, kp_dR_all=None):
+def value_grad_targets(Ss, r, d, c_t, v_boot, S_all, f_all, A_flat, Ap_flat, kp_dp_all=None, kp_dR_all=None,
+                       root_offset=None):
     """--v_gcons: grad_{S_k} G_k for k = 1..H-1, G_k the imagined return from S_k bootstrapped with V(S_H): the BPTT state
     gradients of the policy loss (retained on Ss) minus the direct terms of the reward and soft termination at S_k (they
     belong to the step into S_k), over gamma^k c_k. Returns the state-shaped targets ((H-1) B rows) and a mask c_k > 0.5."""
@@ -1159,6 +1182,7 @@ def value_grad_targets(Ss, r, d, c_t, v_boot, S_all, f_all, A_flat, Ap_flat, kp_
         Ap_flat[:n].detach(),
         None if kp_dp_all is None else kp_dp_all[:n],
         None if kp_dR_all is None else kp_dR_all[:n],
+        None if root_offset is None else root_offset[:n],
     )
     loc = torch.autograd.grad((w_r * rl - w_d * dl).sum(), S_leaf, allow_unused=True)
     out = []
@@ -1209,8 +1233,12 @@ def policy_step():
     xi, f, a_prev = s["xi"], s["f"], s["a_prev"]
     xi_n = normalize_xi(xi)
     B = args.pi_batch
-    loc_pert = mdp.sample_loc_pert(B, dev) if args.global_err == "anchor" else None
-    loc_pert_h = loc_pert.unsqueeze(1).expand(B, Hh, 6) if loc_pert is not None else None
+    loc_state = s.get("loc_state")
+    if args.temporal_loc:
+        loc_pert, loc_pert_h = None, h["loc_pert"]
+    else:
+        loc_pert = mdp.sample_loc_pert(B, dev) if args.global_err == "anchor" else None
+        loc_pert_h = loc_pert.unsqueeze(1).expand(B, Hh, 6) if loc_pert is not None else None
     dp = dR = None
     if args.consistent_kp_edits:
         G_all, Z_all, kp_dp, kp_dR = _imag_goals(f)
@@ -1236,7 +1264,8 @@ def policy_step():
         if GRIP:
             xi_n = normalize_xi(grip_xi(xi, gst, gzh, gvz))
             XNs.append(xi_n)
-        S, a_prev, o_hist, f = imag_step(S, o_hist, a_prev, f, xi, xi_n, G_all[t], Z_all[t], loc_pert, dp, dR)
+        S, a_prev, o_hist, f, loc_state = imag_step(
+            S, o_hist, a_prev, f, xi, xi_n, G_all[t], Z_all[t], loc_pert, dp, dR, loc_state)
         if GRIP:
             gst, gc, gzh, gvz, rg = grip_imag(gst, gc, S)
             RG.append(rg)
@@ -1247,7 +1276,11 @@ def policy_step():
     A_flat, Ap_flat = flat(As), flat(Aps)
     kp_dp_all = None if kp_dp is None else kp_dp.unsqueeze(0).expand(HZ, B, 4, 3).reshape(HZ * B, 4, 3)
     kp_dR_all = None if kp_dR is None else kp_dR.unsqueeze(0).expand(HZ, B, 5, 3, 3).reshape(HZ * B, 5, 3, 3)
-    r, d = reward_term(S_all, f_all, A_flat, Ap_flat, kp_dp_all, kp_dR_all)
+    root_offset = None
+    if args.root_window:
+        start_step = buffer.data["ep_step"][buffer._row(s["age"]), s["env"]]
+        root_offset = buffer.root_offsets(motion, s["age"], s["env"], start_step, HZ).flatten(0, 1)
+    r, d = reward_term(S_all, f_all, A_flat, Ap_flat, kp_dp_all, kp_dR_all, root_offset)
     r, d = r.view(HZ, B), d.view(HZ, B)
     if GRIP:
         r_g = torch.stack(RG)
@@ -1298,7 +1331,8 @@ def policy_step():
     opt_pi.zero_grad(set_to_none=True)
     loss.backward()
     if GC_ON:
-        gc_T, gc_m = value_grad_targets(Ss, r, d, c_t, v_boot, S_all, f_all, A_flat, Ap_flat, kp_dp_all, kp_dR_all)
+        gc_T, gc_m = value_grad_targets(Ss, r, d, c_t, v_boot, S_all, f_all, A_flat, Ap_flat, kp_dp_all, kp_dR_all,
+                                       root_offset)
     gn = nn.utils.clip_grad_norm_(pi.parameters(), 1.0)
     if args.pi_clip_value > 0:
         nn.utils.clip_grad_value_(pi.parameters(), args.pi_clip_value)
@@ -1440,7 +1474,16 @@ if args.reset_alloc != "none" or args.start_alloc != "none":
               f"{args.start_alloc}; best prior: " + "; ".join(ALLOC.unit_names[u] for u in top), flush=True)  # fmt: skip
     if RESUME_CTRL is not None and "alloc" in RESUME_CTRL:
         ALLOC.load_state_dict(RESUME_CTRL["alloc"])
-buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim)
+localization = None
+if args.temporal_loc:
+    from s0_train.engines.partymimic.localization import TemporalLocalization
+
+    localization = TemporalLocalization(robot, kin, args.loc_drop_prob)
+    collect_loc = torch.compile(localization.step)
+    sensor_state = torch.zeros(args.num_envs, localization.dim, device=dev)
+    neck_idx = J + robot.auxiliary_joint_names.index("neck_yaw_joint")
+buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
+                      loc_dim=localization.dim if localization is not None else None)
 obs_hist = torch.zeros(args.num_envs, Hh, mdp.obs_dim, device=dev)
 
 
@@ -1451,8 +1494,15 @@ CG = {"calls": 0}  # the collection step: static tensors and the graph
 def _collect_core():
     """One collection step incl. the episode ends (bin statistics, masked resets), on the static tensors of CG (the
     body of the collection graph)."""
-    o = env.observe()
     fresh = env.ep_step == 0
+    if args.temporal_loc:
+        p, R, _, _, q, _ = env.state()
+        sensor_state.copy_(collect_loc(sensor_state, p, R, q - env.xi[:, 1:1 + J], reset=fresh,
+                                       ref_xy=motion.task_root(env.f)[0][:, :2],
+                                       neck=env.robot.data.joint_pos[:, neck_idx:neck_idx + 1]))
+        o = env.observe(loc_pert=sensor_state[:, :9])
+    else:
+        o = env.observe()
     oh = CG["obs_hist"]
     oh_new = torch.where(fresh[:, None, None], o.unsqueeze(1).expand_as(oh), torch.cat((oh[:, 1:], o.unsqueeze(1)), 1))
     g = motion.goal(env.f, K)
@@ -1461,7 +1511,13 @@ def _collect_core():
         pi.goal_norm.update(g)
     a = pi(oh_new, g)
     a = torch.clamp(a + args.action_noise * torch.randn_like(a), -20, 20)
-    out = env.step_core(a)
+    offset = None
+    if args.root_window:
+        ids = torch.arange(args.num_envs, device=dev)
+        offset = buffer.root_offsets(motion, buffer.size_t, ids, env.ep_step, 1)[0]
+    out = env.step_core(a, root_offset=offset)
+    if args.temporal_loc:
+        out["loc_state"] = sensor_state
     buffer.add_device(out)
     S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
     wm_in, wm_out, wm_inc = wm_norm_data_c(S0, S1, out["a"], out["a_prev"], out["xi"])

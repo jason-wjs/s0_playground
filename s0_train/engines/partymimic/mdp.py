@@ -307,7 +307,14 @@ class MDP:
             valid = torch.ones_like(p[..., :1])
             age = torch.zeros_like(p[..., :1])
         else:
-            p_est = p + loc_pert[..., 0:3]
+            if loc_pert.shape[-1] == 9:
+                # Temporal sensor estimates are absolute. Keep the baseline
+                # straight-through derivatives in imagination, without backprop
+                # through contact selection, stale packets or relocalizations.
+                p_est = loc_pert[..., :3] + (p - p.detach())
+                v = loc_pert[..., 6:9] + (v - v.detach())
+            else:
+                p_est = p + loc_pert[..., 0:3]
             H_est = mm3(_z_rot_mat(loc_pert[..., 3]), H_rob)
             valid = loc_pert[..., 4:5]
             age = loc_pert[..., 5:6]
@@ -339,6 +346,7 @@ class MDP:
         w_contact: float = 0.0,
         kp_dp: torch.Tensor | None = None,
         kp_dR: torch.Tensor | None = None,
+        root_offset: torch.Tensor | None = None,
     ):
         """Per-step reward (already multiplied by dt) comparing S with reference frame f.
 
@@ -395,6 +403,10 @@ class MDP:
             if c.w_root_xy_fine > 0:
                 # Keep the v3 horizontal stillness gate independent of the precision objective.
                 e_fine = e_rp_xy_task
+                if root_offset is not None:
+                    # Only the fine XY kernel tracks displacement. The coarse
+                    # world target, height, stillness gate and wrists stay absolute.
+                    e_fine = (p[..., :2] - rp[..., :2] - root_offset).square().sum(-1)
                 if c.root_fine_xyz:
                     e_fine = e_fine + (rp[..., 2] - p[..., 2]).square()
                 r_track = r_track + c.w_root_xy_fine * torch.exp(-e_fine / c.root_xy_fine_std**2)

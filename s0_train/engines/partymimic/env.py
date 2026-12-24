@@ -515,12 +515,12 @@ class TrackingSim:
         d = self.sim.data.sensordata
         return d[:, self._gyro_adr : self._gyro_adr + 3], d[:, self._accel_adr : self._accel_adr + 3]
 
-    def observe(self) -> torch.Tensor:
+    def observe(self, *, loc_pert=None) -> torch.Tensor:
         """Policy observation of the current state (training: noisy; eval: noise- and delay-free)."""
         S = self.state()
         if not self.pipe.stateful:
             lp = self.loc_pert if self.mdp.global_err == "anchor" else None
-            o = self.mdp.obs(S, self.a_prev, self.xi, self.f, loc_pert=lp)
+            o = self.mdp.obs(S, self.a_prev, self.xi, self.f, loc_pert=lp if loc_pert is None else loc_pert)
             self._obs = self.mdp.add_noise(o) if self.randomize else o
             return self._obs
         if self._obs_state is None or self.obs_fresh.any():
@@ -585,7 +585,7 @@ class TrackingSim:
         hold = 0.25 + 1.25 * torch.rand_like(self.aux_hold)
         self.aux_hold.copy_(torch.where(choose, hold, self.aux_hold - arrived * CONTROL_DT))
 
-    def step_core(self, a: torch.Tensor) -> dict:
+    def step_core(self, a: torch.Tensor, *, root_offset=None) -> dict:
         """The step up to the episode ends: no host synchronization (pushes aside), so it can be captured in a CUDA
         graph (train.py --collect_graph). The simulator wrapper rebinds f, ep_step and a_prev."""
         if self.pipe.stateful and self._obs is None:
@@ -626,7 +626,7 @@ class TrackingSim:
         clip_end = self.motion.clip_end[self.motion.clip_id[f].long()]
         f1_raw = f + 1
         f1 = torch.minimum(f1_raw, clip_end)
-        r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True)
+        r, terms = self.mdp.reward(S1, f1, a, a_prev, terms=True, root_offset=root_offset)
         if self.grip is not None:
             r_grip = self.grip.reward()
             r = r + r_grip
