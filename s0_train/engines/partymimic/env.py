@@ -60,6 +60,13 @@ DECIMATION = 4  # 4 physics substeps of 5 ms per 50 Hz control step
 PHYSICS_DT = CONTROL_DT / DECIMATION
 
 
+def _paired_bins(probs: torch.Tensor, uniform: torch.Tensor) -> torch.Tensor:
+    """Inverse CDF for reset controls. Use the same variates across training arms."""
+    cdf = probs.cumsum(0, dtype=torch.float64)
+    upper = torch.nextafter(cdf[-1], cdf.new_zeros(()))
+    return torch.searchsorted(cdf, (uniform * cdf[-1]).clamp_max(upper), right=True)
+
+
 def make_scene_cfg(robot: RobotSpec, num_envs: int) -> SceneCfg:
     return SceneCfg(
         num_envs=num_envs,
@@ -123,7 +130,8 @@ class TrackingSim:
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, div_k: int = 0,
                  div_tau: float = 0.5, synth_ratio: float = 0.0, aux_dr: bool = False,
-                 resume_mix: float = 0.0, align_reset_xy: bool = False):  # fmt: skip
+                 resume_mix: float = 0.0, align_reset_xy: bool = False,
+                 paired_div_p: torch.Tensor | None = None):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
@@ -216,8 +224,15 @@ class TrackingSim:
         self.bin_fail = torch.zeros(motion.num_bins, device=dev)
         # --div_k: the uniform share of the reset distribution by motion diversity instead of duration: k-means
         # clusters of the bins' motion features, cluster mass ~ (bins in the cluster)^div_tau, uniform inside
-        self.div_p = None
-        if div_k > 0:
+        self.paired_reset = paired_div_p is not None
+        self.div_p = paired_div_p
+        if self.paired_reset:
+            if (div_k < 1 or paired_div_p.shape != (motion.num_bins,) or paired_div_p.dtype != torch.float32
+                    or not torch.isfinite(paired_div_p).all() or (paired_div_p <= 0).any()
+                    or abs(paired_div_p.double().sum().item() - 1.) > 1.e-5):
+                raise ValueError("invalid frozen motion diversity probabilities")
+            self.div_p = paired_div_p.to(dev)
+        elif div_k > 0:
             lab = motion.bin_clusters(div_k)
             n_c = torch.bincount(lab, minlength=div_k).float()
             mass = torch.where(n_c > 0, n_c.clamp(min=1) ** div_tau, torch.zeros_like(n_c))
@@ -309,7 +324,10 @@ class TrackingSim:
             probs = (1.0 - self.synth_ratio) * p_base + self.synth_ratio * p_syn
         if self.alloc is not None:
             self.alloc.record_mixed(probs)
-        bins = torch.multinomial(probs, n, replacement=True)
+        if self.paired_reset:
+            bins = _paired_bins(probs, torch.rand(n, device=self.device, dtype=torch.float64))
+        else:
+            bins = torch.multinomial(probs, n, replacement=True)
         start = m.bin_start[bins]
         bin_clip = m.bin_clip[bins]
         clip_start = m.clip_start[bin_clip]

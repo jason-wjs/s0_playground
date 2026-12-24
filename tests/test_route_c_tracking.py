@@ -14,6 +14,15 @@ from s0_train.engines.partymimic.robot import get_robot
 from s0_train.engines.partymimic.rotations import quat_to_mat
 
 
+def test_paired_reset_uses_double_cdf_and_excludes_empty_bins():
+    from s0_train.engines.partymimic.env import _paired_bins
+
+    p = torch.tensor([0., .5, 0., 2.**-26, .5, 0.])
+    u = torch.tensor([0., .5, .6, 1.], dtype=torch.float64)
+    assert _paired_bins(p, u).tolist() == [1, 3, 4, 4]
+    assert torch.equal(_paired_bins(p, u), _paired_bins(2. * p, u))
+
+
 def test_root_offsets_including_collect_wrap_reset_and_oldest():
     # 64 rows, next insertion at 7, two different environments.
     buf = ReplayBuffer(64, 2, "cpu", 1, 1)

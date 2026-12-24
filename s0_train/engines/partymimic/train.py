@@ -140,6 +140,8 @@ parser.add_argument("--div_k", type=int, default=24,
                     help="reset sampling: the uniform share by motion diversity, k-means clusters of the bins' motion "
                          "features with mass ~ (bins in the cluster)^--div_tau (0 = by duration)")
 parser.add_argument("--div_tau", type=float, default=0.0)
+parser.add_argument("--paired_reset", help="diagnostic NPZ of div_p, div_k, div_tau and manifest_sha256; "
+                    "reuses the diversity floor and double precision inverse CDF, keeping adaptive resets")
 parser.add_argument("--synth_ratio", type=float, default=0.0,
                     help="explicit Stage-2 dual-pool reset share reserved for agent_synth clips (0 = off, e.g. 0.25)")
 parser.add_argument("--resume_mix", type=float, default=0.0,
@@ -412,6 +414,24 @@ if GRIP:
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 torch.manual_seed(args.seed)
+paired_div_p = None
+if args.paired_reset:
+    import hashlib
+    import io
+    from pathlib import Path
+
+    import numpy as np
+
+    if not args.motion_manifest or not 1 <= args.warmup_steps <= args.buffer_steps:
+        parser.error("--paired_reset requires --motion_manifest and 1 <= warmup_steps <= buffer_steps")
+    raw_floor = Path(args.paired_reset).read_bytes()
+    args.paired_reset_sha256 = hashlib.sha256(raw_floor).hexdigest()
+    with np.load(io.BytesIO(raw_floor), allow_pickle=False) as floor:
+        if (str(floor["manifest_sha256"].item()) != hashlib.sha256(Path(args.motion_manifest).read_bytes()).hexdigest()
+                or floor["div_k"].item() != args.div_k or floor["div_tau"].item() != args.div_tau):
+            parser.error("--paired_reset manifest or diversity settings differ")
+        paired_div_p = torch.from_numpy(floor["div_p"])
+    del raw_floor
 networks.AMP_DTYPE = torch.bfloat16 if args.amp == "bf16" else None
 dev = "cuda:0"
 ldev = "cuda:1" if args.pipeline else dev  # the policy learner's GPU
@@ -755,6 +775,8 @@ if args.resume:
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
     if ck["args"].get("anchor_only") != args.anchor_only:
         parser.error("--resume requires the original --anchor_only setting")
+    if ck["args"].get("paired_reset_sha256") != getattr(args, "paired_reset_sha256", None):
+        parser.error("--resume requires the original --paired_reset contents")
     for key in ("root_window", "temporal_loc", "align_reset_xy", "registered_origin_xy"):
         if ck["args"].get(key, False) != getattr(args, key):
             parser.error(f"--resume requires the original --{key} setting")
@@ -1428,7 +1450,8 @@ mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(
 motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
                   max_episode_steps=args.max_episode_steps, div_k=args.div_k, div_tau=args.div_tau, synth_ratio=args.synth_ratio,
-                  aux_dr=args.aux_dr, resume_mix=args.resume_mix, align_reset_xy=args.align_reset_xy)
+                  aux_dr=args.aux_dr, resume_mix=args.resume_mix, align_reset_xy=args.align_reset_xy,
+                  paired_div_p=paired_div_p)
 print(f"robot: {robot.name}, policy={J}, auxiliary={robot.auxiliary_joint_names}, aux_dr={env.aux_dr}", flush=True)
 env.set_act_lag(*ACT_LAG)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}
@@ -1824,7 +1847,19 @@ else:
 
 
 stats = {"r": [], "ep_len": [], "ep_ret": [], "term": [], "done": []}
+if args.paired_reset and not args.resume:
+    # Include the auxiliary joints that are absent from the policy state.
+    first_reset = {k: getattr(env.sim.data, k)[:].detach().cpu().numpy() for k in ("qpos", "qvel")}
+    first_reset["initial_f"] = env.f.detach().cpu().numpy()
 collect(args.warmup_steps, stats)  # the replay buffer is not checkpointed, so a resumed run refills it too
+if args.paired_reset and not args.resume:
+    # Test actual first draws, independent of later state-dependent resets.
+    for k in ("f", "s", "ep_step", "xi") + (("loc_state",) if args.temporal_loc else ()):
+        first_reset[k] = buffer.data[k][0].detach().cpu().numpy()
+    if first_reset["ep_step"].any() or not np.array_equal(first_reset["initial_f"], first_reset["f"]):
+        raise RuntimeError("replay buffer no longer contains the initial reset")
+    np.savez_compressed(os.path.join(args.log_dir, "first_reset.npz"), **first_reset)
+    del first_reset
 if args.pipeline:
     PIPE.sync_actor(args.warmup_steps)
 log_path = os.path.join(args.log_dir, "train_log.csv")
