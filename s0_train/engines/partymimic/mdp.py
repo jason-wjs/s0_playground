@@ -120,6 +120,8 @@ class RewardCfg:
     stillness_root_gate_m: float = 0.04
     w_stance_brake: float = 0.0
     """Bounded XY foot-speed cost near a stationary, attained target."""
+    w_sole_level: float = 0.0
+    """Training-only normal alignment for two fixed, nearly level support feet on flat ground."""
 
 
 def flatten_state(S) -> torch.Tensor:
@@ -175,10 +177,12 @@ class MDP:
             value = getattr(cfg, name)
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} must be finite and > 0, got {value}")
-        for name in ("w_root_xy_fine", "w_root_yaw_fine", "w_root_ori_fine", "w_stop_boost", "w_wrist_world", "w_stance_brake"):
+        for name in ("w_root_xy_fine", "w_root_yaw_fine", "w_root_ori_fine", "w_stop_boost", "w_wrist_world", "w_stance_brake", "w_sole_level"):
             value = getattr(cfg, name)
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"{name} must be finite and >= 0, got {value}")
+        if cfg.w_sole_level and (not motion.dual_ref or motion.interface != "sparse5" or terrain.enabled):
+            raise ValueError("w_sole_level requires flat dual-reference sparse5")
         if cfg.w_stance_brake > 0 and (
             cfg.stillness_mode not in ("v3", "v4") or not math.isfinite(cfg.w_stillness) or cfg.w_stillness <= 0
         ):
@@ -347,6 +351,45 @@ class MDP:
         return noisy
 
     # ---------------- reward / termination ----------------
+    def _sole_level_cost(self, S, f, bp, bR, bv, bw, mbv, mbw, t_pos, t_quat, task_R):
+        """Penalize rocking only when the unedited command and the teacher both support it."""
+        m, F = self.motion, self._feet_t
+        if len(self.feet) != 2 or getattr(m, "ref_contact", None) is None:
+            raise ValueError("w_sole_level requires two tracked ankles and reference contacts")
+        p, _, v, w, _, _ = S
+        with torch.no_grad():
+            frame = f.long()
+            cid = m.clip_id[frame].long()
+            lo, hi = m.clip_start[cid], m.clip_end[cid]
+            valid = (frame > lo) & (frame < hi)
+            for near in (torch.maximum(frame - 1, lo), torch.minimum(frame + 1, hi)):
+                has, pos, quat = m.task_lookup(near)
+                # A walking double-support phase can have stationary feet but a translating base.
+                delta = pos[..., 0, :2] - t_pos[..., 0, :2]
+                valid &= delta.square().sum(-1) <= (.03 * CONTROL_DT)**2
+                valid &= has & (pos[..., 4:, :] == t_pos[..., 4:, :]).all(dim=(-1, -2))
+                valid &= (quat[..., 4:, :] == t_quat[..., 4:, :]).all(dim=(-1, -2))
+            valid &= (task_R[..., 2:4, 2, 2] >= math.cos(math.radians(3.))).all(-1)
+            valid &= (m.ref_contact[frame] > .5).all(-1)
+            valid &= (mbv.index_select(-2, F).square().sum(-1) <= .03**2).all(-1)
+            valid &= (mbw.index_select(-2, F).square().sum(-1) <= .20**2).all(-1)
+            # Do not straighten a low swing or a recovery step. Angular velocity is world-frame;
+            # reject fast rocking but allow axial heading corrections.
+            speed = bv.index_select(-2, F)
+            valid &= (speed.square().sum(-1) <= .06**2).all(-1)
+            valid &= (speed[..., 2].abs() <= .03).all(-1)
+            valid &= (bw.index_select(-2, F)[..., :2].square().sum(-1) <= .6**2).all(-1)
+            # Taper each ankle independently over the last 5 mm of the contact proxy.
+            # Small height noise on one side must not release the opposite planted foot.
+            gap = m.ref_floor[frame] + m.ref_margin - bp.index_select(-2, F)[..., 2]
+            support = (gap / .005).clamp(0., 1.)
+            valid &= ((p[..., :2] - t_pos[..., 0, :2]).square().sum(-1) <= .03**2)
+            valid &= (v.square().sum(-1) <= .15**2) & (w.square().sum(-1) <= .60**2)
+        # The sole normal, not yaw. Use the chord distance to avoid acos gradients at zero.
+        normal = bR.index_select(-3, F)[..., :, 2]
+        d2 = normal[..., :2].square().sum(-1) + (normal[..., 2] - 1.).square()
+        return valid * (support * d2 / (d2 + math.radians(3.)**2)).mean(-1)
+
     def reward(
         self,
         S,
@@ -507,6 +550,9 @@ class MDP:
         r_lim = (torch.relu(q - self.soft_hi) + torch.relu(self.soft_lo - q)).sum(-1)
         r = (r_track + c.w_action_rate * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
         rc = getattr(m, "ref_contact", None)  # MotionLib.set_ref_contact (set by the trainer), else the fixed 4.5 cm
+        if c.w_sole_level:
+            level = self._sole_level_cost(S, f, bp, bR, bv, bw, mbv, mbw, t_pos, t_quat, task_R)
+            r = r - c.w_sole_level * level * CONTROL_DT
         if c.w_stance_brake > 0 and not self.feet:
             raise ValueError("w_stance_brake requires tracked feet")
         if (c.w_foot_slip > 0 or c.w_stance_brake > 0) and self.feet:

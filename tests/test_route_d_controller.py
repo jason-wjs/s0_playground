@@ -630,3 +630,86 @@ def test_sparse5_clean_ankles_preserves_other_targets_and_rng():
         assert sample_sparse5_edits(7, device, 0., 0., "none") == (None, None)
         assert sample_sparse5_edits(7, device, 0.012, 0., "position")[1] is None
         assert sample_sparse5_edits(7, device, 0., 0.04, "orientation")[0] is None
+
+
+def test_sole_level_requires_fixed_shared_contact_and_is_yaw_invariant():
+    from s0_train.engines.partymimic.mdp import CONTROL_DT
+
+    # Independent 3-frame clips, center samples. The first clip's torso and arm
+    # move while both feet stay fixed. The next two change heading or stay level.
+    class FootProbe(_DummyKin):
+        def forward(self, p, R, v, w, q, qd):
+            bp, bR, bv, bw = super().forward(p, R, v, w, q, qd)
+            bv[16, 1, 2] = .3
+            bv[17, 0, 1] = .08
+            bw[18, 1, 0] = .8
+            bw[19, 1, 2] = .8
+            bv[20, 0, 2] = .04
+            return bp, bR, bv, bw
+
+    n = 22
+    m = _DummyMotion(B=3 * n)
+    m.dual_ref = True
+    m.clip_start = torch.arange(0, n * 3, 3)
+    m.clip_end = m.clip_start + 2
+    m.clip_id = torch.arange(n).repeat_interleave(3)
+    f = m.clip_start + 1
+    f[3], f[4] = m.clip_start[3], m.clip_end[4]
+    has = torch.ones(3 * n, dtype=torch.bool)
+    has[15:18] = False
+    pos = m.root_p[:, None].expand(-1, 6, -1).clone()
+    quat = torch.zeros(3 * n, 6, 4)
+    quat[..., 0] = 1.
+    pos[0, 1:4, 1] = .1
+    pos[f[15] - 1, 0, 0], pos[f[15] + 1, 0, 0] = -.008, .008
+    pos[f[19] - 1, 0, 2], pos[f[19] + 1, 0, 2] = .81, .79
+    pos[f[6] + 1, 5, 1] = .01
+    quat[f[7] - 1, 4] = torch.tensor([0., 0., 0., 1.])
+    quat[24:27, 5] = torch.tensor([.995, .09987492, 0., 0.])
+    m.task_lookup = lambda i: (has[i], pos[i], quat[i])
+    m.task_root = lambda i: (m.root_p[i], m.root_R[i])
+    m.ref_contact = torch.ones(3 * n, 2)
+    m.ref_contact[f[9], 1] = 0.
+    m._bv[f[10], 0, 1] = .04
+    m._bw[f[11], 1, 0] = .21
+    m.ref_margin = .015
+    m.ref_floor = m._bp[:, :2, 2].clone()
+    m.ref_floor[f[12], 0] -= .02
+    m.ref_floor[f[21], :] -= .0125
+    p = m.root_p[f].clone()
+    p[13, 0] += .04
+    v = m.root_v[f].clone()
+    v[14, 1] = .25
+    angle = torch.full((n,), .05)
+    angle[2] = 0.
+    angle.requires_grad_(True)
+    z = torch.zeros_like(angle)
+    s, c = angle.sin(), angle.cos()
+    R = torch.stack((c, z, s, z, z + 1., z, -s, z, c), -1).view(n, 3, 3)
+    yaw = m.root_R[f].clone()
+    yaw[1] = _rot_z(.93)
+    q = torch.zeros(n, 4)
+    state = (p, yaw @ R, v, m.root_v[f], q, q)
+
+    def reward(weight):
+        mdp = MDP(FootProbe(), m, torch.zeros(4), xi_dim=4, cfg=RewardCfg(w_sole_level=weight))
+        mdp.feet = [0, 1]
+        return mdp.reward(state, f, q, q)
+
+    delta = (reward(0.) - reward(.24)) / (.24 * CONTROL_DT)
+    assert 0.4 < delta[0] < .5
+    torch.testing.assert_close(delta[0], delta[1], atol=2.e-6, rtol=0.)
+    torch.testing.assert_close(delta[19], delta[0], atol=2.e-6, rtol=0.)
+    torch.testing.assert_close(delta[[12, 21]], .5 * delta[0].expand(2), atol=6.e-6, rtol=0.)
+    off = [i for i in range(n) if i not in (0, 1, 12, 19, 21)]
+    torch.testing.assert_close(delta[off], torch.zeros(len(off)))
+    grad = torch.autograd.grad(delta.sum(), angle)[0]
+    assert torch.isfinite(grad).all() and (grad[[0, 1, 12, 19, 21]] > 0).all()
+    torch.testing.assert_close(grad[off], torch.zeros(len(off)), atol=1.e-5, rtol=0.)
+
+
+def test_sole_level_invalid_settings():
+    import pytest
+    for weight in (-1., float("nan"), float("inf"), .24):
+        with pytest.raises(ValueError, match="w_sole_level"):
+            MDP(_DummyKin(), _DummyMotion(), torch.zeros(4), xi_dim=4, cfg=RewardCfg(w_sole_level=weight))

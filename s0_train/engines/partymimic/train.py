@@ -311,6 +311,8 @@ parser.add_argument("--ankle_ori_std", type=float, default=0.25, help="Stage-2 a
 parser.add_argument("--w_torso_ori", type=float, default=0.0, help="Stage-2 fine torso orientation kernel weight (0 = off)")
 parser.add_argument("--torso_ori_std", type=float, default=0.20, help="Stage-2 torso orientation kernel std (rad)")
 parser.add_argument("--w_foot_slip", type=float, default=0.0, help="Stage-2 stance-foot anti-slip penalty weight")
+parser.add_argument("--w_sole_level", type=float, default=0.,
+                    help="Bounded foot tilt cost on fixed flat support in G1+ dual-reference training")
 parser.add_argument("--w_stance_brake", type=float, default=0.0,
                     help="Bounded stance-foot XY cost near stationary targets (requires v3/v4 stillness)")
 parser.add_argument("--w_stillness", type=float, default=0.0, help="Stage-2 tracking-gated stillness damping weight")
@@ -388,7 +390,7 @@ for name in ("root_pos_std", "root_xy_fine_std", "root_yaw_fine_std", "root_ori_
     value = getattr(args, name)
     if not math.isfinite(value) or value <= 0.0:
         parser.error(f"--{name} must be finite and positive")
-for name in ("w_root_xy_fine", "w_root_yaw_fine", "w_root_ori_fine", "w_stop_boost", "w_wrist_world", "w_stance_brake", "loc_bias_xy", "loc_bias_z", "loc_bias_yaw"):
+for name in ("w_root_xy_fine", "w_root_yaw_fine", "w_root_ori_fine", "w_stop_boost", "w_wrist_world", "w_stance_brake", "w_sole_level", "loc_bias_xy", "loc_bias_z", "loc_bias_yaw"):
     value = getattr(args, name)
     if not math.isfinite(value) or value < 0.0:
         parser.error(f"--{name} must be finite and nonnegative")
@@ -400,6 +402,9 @@ if not math.isfinite(args.torso_ori_std) or args.torso_ori_std <= 0.0:
     parser.error("--torso_ori_std must be finite and positive")
 if not math.isfinite(args.w_root_pos) or args.w_root_pos < 0.0:
     parser.error("--w_root_pos must be finite and nonnegative")
+if args.w_sole_level and (args.robot != "unitree_g1_plus" or args.terrain or args.root_window
+                          or args.interface != "sparse5" or not args.dual_ref):
+    parser.error("--w_sole_level requires G1+ flat dual-reference sparse5 with absolute root goals")
 if args.w_stance_brake > 0 and (
     args.stillness_mode not in ("v3", "v4") or not math.isfinite(args.w_stillness) or args.w_stillness <= 0
 ):
@@ -540,6 +545,8 @@ print(
 motion.set_interface(
     args.interface, robot.tracked_bodies, args.obs_err, explicit_sparse5=robot.sparse5_bodies, global_err=args.global_err
 )
+if args.w_sole_level and not motion.dual_ref:
+    parser.error("--w_sole_level needs task sidecars")
 if args.clean_ankle_targets != "none" and not motion.dual_ref:
     parser.error("--clean_ankle_targets requires the dual-reference data sidecar")
 if args.cancel_preview:
@@ -576,6 +583,7 @@ mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev),
                     w_ankle=args.w_ankle, ankle_std=args.ankle_std,
                     w_ankle_ori=args.w_ankle_ori, ankle_ori_std=args.ankle_ori_std,
                     w_torso_ori=args.w_torso_ori, torso_ori_std=args.torso_ori_std,
+                    w_sole_level=args.w_sole_level,
                     w_foot_slip=args.w_foot_slip, w_stance_brake=args.w_stance_brake, w_stillness=args.w_stillness,
                     stillness_gate_m=args.stillness_gate_m, stillness_mode=args.stillness_mode,
                     stillness_floor=args.stillness_floor, stillness_world_w=args.stillness_world_w),
@@ -848,6 +856,8 @@ if args.resume:
         for key in ("kp_perturb_pos", "kp_perturb_ori", "dual_ref", "consistent_kp_edits"):
             if ck["args"].get(key) != getattr(args, key):
                 parser.error(f"--resume requires the original --{key} setting for clean ankle targets")
+    if ck["args"].get("w_sole_level", 0.) != args.w_sole_level:
+        parser.error("--resume requires the original --w_sole_level setting")
     if ck["args"].get("foot_drift_aux", 0.) != args.foot_drift_aux:
         parser.error("--resume requires the original --foot_drift_aux setting")
     for key in ("root_window", "temporal_loc", "align_reset_xy", "registered_origin_xy", "stance_zero_vxy"):
