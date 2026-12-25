@@ -311,6 +311,8 @@ parser.add_argument("--ankle_ori_std", type=float, default=0.25, help="Stage-2 a
 parser.add_argument("--w_torso_ori", type=float, default=0.0, help="Stage-2 fine torso orientation kernel weight (0 = off)")
 parser.add_argument("--torso_ori_std", type=float, default=0.20, help="Stage-2 torso orientation kernel std (rad)")
 parser.add_argument("--w_foot_slip", type=float, default=0.0, help="Stage-2 stance-foot anti-slip penalty weight")
+parser.add_argument("--w_stance_brake", type=float, default=0.0,
+                    help="Bounded stance-foot XY cost near stationary targets (requires v3/v4 stillness)")
 parser.add_argument("--w_stillness", type=float, default=0.0, help="Stage-2 tracking-gated stillness damping weight")
 parser.add_argument("--stillness_mode", choices=("legacy", "v2", "v3", "v4"), default="legacy")
 parser.add_argument("--stillness_floor", type=float, default=0.20)
@@ -366,7 +368,7 @@ for name in ("root_pos_std", "root_xy_fine_std", "root_yaw_fine_std", "root_ori_
     value = getattr(args, name)
     if not math.isfinite(value) or value <= 0.0:
         parser.error(f"--{name} must be finite and positive")
-for name in ("w_root_xy_fine", "w_root_yaw_fine", "w_root_ori_fine", "w_stop_boost", "w_wrist_world", "loc_bias_xy", "loc_bias_z", "loc_bias_yaw"):
+for name in ("w_root_xy_fine", "w_root_yaw_fine", "w_root_ori_fine", "w_stop_boost", "w_wrist_world", "w_stance_brake", "loc_bias_xy", "loc_bias_z", "loc_bias_yaw"):
     value = getattr(args, name)
     if not math.isfinite(value) or value < 0.0:
         parser.error(f"--{name} must be finite and nonnegative")
@@ -378,6 +380,10 @@ if not math.isfinite(args.torso_ori_std) or args.torso_ori_std <= 0.0:
     parser.error("--torso_ori_std must be finite and positive")
 if not math.isfinite(args.w_root_pos) or args.w_root_pos < 0.0:
     parser.error("--w_root_pos must be finite and nonnegative")
+if args.w_stance_brake > 0 and (
+    args.stillness_mode not in ("v3", "v4") or not math.isfinite(args.w_stillness) or args.w_stillness <= 0
+):
+    parser.error("--w_stance_brake requires --stillness_mode v3/v4 and finite positive --w_stillness")
 if args.stillness_mode in ("v2", "v3", "v4"):
     if not 0 <= args.stillness_floor <= 1:
         parser.error("--stillness_floor must be in [0, 1]")
@@ -543,7 +549,7 @@ mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev),
                     w_ankle=args.w_ankle, ankle_std=args.ankle_std,
                     w_ankle_ori=args.w_ankle_ori, ankle_ori_std=args.ankle_ori_std,
                     w_torso_ori=args.w_torso_ori, torso_ori_std=args.torso_ori_std,
-                    w_foot_slip=args.w_foot_slip, w_stillness=args.w_stillness,
+                    w_foot_slip=args.w_foot_slip, w_stance_brake=args.w_stance_brake, w_stillness=args.w_stillness,
                     stillness_gate_m=args.stillness_gate_m, stillness_mode=args.stillness_mode,
                     stillness_floor=args.stillness_floor, stillness_world_w=args.stillness_world_w),
           loc_drop_prob=args.loc_drop_prob, loc_bias_xy=args.loc_bias_xy,

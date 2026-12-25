@@ -272,5 +272,85 @@ def test_route_d_v4_procedural_families_compile_cleanly():
         assert accepted, f"v4 family {fam} failed to produce a valid IK trajectory in 12 attempts"
 
 
+def test_stance_brake_is_selective_bounded_and_differentiable():
+    from s0_train.engines.partymimic.mdp import CONTROL_DT
+
+    n = 7
+    kin, motion = _DummyKin(), _DummyMotion(B=n)
+    # Use the first two synthetic bodies as foot probes. Their velocities
+    # equal root velocity. Cases 4, 5 and 6 remove contact, arrival or quiet.
+    motion.ref_contact = torch.ones(n, 2)
+    motion.ref_contact[2, 0] = 0
+    motion.ref_contact[4] = 0
+    motion.root_v[6, 0] = 2
+    f = torch.arange(n)
+    p = motion.root_p.clone()
+    p[5, 0] = .2
+    v = torch.zeros(n, 3)
+    v[:, 0] = torch.tensor([0., .04, .04, 2., .04, .04, .04])
+    v.requires_grad_(True)
+    q = torch.zeros(n, 4)
+    state = (p, motion.root_R, v, torch.zeros(n, 3), q, q)
+    for mode in ("v3", "v4"):
+        for standard in (0., 5.):
+            def reward(weight):
+                cfg = RewardCfg(stillness_mode=mode, w_stillness=1., stillness_floor=1.,
+                                w_foot_slip=standard, w_stance_brake=weight)
+                mdp = MDP(kin, motion, torch.zeros(4), xi_dim=4, cfg=cfg)
+                mdp.feet = [0, 1]
+                return mdp.reward(state, f, q, q)
+            delta = (reward(0.) - reward(.35)) / (.35 * CONTROL_DT)
+            expected = torch.tensor([0., .5, .25, 4 / (4 + .04**2), 0., 0., 0.])
+            torch.testing.assert_close(delta, expected, rtol=2e-5, atol=2e-5)
+            grad = torch.autograd.grad(delta.sum(), v)[0]
+            assert torch.isfinite(grad).all() and grad[1, 0] > 0
+            torch.testing.assert_close(grad[[0, 4, 5, 6]], torch.zeros(4, 3), atol=1e-5, rtol=0.)
 
 
+def test_stance_brake_invalid_settings():
+    import pytest
+
+    for cfg in (RewardCfg(w_stance_brake=-1.), RewardCfg(w_stance_brake=float("nan")),
+                RewardCfg(w_stance_brake=1., stillness_mode="v4", w_stillness=float("inf")),
+                RewardCfg(w_stance_brake=1.), RewardCfg(w_stance_brake=1., stillness_mode="v2", w_stillness=1.)):
+        with pytest.raises(ValueError, match="w_stance_brake"):
+            MDP(_DummyKin(), _DummyMotion(), torch.zeros(4), xi_dim=4, cfg=cfg)
+
+
+def test_stance_brake_world_gate_detached_and_swing_foot_ignored():
+    import pytest
+    from s0_train.engines.partymimic.mdp import CONTROL_DT
+
+    class FootProbe(_DummyKin):
+        def forward(self, p, R, v, w, q, qd):
+            bp, bR, bv, bw = super().forward(p, R, v, w, q, qd)
+            bv[:, :2, 0] = qd[:, :2]
+            return bp, bR, bv, bw
+
+    m = _DummyMotion()
+    m.ref_contact = torch.tensor([[1., 0.], [1., 0.]])
+    f = torch.arange(2)
+    q = torch.zeros(2, 4)
+    qd = torch.tensor([[.04, .20, 0., 0.], [.04, .20, 0., 0.]], requires_grad=True)
+    p = m.root_p.clone()
+    p[1, 0] = .02
+    p.requires_grad_(True)
+    state = (p, m.root_R, m.root_v, m.root_v, q, qd)
+
+    def reward(weight, world=1., feet=True):
+        cfg = RewardCfg(stillness_mode="v4", w_stillness=1., w_stance_brake=weight,
+                        w_wrist_world=world, stillness_gate_m=.02)
+        mdp = MDP(FootProbe(), m, torch.zeros(4), xi_dim=4, cfg=cfg)
+        if feet:
+            mdp.feet = [0, 1]
+        return mdp.reward(state, f, q, q)
+
+    with pytest.raises(ValueError, match="requires tracked feet"):
+        reward(.35, feet=False)
+    delta = (reward(0.) - reward(.35)) / (.35 * CONTROL_DT)
+    no_world = (reward(0., 0.) - reward(.35, 0.)) / (.35 * CONTROL_DT)
+    torch.testing.assert_close(delta, no_world * torch.exp(torch.tensor([0., -1.])), rtol=1e-4, atol=1e-5)
+    dp, dv = torch.autograd.grad(delta.sum(), (p, qd))
+    torch.testing.assert_close(dp, torch.zeros_like(dp), atol=1e-5, rtol=0.)
+    assert (dv[:, 0] > 0).all()
+    torch.testing.assert_close(dv[:, 1:], torch.zeros_like(dv[:, 1:]), atol=1e-5, rtol=0.)

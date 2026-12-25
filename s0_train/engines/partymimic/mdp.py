@@ -118,6 +118,8 @@ class RewardCfg:
     w_wrist_world: float = 0.0
     wrist_world_std: float = 0.035
     stillness_root_gate_m: float = 0.04
+    w_stance_brake: float = 0.0
+    """Bounded XY foot-speed cost near a stationary, attained target."""
 
 
 def flatten_state(S) -> torch.Tensor:
@@ -173,10 +175,14 @@ class MDP:
             value = getattr(cfg, name)
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} must be finite and > 0, got {value}")
-        for name in ("w_root_xy_fine", "w_root_yaw_fine", "w_root_ori_fine", "w_stop_boost", "w_wrist_world"):
+        for name in ("w_root_xy_fine", "w_root_yaw_fine", "w_root_ori_fine", "w_stop_boost", "w_wrist_world", "w_stance_brake"):
             value = getattr(cfg, name)
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"{name} must be finite and >= 0, got {value}")
+        if cfg.w_stance_brake > 0 and (
+            cfg.stillness_mode not in ("v3", "v4") or not math.isfinite(cfg.w_stillness) or cfg.w_stillness <= 0
+        ):
+            raise ValueError("w_stance_brake needs tracking-gated v3/v4 stillness with finite positive weight")
         if not math.isfinite(cfg.w_torso_ori) or cfg.w_torso_ori < 0.0:
             raise ValueError(f"w_torso_ori must be finite and >= 0, got {cfg.w_torso_ori}")
         if not math.isfinite(cfg.torso_ori_std) or cfg.torso_ori_std <= 0.0:
@@ -501,11 +507,14 @@ class MDP:
         r_lim = (torch.relu(q - self.soft_hi) + torch.relu(self.soft_lo - q)).sum(-1)
         r = (r_track + c.w_action_rate * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
         rc = getattr(m, "ref_contact", None)  # MotionLib.set_ref_contact (set by the trainer), else the fixed 4.5 cm
-        if c.w_foot_slip > 0 and self.feet:
+        if c.w_stance_brake > 0 and not self.feet:
+            raise ValueError("w_stance_brake requires tracked feet")
+        if (c.w_foot_slip > 0 or c.w_stance_brake > 0) and self.feet:
             F = self._feet_t
             c_ref_slip = rc[f] if rc is not None else (mbp.index_select(-2, F)[..., 2] < CONTACT_Z).float()
             slip_sq = (bv.index_select(-2, F)[..., :2] ** 2).sum(-1)
-            r = r - c.w_foot_slip * (c_ref_slip * slip_sq).mean(-1) * CONTROL_DT
+            if c.w_foot_slip > 0:
+                r = r - c.w_foot_slip * (c_ref_slip * slip_sq).mean(-1) * CONTROL_DT
         if c.w_stillness > 0:
             # Tracking-gated stillness damping (SparseToBody Sec. III-A)
             if self._ee_t.numel() > 0:
@@ -518,6 +527,12 @@ class MDP:
                     err_gate = err_gate * torch.exp(-e_rp_xy_task.detach() / (c.stillness_root_gate_m**2))
                 if c.stillness_mode == "v4" and e_wr_world is not None:
                     err_gate = err_gate * torch.exp(-e_wr_world.detach() / (c.stillness_gate_m**2))
+                if c.w_stance_brake > 0:
+                    # The ordinary v² cost is tiny at centimetres/s. Saturate at
+                    # speed and omit the damping floor to ease recovery steps.
+                    slow_slip = slip_sq / (slip_sq + 0.04**2)
+                    brake = quiet_ref * err_gate * (c_ref_slip * slow_slip).mean(-1)
+                    r = r - c.w_stance_brake * brake * CONTROL_DT
                 gate = quiet_ref * (c.stillness_floor + (1.0 - c.stillness_floor) * err_gate)
                 energy = qd.square() + (a - a_prev).square()
                 jitter = (energy.index_select(-1, self._still_idx) * self._still_weights).sum(-1)
