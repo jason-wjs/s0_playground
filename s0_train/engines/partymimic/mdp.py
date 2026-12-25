@@ -12,7 +12,7 @@ import math
 import torch
 
 from . import grip, terrain
-from .kinematics import Kinematics
+from .kinematics import Kinematics, SupportMargin
 from .motion import CONTROL_DT, GLOBAL_ERR_DIM, SPARSE5_ERR, MotionLib
 from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, mat_to_quat, rot_angle_sq, so3_log, yaw_mat
 from .sensing import SensingCfg, obs_noise
@@ -120,6 +120,8 @@ class RewardCfg:
     stillness_root_gate_m: float = 0.04
     w_stance_brake: float = 0.0
     """Bounded XY foot-speed cost near a stationary, attained target."""
+    w_support_margin: float = 0.0
+    """Bounded cost on insufficient nominal COM clearance during quiet double support."""
     w_sole_level: float = 0.0
     """Training-only normal alignment for two fixed, nearly level support feet on flat ground."""
 
@@ -177,12 +179,16 @@ class MDP:
             value = getattr(cfg, name)
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} must be finite and > 0, got {value}")
-        for name in ("w_root_xy_fine", "w_root_yaw_fine", "w_root_ori_fine", "w_stop_boost", "w_wrist_world", "w_stance_brake", "w_sole_level"):
+        for name in ("w_root_xy_fine", "w_root_yaw_fine", "w_root_ori_fine", "w_stop_boost", "w_wrist_world", "w_stance_brake", "w_sole_level", "w_support_margin"):
             value = getattr(cfg, name)
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"{name} must be finite and >= 0, got {value}")
         if cfg.w_sole_level and (not motion.dual_ref or motion.interface != "sparse5" or terrain.enabled):
             raise ValueError("w_sole_level requires flat dual-reference sparse5")
+        if cfg.w_support_margin:
+            if not motion.dual_ref or motion.interface != "sparse5" or terrain.enabled:
+                raise ValueError("w_support_margin requires flat dual-reference sparse5")
+            self.support = SupportMargin(kin)
         if cfg.w_stance_brake > 0 and (
             cfg.stillness_mode not in ("v3", "v4") or not math.isfinite(cfg.w_stillness) or cfg.w_stillness <= 0
         ):
@@ -351,11 +357,11 @@ class MDP:
         return noisy
 
     # ---------------- reward / termination ----------------
-    def _sole_level_cost(self, S, f, bp, bR, bv, bw, mbv, mbw, t_pos, t_quat, task_R):
-        """Penalize rocking only when the unedited command and the teacher both support it."""
+    def _stance_support(self, S, f, bp, bv, bw, mbv, mbw, t_pos, t_quat, task_R):
+        """Require a stationary unedited stance command and a quiet low-foot state."""
         m, F = self.motion, self._feet_t
         if len(self.feet) != 2 or getattr(m, "ref_contact", None) is None:
-            raise ValueError("w_sole_level requires two tracked ankles and reference contacts")
+            raise ValueError("quiet stance costs require two tracked ankles and reference contacts")
         p, _, v, w, _, _ = S
         with torch.no_grad():
             frame = f.long()
@@ -385,6 +391,10 @@ class MDP:
             support = (gap / .005).clamp(0., 1.)
             valid &= ((p[..., :2] - t_pos[..., 0, :2]).square().sum(-1) <= .03**2)
             valid &= (v.square().sum(-1) <= .15**2) & (w.square().sum(-1) <= .60**2)
+        return valid, support
+
+    def _sole_level_cost(self, bR, valid, support):
+        F = self._feet_t
         # The sole normal, not yaw. Use the chord distance to avoid acos gradients at zero.
         normal = bR.index_select(-3, F)[..., :, 2]
         d2 = normal[..., :2].square().sum(-1) + (normal[..., 2] - 1.).square()
@@ -409,7 +419,13 @@ class MDP:
         the reference foot is down. Evaluation keeps ``w_contact = 0``, i.e. the paper's reward."""
         c, m = self.cfg, self.motion
         p, R, v, w, q, qd = S
-        bp, bR, bv, bw = self.kin.forward(p, R, v, w, q, qd)
+        if c.w_support_margin:
+            ap, aR, av, aw = self.kin.forward(p, R, v, w, q, qd, all_bodies=True)
+            ix = self.support.tracked
+            bp, bR = ap.index_select(-2, ix), aR.index_select(-3, ix)
+            bv, bw = av.index_select(-2, ix), aw.index_select(-2, ix)
+        else:
+            bp, bR, bv, bw = self.kin.forward(p, R, v, w, q, qd)
         rp, rR = m.root_p[f], m.root_R[f]
         # reference bodies re-anchored to the robot's root (xy + yaw), as in BeyondMimic
         dR = yaw_mat(mm3(R, rR.transpose(-1, -2)))
@@ -550,9 +566,31 @@ class MDP:
         r_lim = (torch.relu(q - self.soft_hi) + torch.relu(self.soft_lo - q)).sum(-1)
         r = (r_track + c.w_action_rate * r_rate + c.w_joint_limit * r_lim) * CONTROL_DT
         rc = getattr(m, "ref_contact", None)  # MotionLib.set_ref_contact (set by the trainer), else the fixed 4.5 cm
-        if c.w_sole_level:
-            level = self._sole_level_cost(S, f, bp, bR, bv, bw, mbv, mbw, t_pos, t_quat, task_R)
-            r = r - c.w_sole_level * level * CONTROL_DT
+        if c.w_sole_level or c.w_support_margin:
+            valid, support = self._stance_support(S, f, bp, bv, bw, mbv, mbw, t_pos, t_quat, task_R)
+            if c.w_sole_level:
+                level = self._sole_level_cost(bR, valid, support)
+                r = r - c.w_sole_level * level * CONTROL_DT
+            if c.w_support_margin:
+                margin = self.support.margin(yaw_mat(R), ap, aR)
+                shortfall = (.040 - margin).clamp_min(0.).square()
+                F = self._feet_t
+                with torch.no_grad():
+                    grounded = self.support.plane_support
+                    foot_p, foot_R = t_pos[..., 4:, :], task_R[..., 2:, :, :]
+                    planned = grounded(foot_p, foot_R)
+                    if kp_dp is not None or kp_dR is not None:
+                        # Sparse edits persist over the rollout. Yaw alignment preserves height.
+                        if kp_dp is not None:
+                            foot_p = foot_p + mv3(H_rob_yaw, kp_dp[..., 2:4, :])
+                        if kp_dR is not None:
+                            foot_R = mm3(foot_R, kp_dR[..., 3:5, :, :])
+                        planned = torch.minimum(planned, grounded(foot_p, foot_R))
+                    reference = grounded(mbp.index_select(-2, F), mbR.index_select(-3, F))
+                    actual = grounded(bp.index_select(-2, F), bR.index_select(-3, F))
+                    pair = valid * support.amin(-1) * torch.minimum(planned, torch.minimum(reference, actual))
+                penalty = pair * shortfall / (shortfall + .020**2)
+                r = r - c.w_support_margin * penalty * CONTROL_DT
         if c.w_stance_brake > 0 and not self.feet:
             raise ValueError("w_stance_brake requires tracked feet")
         if (c.w_foot_slip > 0 or c.w_stance_brake > 0) and self.feet:
@@ -626,6 +664,7 @@ class MDP:
                 "e_root_pos": e_rp,
                 "action_rate": r_rate,
                 "joint_limit": r_lim,
+                **({"support_gate": pair, "support_cost": penalty} if c.w_support_margin else {}),
             }
         return r
 

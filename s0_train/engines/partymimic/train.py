@@ -311,6 +311,8 @@ parser.add_argument("--ankle_ori_std", type=float, default=0.25, help="Stage-2 a
 parser.add_argument("--w_torso_ori", type=float, default=0.0, help="Stage-2 fine torso orientation kernel weight (0 = off)")
 parser.add_argument("--torso_ori_std", type=float, default=0.20, help="Stage-2 torso orientation kernel std (rad)")
 parser.add_argument("--w_foot_slip", type=float, default=0.0, help="Stage-2 stance-foot anti-slip penalty weight")
+parser.add_argument("--w_support_margin", type=float, default=0.,
+                    help="Quiet double-support cost on insufficient nominal COM clearance")
 parser.add_argument("--w_sole_level", type=float, default=0.,
                     help="Bounded foot tilt cost on fixed flat support in G1+ dual-reference training")
 parser.add_argument("--w_stance_brake", type=float, default=0.0,
@@ -390,7 +392,7 @@ for name in ("root_pos_std", "root_xy_fine_std", "root_yaw_fine_std", "root_ori_
     value = getattr(args, name)
     if not math.isfinite(value) or value <= 0.0:
         parser.error(f"--{name} must be finite and positive")
-for name in ("w_root_xy_fine", "w_root_yaw_fine", "w_root_ori_fine", "w_stop_boost", "w_wrist_world", "w_stance_brake", "w_sole_level", "loc_bias_xy", "loc_bias_z", "loc_bias_yaw"):
+for name in ("w_root_xy_fine", "w_root_yaw_fine", "w_root_ori_fine", "w_stop_boost", "w_wrist_world", "w_stance_brake", "w_sole_level", "w_support_margin", "loc_bias_xy", "loc_bias_z", "loc_bias_yaw"):
     value = getattr(args, name)
     if not math.isfinite(value) or value < 0.0:
         parser.error(f"--{name} must be finite and nonnegative")
@@ -402,6 +404,10 @@ if not math.isfinite(args.torso_ori_std) or args.torso_ori_std <= 0.0:
     parser.error("--torso_ori_std must be finite and positive")
 if not math.isfinite(args.w_root_pos) or args.w_root_pos < 0.0:
     parser.error("--w_root_pos must be finite and nonnegative")
+if args.w_support_margin and not (args.robot == "unitree_g1_plus" and args.temporal_loc and args.contact_floor
+                                  and args.dual_ref and args.interface == "sparse5" and not args.terrain
+                                  and not args.root_window and not args.pipeline):
+    parser.error("--w_support_margin requires flat G1+ temporal localization, dual sparse5, contact_floor and absolute goals")
 if args.w_sole_level and (args.robot != "unitree_g1_plus" or args.terrain or args.root_window
                           or args.interface != "sparse5" or not args.dual_ref):
     parser.error("--w_sole_level requires G1+ flat dual-reference sparse5 with absolute root goals")
@@ -545,6 +551,8 @@ print(
 motion.set_interface(
     args.interface, robot.tracked_bodies, args.obs_err, explicit_sparse5=robot.sparse5_bodies, global_err=args.global_err
 )
+if args.w_support_margin and not motion.dual_ref:
+    parser.error("--w_support_margin needs task sidecars")
 if args.w_sole_level and not motion.dual_ref:
     parser.error("--w_sole_level needs task sidecars")
 if args.clean_ankle_targets != "none" and not motion.dual_ref:
@@ -583,7 +591,7 @@ mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev),
                     w_ankle=args.w_ankle, ankle_std=args.ankle_std,
                     w_ankle_ori=args.w_ankle_ori, ankle_ori_std=args.ankle_ori_std,
                     w_torso_ori=args.w_torso_ori, torso_ori_std=args.torso_ori_std,
-                    w_sole_level=args.w_sole_level,
+                    w_sole_level=args.w_sole_level, w_support_margin=args.w_support_margin,
                     w_foot_slip=args.w_foot_slip, w_stance_brake=args.w_stance_brake, w_stillness=args.w_stillness,
                     stillness_gate_m=args.stillness_gate_m, stillness_mode=args.stillness_mode,
                     stillness_floor=args.stillness_floor, stillness_world_w=args.stillness_world_w),
@@ -856,6 +864,8 @@ if args.resume:
         for key in ("kp_perturb_pos", "kp_perturb_ori", "dual_ref", "consistent_kp_edits"):
             if ck["args"].get(key) != getattr(args, key):
                 parser.error(f"--resume requires the original --{key} setting for clean ankle targets")
+    if ck["args"].get("w_support_margin", 0.) != args.w_support_margin:
+        parser.error("--resume requires the original --w_support_margin setting")
     if ck["args"].get("w_sole_level", 0.) != args.w_sole_level:
         parser.error("--resume requires the original --w_sole_level setting")
     if ck["args"].get("foot_drift_aux", 0.) != args.foot_drift_aux:
@@ -1056,8 +1066,20 @@ def _imag_goals(f):
     return G, pi.encode(G[:HZ].flatten(0, 1)).view(HZ, B, -1), kp_dp, kp_dR
 
 
-def _reward_term(S, f, a, a_prev, kp_dp=None, kp_dR=None, root_offset=None):
-    r = mdp.reward(S, f, a, a_prev, w_contact=args.contact_reward, kp_dp=kp_dp, kp_dR=kp_dR, root_offset=root_offset)
+SUPPORT_DIAG = torch.zeros(3, device=dev) if args.w_support_margin else None
+
+
+def _reward_term(S, f, a, a_prev, kp_dp=None, kp_dR=None, root_offset=None, report_support=False):
+    r = mdp.reward(S, f, a, a_prev, terms=report_support, w_contact=args.contact_reward,
+                   kp_dp=kp_dp, kp_dR=kp_dR, root_offset=root_offset)
+    if report_support:
+        r, terms = r
+        # Count only the primary imagined trajectory, excluding value-gradient and replay re-evaluations.
+        with torch.no_grad():
+            gate = terms["support_gate"]
+            SUPPORT_DIAG[0].add_(gate.numel())
+            SUPPORT_DIAG[1].add_((gate > 0).sum())
+            SUPPORT_DIAG[2].add_((terms["support_cost"] > 0).sum())
     return r, mdp.soft_termination(S, f)
 
 
@@ -1453,7 +1475,7 @@ def policy_step():
     if args.root_window:
         start_step = buffer.data["ep_step"][buffer._row(s["age"]), s["env"]]
         root_offset = buffer.root_offsets(motion, s["age"], s["env"], start_step, HZ).flatten(0, 1)
-    r, d = reward_term(S_all, f_all, A_flat, Ap_flat, kp_dp_all, kp_dR_all, root_offset)
+    r, d = reward_term(S_all, f_all, A_flat, Ap_flat, kp_dp_all, kp_dR_all, root_offset, bool(args.w_support_margin))
     r, d = r.view(HZ, B), d.view(HZ, B)
     if GRIP:
         r_g = torch.stack(RG)
@@ -2172,6 +2194,10 @@ for it in range(start_it, args.iterations):
                                   drift_active=active / max(npolicy, 1),
                                   drift_cost=cost / max(npolicy, 1))
             STANCE_DIAG.zero_()
+        if args.w_support_margin:
+            n, eligible, active = SUPPORT_DIAG.tolist()
+            stance_metrics.update(support_imagined=int(n), support_eligible=int(eligible), support_positive=int(active))
+            SUPPORT_DIAG.zero_()
         metrics_f.write(json.dumps({
             **stance_metrics,
             "iter": it + 1,
@@ -2206,7 +2232,7 @@ for it in range(start_it, args.iterations):
               + (" | gcons err {:.3f} cos {:.3f} den {:.3g}".format(*GC_DIAG.tolist()) if GC_ON else "")
               + (" | stance zero {:.4f} drift {:.4f} cost {:.6f}".format(
                   stance_metrics["stance_zero_replay"], stance_metrics["drift_active"], stance_metrics["drift_cost"])
-                 if stance_metrics else "")
+                 if args.stance_zero_vxy or args.foot_drift_aux else "")
               + (" | kp_aux rms {:.4f}".format(*KP_DIAG.tolist()) if args.kp_aux > 0 else "")
               + (" | alloc ent {ent:.2f} top {top1:.2f} on {n_learn} cooled {n_stuck}".format(**AL_DIAG)
                  + (" comp {comp_mean:.2f}[{comp_min:.2f},{comp_max:.2f}]".format(**AL_DIAG) if "comp_mean" in AL_DIAG else "")

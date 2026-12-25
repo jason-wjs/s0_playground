@@ -713,3 +713,146 @@ def test_sole_level_invalid_settings():
     for weight in (-1., float("nan"), float("inf"), .24):
         with pytest.raises(ValueError, match="w_sole_level"):
             MDP(_DummyKin(), _DummyMotion(), torch.zeros(4), xi_dim=4, cfg=RewardCfg(w_sole_level=weight))
+
+
+def test_support_margin_com_and_footprint_agree_with_mujoco():
+    import mujoco
+    import numpy as np
+    from s0_bridge.agent_api.motion_preview import _sole_points
+    from s0_train.engines.partymimic.kinematics import Kinematics, SupportMargin
+    from s0_train.engines.partymimic.robot import get_robot
+
+    robot = get_robot("unitree_g1_plus")
+    kin = Kinematics(robot, "cpu")
+    support = SupportMargin(kin)
+    model = mujoco.MjModel.from_xml_path(robot.mjcf_path)
+    d = mujoco.MjData(model)
+    ids = [model.joint(name).qposadr[0] for name in robot.joint_names]
+    feet = [model.body(k + "_ankle_roll_link").id for k in ("left", "right")]
+    sole = [_sole_points(model, i)[0] for i in feet]
+    rng = np.random.default_rng(217)
+
+    def t(x):
+        return torch.tensor(np.asarray(x), dtype=torch.float32).unsqueeze(0)
+
+    for _ in range(5):
+        d.qpos[:3] = rng.normal(size=3)
+        d.qpos[3:7] = rng.normal(size=4)
+        d.qpos[3:7] /= np.linalg.norm(d.qpos[3:7])
+        d.qpos[ids] = rng.normal(0., .30, len(ids))
+        mujoco.mj_forward(model, d)
+        p = t(d.qpos[:3])
+        rot = t(d.xmat[model.body(kin.body_names[0]).id].reshape(3, 3))
+        q = t(d.qpos[ids]).requires_grad_()
+        bp, bR, *_ = kin.forward(p, rot, p*0, p*0, q, q*0, all_bodies=True)
+        com = support.com_relative(bp-p[:, None], bR) + p
+        np.testing.assert_allclose(com.detach().numpy()[0], d.subtree_com[0], atol=2e-6, rtol=0.)
+        h = yaw_mat(rot)
+        margin = support.margin(h, bp, bR)
+        pts = np.concatenate([a @ d.xmat[i].reshape(3, 3).T + d.xpos[i] for a, i in zip(sole, feet)])
+        uv = ((pts-d.subtree_com[0]) @ h[0].numpy())[:, :2]
+        expected = (uv @ support.axes.numpy().T).max(0).min()
+        np.testing.assert_allclose(margin.item(), expected, atol=2e-6, rtol=0.)
+        grad, = torch.autograd.grad(margin.sum(), q)
+        assert grad.isfinite().all() and grad.abs().max() > 1.e-5
+        # Heading and origin are arbitrary. Global frame changes must not affect this shape cost.
+        a = torch.tensor([[0.,-1.,0.],[1.,0.,0.],[0.,0.,1.]])
+        off = torch.tensor([2., -3., .4])
+        moved = support.margin(a @ h, bp @ a.T + off, a @ bR)
+        torch.testing.assert_close(margin, moved, atol=2e-6, rtol=0.)
+
+
+def test_support_margin_rejects_incompatible_motion_and_nonfinite_costs():
+    import pytest
+    for w in (-1., float("nan"), float("inf"), .24):
+        with pytest.raises(ValueError, match="w_support_margin"):
+            MDP(_DummyKin(), _DummyMotion(), torch.zeros(4), xi_dim=4, cfg=RewardCfg(w_support_margin=w))
+
+
+def test_fixed_feet_forward_lean_has_correct_gradient_and_rejects_a_suspended_foot():
+    from s0_train.engines.partymimic.kinematics import Kinematics
+    from s0_train.engines.partymimic.robot import get_robot
+
+    robot = get_robot("unitree_g1_plus")
+    kin = Kinematics(robot, "cpu")
+    feet = [robot.tracked_bodies.index(side+"_ankle_roll_link") for side in ("left", "right")]
+    q0 = torch.tensor(robot.default_joint_pos_list())
+    theta = torch.tensor([.1199, .1200, .1201, .12, .12, .12], requires_grad=True)
+    n = len(theta)
+    q = q0.repeat(n, 1)
+    for side in ("left", "right"):
+        q[:, robot.joint_names.index(side + "_ankle_pitch_joint")] += .006 - theta
+    # Fold the right leg of row 3, leaving the foot level but several centimetres above the floor.
+    for joint, delta in zip(("hip_pitch", "knee", "ankle_pitch"), (-.2, .4, -.2)):
+        q[3, robot.joint_names.index("right_" + joint + "_joint")] += delta
+    z = torch.zeros_like(theta)
+    sine, c = theta.sin(), theta.cos()
+    R = torch.stack((c,z,sine,z,z+1,z,-sine,z,c), -1).view(n,3,3)
+    v = torch.zeros(n, 3)
+    qd = torch.zeros_like(q)
+    bp, bR, bv, bw = kin.forward(v, R, v, v, q, qd)
+    p = torch.tensor([0.,0.,.035]) - bp[:, feet[0]]
+    bp = bp + p[:,None]
+    assert bp[3,feet[1],2] > .075
+    torch.testing.assert_close(bp[:3, feet], bp[1:2, feet].expand(3,-1,-1), atol=1e-6, rtol=0.)
+    m = _DummyMotion(n*3,len(q0))
+    m.dual_ref = True
+    m.clip_start = torch.arange(0,n*3,3)
+    m.clip_id = torch.arange(n).repeat_interleave(3)
+    m.clip_end = m.clip_start+2
+    f = m.clip_start+1
+    def rep(x):
+        return x.detach().repeat_interleave(3,0)
+    m.root_p, m.root_R = rep(p), rep(R)
+    m._bp,m._bR,m._bv,m._bw = map(rep,(bp,bR,bv,bw))
+    pos = m.root_p[:,None].expand(-1,6,-1).clone()
+    pos[:,4:] = m._bp[:,feet]
+    # Row 4 has unsupported reference motion and row 5 an unsupported sparse command.
+    m._bp[12:15,feet[1],2] += .05
+    pos[15:18,5,2] += .05
+    quat = torch.zeros(n*3,6,4)
+    quat[...,0] = 1.
+    m.task_lookup = lambda i:(torch.ones_like(i,dtype=torch.bool),pos[i],quat[i])
+    m.task_root = lambda i:(m.root_p[i],m.root_R[i])
+    m.ref_contact = torch.ones(n*3,2)
+    m.ref_floor = m._bp[:,feet,2].clone()
+    m.ref_margin = .015
+    mdp = MDP(kin,m,q0,xi_dim=4,cfg=RewardCfg(w_support_margin=.24))
+    mdp.feet = feet
+    _, terms = mdp.reward((p,R,v,v,q,qd), f, qd, qd, terms=True)
+    assert terms["support_gate"].tolist()==[1.,1.,1.,0.,0.,0.]
+    cost = terms["support_cost"]
+    assert 0 < cost[0] < cost[1] < cost[2] and not cost[3:].any()
+    grad, = torch.autograd.grad(cost[1],theta)
+    fd = (cost[2]-cost[0])/(theta[2]-theta[0])
+    assert fd > 1.
+    torch.testing.assert_close(grad[1],fd,rtol=.005,atol=.01)
+    # Feet in the raw plan are level, but the actual policy command may be edited.
+    dp = torch.zeros(n, 4, 3)
+    dp[0,3,2] = .052
+    dR = torch.eye(3).repeat(n,5,1,1)
+    dR[1,3] = torch.tensor([[0.,0.,1.],[0.,1.,0.],[-1.,0.,0.]])
+    _, edited = mdp.reward((p,R,v,v,q,qd), f, qd, qd, terms=True, kp_dp=dp, kp_dR=dR)
+    assert edited["support_gate"].tolist() == [0.,0.,1.,0.,0.,0.]
+
+
+def test_support_heading_cannot_reverse_fixed_foot_com_gradient():
+    from s0_train.engines.partymimic.kinematics import Kinematics, SupportMargin
+    from s0_train.engines.partymimic.robot import get_robot
+
+    support = SupportMargin(Kinematics(get_robot("unitree_g1_plus"), "cpu"))
+    # Keep both shoes planted. The rest of the mass has a lateral offset and
+    # moves slightly backwards as yaw increases. The nearest edge is the toe.
+    theta = torch.tensor(0., requires_grad=True)
+    c, s, z = theta.cos(), theta.sin(), theta*0
+    h = torch.stack((c,-s,z,s,c,z,z,z,z+1)).view(1,3,3)
+    n = len(support.mass)
+    bp = torch.stack((.105 - theta*.010, z+.04, z+.4)).repeat(1,n,1)
+    bp[0, support.feet] = torch.tensor([[0.,.1,.035],[0.,-.1,.035]])
+    R = torch.eye(3).repeat(1,n,1,1)
+    value = support.margin(h, bp, R)
+    grad, = torch.autograd.grad(value.sum(), theta)
+    # Exact normal of a fixed transverse toe edge is +x, independent of pelvis heading.
+    expected = .010 * (1 - support.mass[support.foot_ids].sum())
+    assert grad > 0
+    torch.testing.assert_close(grad, expected, atol=1e-6, rtol=0.)
