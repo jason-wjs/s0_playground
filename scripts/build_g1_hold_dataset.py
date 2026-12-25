@@ -7,6 +7,7 @@ The raw compiler reference is never projected onto the IK solution.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -27,11 +28,13 @@ from scipy.spatial.transform import Rotation
 
 from s0_assets.hands import get_hand_spec
 from s0_assets.registry import get_robot_spec
+from s0_data.agent_synth.core.geometry import quat_from_yaw
 from s0_data.agent_synth.online import (
     CommandRejectedError,
     OnlineSparse5Compiler,
     OnlineStartState,
     quat_angle_rad,
+    yaw_from_quat_wxyz,
 )
 
 ROBOT = "unitree_g1"
@@ -109,6 +112,7 @@ FAMILY_SETS = {
     # sub-pelvis drawer drop-in/lift, high far-forward near-midline scan, deep bimanual place+retract,
     # and large-bend stop precision.
     "route_d_wbp_v4": ROUTE_D_V4_FAMILIES,
+    "route_d_cancel_v5": ("rd_v5_cancel_step",),
 }
 SEED_BASES = {
     "v5": 1 << 40,
@@ -118,6 +122,7 @@ SEED_BASES = {
     "route_d_wbp_v2": 1 << 44,
     "route_d_wbp_v3": 1 << 45,
     "route_d_wbp_v4": 1 << 46,
+    "route_d_cancel_v5": 1 << 47,
 }
 
 
@@ -1226,6 +1231,11 @@ def sample_commands(family, rng):
         return _sample_route_d_v3(family, rng, side, sign)
     if family in ROUTE_D_V4_FAMILIES:
         return _sample_route_d_v4(family, rng, side, sign)
+    if family == "rd_v5_cancel_step":
+        # Both segments are sampled before the interruption, in their own local frames.
+        walk, = _sample_route_b("rb_walk_stop_turn", rng, side, sign)
+        _, next_move = _sample_route_b("rb_interrupt_wait_resume", rng, side, sign)
+        return [walk, next_move]
 
     def hand(x, y, z, s=side, ori=None, frame="O"):
         return {
@@ -1368,7 +1378,48 @@ def hand_spec(hand_profile):
     raise ValueError(f"Unknown hand profile {hand_profile!r}")
 
 
-def compile_task(family, commands, rng, hand_profile="virtual_palm"):
+def _cancel_target(last, command):
+    """Offline equivalent of WebSimSession._hold_cancelled_step, before rate limits."""
+    pose = last.copy()
+    feet = pose[4:]
+    shift = 0.5 * (feet[:, :2].mean(axis=0) - pose[0, :2])
+    pose[:2, :2] += shift
+    for idx, side in enumerate(("left", "right"), 2):
+        hand = command.get("hands", {}).get(side, {})
+        if not hand.get("waypoints") or hand.get("frame", "O") != "O":
+            pose[idx, :2] += shift
+    high = feet[np.argmax(feet[:, 2])]
+    floor = feet[:, 2].min()
+    if high[2] > floor + 0.001:
+        high[2] = floor
+        high[3:] = quat_from_yaw(yaw_from_quat_wxyz(high[3:]))
+    return pose
+
+
+def _cancel_settle(last, target, pause):
+    """Constrain the transition to the B2 governor's 50 Hz speed limits."""
+    from s0_bridge.agent_api.governor import AgentCommandGovernor, GovernorConfig
+
+    cfg = GovernorConfig(max_lin_vel_mps=2.5, max_ang_vel_radps=8.0, walking_forward_kp=3.0)
+    governor = AgentCommandGovernor(cfg)
+    target = target.copy()
+    flip = (last[:, 3:] * target[:, 3:]).sum(-1) < 0
+    target[flip, 3:] *= -1
+    held = np.repeat(target[None], pause, axis=0)
+    prev = last
+    for i in range(pause):
+        limited = governor._rate_limit_pair(prev, target, cfg.control_dt)
+        if np.allclose(limited[:, :3], target[:, :3], rtol=0, atol=1e-7) and np.allclose(
+            limited[:, 3:], target[:, 3:], rtol=0, atol=1e-6
+        ):
+            break
+        held[i] = prev = limited
+    else:
+        raise Reject("no supported hold")
+    return held
+
+
+def compile_task(family, commands, rng, hand_profile="virtual_palm", *, cancel_info=None):
     compiler = OnlineSparse5Compiler()
     hands = hand_spec(hand_profile)
     start = OnlineStartState.from_nominal(ROBOT, hand_spec=hands, yaw_w=rng.uniform(-np.pi, np.pi))
@@ -1376,6 +1427,25 @@ def compile_task(family, commands, rng, hand_profile="virtual_palm"):
     for i, cmd in enumerate(commands):
         traj = compiler.compile(start, cmd)
         raw = np.concatenate((traj.sparse5_pos_W, traj.sparse5_quat_W), axis=-1)
+        if family == "rd_v5_cancel_step" and i == 0:
+            # Stop during travel, including single support. Previous pause families
+            # always ended the entire walk before inserting a stationary interval.
+            speed = np.linalg.norm(np.diff(raw[:, 0, :2], axis=0), axis=1) * FPS
+            moving = np.flatnonzero(speed >= 0.20) + 1
+            moving = moving[(moving >= 12) & (moving + 10 < len(raw))]
+            if not len(moving):
+                raise Reject("no moving interruption")
+            cut = int(rng.choice(moving))
+            hold_pose = _cancel_target(raw[cut], cmd)
+            pause = int(rng.integers(2 * FPS, 6 * FPS + 1))
+            settle = _cancel_settle(raw[cut], hold_pose, pause)
+            parts.extend((raw[:cut + 1], settle))
+            hold_pose = settle[-1]
+            start = OnlineStartState.from_world(ROBOT, hold_pose[:, :3], hold_pose[:, 3:], hand_spec=hands)
+            if cancel_info is not None:
+                cancel_info.update(cut_frame=cut, idle_frames=pause, speed_mps=float(speed[cut - 1]),
+                                   swing_height_m=float(np.ptp(raw[cut, 4:, 2])))
+            continue
         parts.append(raw[int(i > 0) :])
         if i + 1 < len(commands):
             if family == "resume":
@@ -1577,7 +1647,8 @@ def build_one(job):
             rng = np.random.default_rng(seed)
             commands = sample_commands(family, rng)
             try:
-                task, hold = compile_task(family, commands, rng, hand_profile)
+                cancel_info = {}
+                task, hold = compile_task(family, commands, rng, hand_profile, cancel_info=cancel_info)
                 co_tilt = family in CO_TILT_FAMILIES or family == "rd_v3_long_crouch_rise"
                 q, v, peak = solve(task, crouch_blend=crouch_blend, co_tilt=co_tilt)
             except (CommandRejectedError, Reject) as e:
@@ -1596,6 +1667,8 @@ def build_one(job):
                 "max_wrist_m": float(peak[0]),
                 "max_ankle_m": float(peak[1]),
             }
+            if cancel_info:
+                info["cancel"] = cancel_info
             break
         else:
             return None, rejected
@@ -1636,9 +1709,46 @@ def coverage_stats(clips):
     }
 
 
+def build_cancel_preview(manifest, output):
+    """Recover the plan available *before* each interruption, never its continuation after cancel."""
+    blob = manifest.read_bytes()
+    source = json.loads(blob)
+    if source.get("split") != "train" or any(c.get("split", "train") != "train" for c in source["clips"]):
+        raise ValueError("preview requires a training manifest")
+    clips = [c for c in source["clips"] if c.get("family") == "rd_v5_cancel_step"]
+    if not clips:
+        raise ValueError("no cancel clips")
+    plans = []
+    compiler = OnlineSparse5Compiler()
+    for clip in clips:
+        if clip.get("subset") != "agent_synth" or clip.get("format") != "s0_npz":
+            raise ValueError("cancel previews require procedural clips")
+        rng = np.random.default_rng(clip["seed"])
+        commands = sample_commands(clip["family"], rng)
+        start = OnlineStartState.from_nominal(
+            ROBOT, hand_spec=hand_spec(clip["hand_profile"]), yaw_w=rng.uniform(-np.pi, np.pi)
+        )
+        walk = compiler.compile(start, commands[0])
+        raw = np.concatenate((walk.sparse5_pos_W, walk.sparse5_quat_W), axis=-1).astype(np.float32)
+        cut = clip["cancel"]["cut_frame"]
+        with np.load(clip["path"], allow_pickle=False) as data:
+            original = data["r_task_sparse5"][:cut + 1]
+        if cut + 10 >= len(raw) or not np.allclose(original, raw[:cut + 1], rtol=0, atol=1e-6):
+            raise ValueError(f"{clip['name']}: pre-cancel path differs")
+        plans.append(raw[cut + 1:cut + 11])
+    with output.open("xb") as stream:
+        np.savez(stream, manifest_sha256=hashlib.sha256(blob).hexdigest(), names=[c["name"] for c in clips],
+                 cuts=[c["cancel"]["cut_frame"] for c in clips],
+                 pauses=[c["cancel"]["idle_frames"] for c in clips], plans=np.stack(plans))
+    print(f"Verified original walking plans for {len(clips)} interruptions")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(required=True, dest="mode")
+    preview = sub.add_parser("build-cancel-preview")
+    preview.add_argument("--manifest", type=Path, required=True)
+    preview.add_argument("--out", type=Path, required=True)
     tails = sub.add_parser("append-tails")
     tails.add_argument("--manifest", type=Path, required=True)
     tails.add_argument("--tail-min-s", type=float, default=3.0)
@@ -1653,6 +1763,9 @@ def main():
         cmd.add_argument("--seed", type=int, default=seed)
         cmd.add_argument("--workers", type=int, default=8)
     args = parser.parse_args()
+    if args.mode == "build-cancel-preview":
+        build_cancel_preview(args.manifest, args.out)
+        return
     if args.workers < 1 or args.seed < 0:
         parser.error("expected positive workers and nonnegative seed")
     if args.mode == "append-tails":

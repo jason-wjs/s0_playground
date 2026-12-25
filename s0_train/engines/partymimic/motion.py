@@ -18,6 +18,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import glob
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -1244,6 +1245,7 @@ class _TaskSparseView:
 
 
 class MotionLib:
+    _cancel_table: torch.Tensor | None = None
     terrain_boxes: torch.Tensor | None = None  # --terrain: (num_clips, terrain.BOXES, terrain.BOX), set_terrain
     interface = "joint"
     obs_err = "none"  # --obs_err: error block of the joint interface (mdp.obs_err_dim)
@@ -1883,7 +1885,53 @@ class MotionLib:
         fut = f.long().unsqueeze(-1) + torch.arange(1, K + 1, device=f.device, dtype=torch.long)
         return torch.minimum(fut, end.unsqueeze(-1))
 
-    def task_lookup(self, f: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def enable_cancel_preview(self, path, manifest, K: int) -> str:
+        """Use only announced commands in policy goals. Leave the executed task and reward unchanged."""
+        if not self.dual_ref or self.interface != "sparse5" or K != 10 or self._cancel_table is not None:
+            raise ValueError("cancel_preview requires a fresh dual-ref sparse5 library with 10 goals")
+        ids = [i for i, name in enumerate(self.names) if name.endswith("_rd_v5_cancel_step")]
+        preview = Path(path).read_bytes()
+        with np.load(io.BytesIO(preview), allow_pickle=False) as data:
+            blob = Path(manifest).read_bytes()
+            if str(data["manifest_sha256"].item()) != hashlib.sha256(blob).hexdigest():
+                raise ValueError("cancel_preview manifest mismatch")
+            if not ids or data["names"].tolist() != [self.names[i] for i in ids]:
+                raise ValueError("cancel_preview clip order mismatch")
+            cuts, pauses, plans = data["cuts"], data["pauses"], data["plans"]
+        if (plans.shape != (len(ids), K, 6, 7) or plans.dtype != np.float32 or not np.isfinite(plans).all()
+                or np.any(np.abs(np.linalg.norm(plans[..., 3:], axis=-1) - 1) > 1e-4)):
+            raise ValueError("invalid cancel_preview plans")
+        source = json.loads(blob)
+        if source.get("split") != "train" or any(c.get("split", "train") != "train" for c in source["clips"]):
+            raise ValueError("cancel_preview requires a training manifest")
+        entries = [c for c in source["clips"] if c.get("family") == "rd_v5_cancel_step"]
+        lengths = self.clip_len[ids].cpu().numpy()
+        if ([e["name"] for e in entries] != [self.names[i] for i in ids]
+                or [e["frames"] for e in entries] != lengths.tolist()
+                or [e["cancel"]["cut_frame"] for e in entries] != cuts.tolist()
+                or [e["cancel"]["idle_frames"] for e in entries] != pauses.tolist()):
+            raise ValueError("cancel_preview boundaries differ from manifest")
+        if (any(x.shape != (len(ids),) or x.dtype.kind != "i" or (x < K).any() for x in (cuts, pauses))
+                or (cuts >= lengths).any() or (pauses >= lengths - cuts - 1).any()
+                or (self._clip_task_offset[ids] < 0).any()):
+            raise ValueError("invalid cancel_preview boundaries")
+        ends = self._clip_task_offset[ids].long() + torch.as_tensor(cuts + pauses, device=self.device)
+        indices = ends[:, None] - torch.arange(K + 1, device=self.device)
+        for values in (self._r_task_pos_sparse, self._r_task_quat_sparse):
+            window = values[indices]
+            if not torch.equal(window, window[:, -1:].expand_as(window)):
+                raise ValueError("cancel_preview requires a stationary final idle window")
+        # Entries store local cut tick, last tick of idle and first sparse row of the abandoned plan.
+        table = np.full((len(self.names), 3), -1, dtype=np.int64)
+        table[ids, 0], table[ids, 1] = cuts, cuts + pauses
+        table[ids, 2] = len(self._r_task_pos_sparse) + K * np.arange(len(ids))
+        plan = torch.as_tensor(plans.reshape(-1, 6, 7), device=self.device)
+        self._r_task_pos_sparse = torch.cat((self._r_task_pos_sparse, plan[..., :3]))
+        self._r_task_quat_sparse = torch.cat((self._r_task_quat_sparse, plan[..., 3:]))
+        self._cancel_table = torch.as_tensor(table, device=self.device)
+        return hashlib.sha256(preview).hexdigest()
+
+    def task_lookup(self, f: torch.Tensor, *, preview_origin=None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """O(1) sparse dual-ref lookup: returns ``(has_task_mask, task_pos, task_quat)`` for arbitrary frame tensor ``f``."""
         assert self._clip_task_offset is not None
         assert self._r_task_pos_sparse is not None and self._r_task_quat_sparse is not None
@@ -1893,6 +1941,16 @@ class MotionLib:
         mask = off >= 0
         local = f_l - self.clip_start[cid]
         idx = torch.where(mask, off.long() + local, torch.zeros_like(f_l))
+        if preview_origin is not None and self._cancel_table is not None:
+            # f contains the same clip's clamped f0+1..f0+10 (or repeated f0 for pad augmentation).
+            now = preview_origin.long()
+            clip = self.clip_id[now].long()
+            origin = (now - self.clip_start[clip])[:, None]
+            cut, resume, alt = self._cancel_table[clip][:, None, :].unbind(-1)
+            # Up to the cut the actor sees the walking plan, with no hint of the stop.
+            idx = torch.where((origin < cut) & (local > cut), alt + local - cut - 1, idx)
+            # During idle the actor knows only the hold, with no hint of the next command.
+            idx = torch.where((origin >= cut) & (origin < resume) & (local > resume), off.long() + origin, idx)
         return mask, self._r_task_pos_sparse[idx], self._r_task_quat_sparse[idx]
 
     def task_root(self, f):
@@ -1904,7 +1962,7 @@ class MotionLib:
             R = torch.where(m1.unsqueeze(-1), quat_to_mat(t_quat[..., 0, :]), R)
         return p, R
 
-    def keypoints(self, f, *, teacher=False):
+    def keypoints(self, f, *, teacher=False, preview_origin=None):
         """Sidecars are already in clip coordinates. WM mirroring never consumes reference frames.
         Offline mirrors must swap L/R pairs and negate y and quaternion x,z on both references.
         """
@@ -1914,7 +1972,10 @@ class MotionLib:
         else:
             p, R = self.kp_p[f], self.kp_R[f]
         if self.dual_ref and not teacher:
-            mask, t_pos, t_quat = self.task_lookup(f)
+            if preview_origin is None:
+                mask, t_pos, t_quat = self.task_lookup(f)
+            else:
+                mask, t_pos, t_quat = self.task_lookup(f, preview_origin=preview_origin)
             m2 = mask[..., None, None]
             p = torch.where(m2, t_pos, p)
             R = torch.where(m2.unsqueeze(-1), quat_to_mat(t_quat), R)
@@ -1951,7 +2012,12 @@ class MotionLib:
         Ht = H.transpose(-1, -2).unsqueeze(1)
         if self.interface == "sparse5":
             Hk = Ht.unsqueeze(2)
-            kp_p, kp_R = self.keypoints(fut, teacher=teacher)
+            if not teacher and getattr(self, "_cancel_table", None) is not None:
+                if K != 10:
+                    raise ValueError("cancel_preview requires 10 future frames")
+                kp_p, kp_R = self.keypoints(fut, preview_origin=f_l)
+            else:
+                kp_p, kp_R = self.keypoints(fut, teacher=teacher)
             p = mv3(Hk, kp_p - root_p_f[:, None, None])  # (B, K, 6, 3)
             r_mat = mm3(Hk, kp_R)  # (B, K, 6, 3, 3)
             if kp_dp is not None:

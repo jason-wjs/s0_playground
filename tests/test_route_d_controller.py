@@ -272,6 +272,128 @@ def test_route_d_v4_procedural_families_compile_cleanly():
         assert accepted, f"v4 family {fam} failed to produce a valid IK trajectory in 12 attempts"
 
 
+def test_cancel_target_matches_session_and_respects_b2_slew():
+    from types import SimpleNamespace
+    import numpy as np
+    from scripts.build_g1_hold_dataset import _cancel_target, _cancel_settle
+    from web.session import WebSimSession
+
+    pose = np.zeros((6, 7))
+    pose[:, 3] = 1.0
+    pose[4, :3] = [0.16, 0.12, 0.11]
+    pose[5, :3] = [-0.02, -0.12, 0.035]
+    pose[4, 3:] = [-np.cos(0.2), -np.sin(0.2), 0.0, 0.0]
+    before = pose.copy()
+    cmd = {"hands": {"left": {"frame": "O", "waypoints": [{"pos": [0.3, 0.2, 0.8]}]},
+                     "right": {"frame": "pelvis", "waypoints": [{"pos": [0.3, -0.2, 0.1]}]}}}
+    session = SimpleNamespace(sparse5_ref=pose.copy())
+    WebSimSession._hold_cancelled_step(session, cmd)
+    target = _cancel_target(pose, cmd)
+    np.testing.assert_allclose(target, session.sparse5_ref)
+    held = _cancel_settle(pose, target, 100)
+    np.testing.assert_array_equal(pose, before)
+    seq = np.concatenate((pose[None], held))
+    assert np.linalg.norm(np.diff(seq[:, :, :3], axis=0), axis=-1).max() <= 0.05 + 1e-7
+    dots = np.sum(seq[1:, :, 3:] * seq[:-1, :, 3:], axis=-1)
+    assert dots.min() >= np.cos(0.08) - 1e-7
+    np.testing.assert_allclose(held[-1, :, :3], target[:, :3])
+    np.testing.assert_allclose(abs((held[-1, :, 3:] * target[:, 3:]).sum(-1)), 1.0)
+    assert held[-1, 4, 2] == held[-1, 5, 2]
+
+
+def test_cancel_curriculum_preserves_active_prefix_and_pauses_before_resume(tmp_path):
+    from types import SimpleNamespace
+    import numpy as np
+    from scripts.build_g1_hold_dataset import build_one, FPS
+
+    args = SimpleNamespace(seed=15100, family_set="route_d_cancel_v5", hand_profile="web_pocket", out_dir=tmp_path)
+    rec, _ = build_one((args, 0, None))
+    assert rec and rec["family"] == "rd_v5_cancel_step"
+    with np.load(rec["path"]) as f:
+        task = f["r_task_sparse5"]
+        assert len(task) == len(f["qpos"]) == len(f["qvel"])
+    cut = rec["cancel"]["cut_frame"]
+    dwell = rec["cancel"]["idle_frames"]
+    assert 2 * FPS <= dwell <= 6 * FPS
+    assert np.linalg.norm(task[cut, 0, :2] - task[cut-1, 0, :2]) * FPS >= 0.2 - 1e-5
+    assert np.all(task[cut + 10:cut + dwell + 1] == task[cut + dwell])
+    assert np.linalg.norm(task[-1, 0, :2] - task[cut + dwell, 0, :2]) > 0.1
+
+
+def test_unannounced_goals_hide_interruption_and_restart_until_issued(tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    import numpy as np
+    import pytest
+    from scripts.build_g1_hold_dataset import build_cancel_preview, build_one
+    from s0_train.engines.partymimic.motion import MotionLib
+    from s0_train.engines.partymimic.rotations import quat_to_mat
+
+    args = SimpleNamespace(seed=15101, family_set="route_d_cancel_v5", hand_profile="web_pocket", out_dir=tmp_path)
+    rec, _ = build_one((args, 0, None))
+    manifest, preview = tmp_path / "train.json", tmp_path / "plan.npz"
+    manifest.write_text(json.dumps({"split": "heldout", "clips": [dict(rec, path="must-not-read")]}))
+    with pytest.raises(ValueError, match="training manifest"):
+        build_cancel_preview(manifest, preview)
+    manifest.write_text(json.dumps({"split": "train", "clips": [rec]}))
+    build_cancel_preview(manifest, preview)
+    with np.load(rec["path"]) as data, np.load(preview) as sidecar:
+        task = torch.from_numpy(data["r_task_sparse5"])
+        cont = torch.from_numpy(sidecar["plans"][0])
+    # Prefix a non-interrupted clip without a task sidecar so global and sparse indices differ.
+    n, m = 23, MotionLib.__new__(MotionLib)
+    m.names, m.device, m.lazy_fk, m.interface, m.dual_ref = ["other", rec["name"]], "cpu", False, "sparse5", True
+    m.clip_id = torch.tensor([0] * n + [1] * len(task))
+    m.clip_len = torch.tensor([n, len(task)])
+    m.clip_start, m.clip_end = torch.tensor([0, n]), m.clip_len.cumsum(0) - 1
+    m._clip_task_offset = torch.tensor([-1, 1])
+    m._r_task_pos_sparse = torch.cat((task[:1], task))[..., :3]
+    m._r_task_quat_sparse = torch.cat((task[:1], task))[..., 3:]
+    m.compact, m.kp = False, list(range(6))
+    m._kp_p = torch.zeros(n + len(task), 6, 3)
+    m._kp_R = torch.eye(3).expand(n + len(task), 6, 3, 3)
+    m.root_p, m._root_R = m.kp_p[:, 0], m.kp_R[:, 0]
+    cut = n + rec["cancel"]["cut_frame"]
+    restart = cut + rec["cancel"]["idle_frames"]
+    f = torch.tensor([n - 1, cut - 10, cut - 1, cut, restart - 1, restart, len(m.clip_id) - 1])
+    before = m.goal(f, 10)
+    teacher = m.goal(f, 10, teacher=True)
+    empty = tmp_path / "empty"
+    empty.write_bytes(b"")
+    with pytest.raises(ValueError, match="manifest mismatch"):
+        m.enable_cancel_preview(preview, empty, 10)
+    altered = tmp_path / "altered.npz"
+    with np.load(preview) as sidecar:
+        bad = dict(sidecar)
+    bad["pauses"] += 1
+    np.savez(altered, **bad)
+    with pytest.raises(ValueError, match="boundaries differ"):
+        m.enable_cancel_preview(altered, manifest, 10)
+    m._r_task_pos_sparse[restart - n + 1, 0, 0] += 1.
+    with pytest.raises(ValueError, match="stationary final"):
+        m.enable_cancel_preview(preview, manifest, 10)
+    m._r_task_pos_sparse[restart - n + 1] = task[restart-n, :, :3]
+    m.enable_cancel_preview(preview, manifest, 10)
+    with pytest.raises(ValueError, match="10 future"):
+        m.goal(f, 11)
+    after = m.goal(f, 10)
+    assert after.shape == (7, 510)
+    assert (before != after).any(1).tolist() == [False, False, True, False, True, False, False]
+    torch.testing.assert_close(m.goal(f, 10, teacher=True), teacher)
+    future = m.future_frames(f, 10)
+    p, r = m.keypoints(future, preview_origin=f)
+    torch.testing.assert_close(p[2, 1:], cont[:9, :, :3])
+    torch.testing.assert_close(r[2, 1:], quat_to_mat(cont[:9, :, 3:]))
+    torch.testing.assert_close(p[4], task[restart-n, :, :3].expand_as(p[4]))
+    # The actual reward reference is independent from what the actor knew.
+    torch.testing.assert_close(m.keypoints(future)[0][2], task[cut-n:cut-n+10, :, :3])
+    torch.testing.assert_close(m.keypoints(future)[0][3], p[3])
+    m.future_pad_prob = 1.
+    padded = m.goal(f, 10, train_aug=True).view(7, 10, 51)
+    torch.testing.assert_close(padded, padded[:, :1].expand_as(padded))
+
+
 def test_stance_brake_is_selective_bounded_and_differentiable():
     from s0_train.engines.partymimic.mdp import CONTROL_DT
 

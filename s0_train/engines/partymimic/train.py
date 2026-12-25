@@ -319,6 +319,7 @@ parser.add_argument("--stillness_floor", type=float, default=0.20)
 parser.add_argument("--stillness_world_w", type=float, default=0.5)
 parser.add_argument("--stillness_gate_m", type=float, default=0.04, help="Stage-2 stillness damping gate std (m)")
 parser.add_argument("--stillness_root_gate_m", type=float, default=0.04, help="v3 pelvis XY arrival gate std (m)")
+parser.add_argument("--cancel_preview", help="Counterfactual pre-interrupt plans for Route D training clips")
 parser.add_argument("--future_pad_prob", type=float, default=0.0, help="Training-time future repeat-pad prob")
 parser.add_argument("--kp_perturb_pos", type=float, default=0.0, help="Stage-2 online keypoint pos perturb std (m)")
 parser.add_argument("--kp_perturb_ori", type=float, default=0.0, help="Stage-2 online keypoint ori perturb std (rad)")
@@ -472,9 +473,6 @@ robot = get_robot(args.robot, arm_pd_scale=args.arm_pd_scale, waist_pd_scale=arg
 if args.wrist_payload is None:
     from s0_assets.registry import get_robot_spec
     args.wrist_payload = float(get_robot_spec(args.robot).morphology.wrist_payload_kg)
-if not args.resume:
-    with open(os.path.join(args.log_dir, "args.json"), "w") as f_args:
-        json.dump(vars(args), f_args, indent=2)
 if args.wrist_payload > 0:
     robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, wrist_payload=args.wrist_payload,
                                                               payload_p0=args.payload_p0,
@@ -523,6 +521,14 @@ print(
 motion.set_interface(
     args.interface, robot.tracked_bodies, args.obs_err, explicit_sparse5=robot.sparse5_bodies, global_err=args.global_err
 )
+if args.cancel_preview:
+    if not args.motion_manifest:
+        parser.error("--cancel_preview requires --motion_manifest")
+    args.cancel_preview_sha256 = motion.enable_cancel_preview(args.cancel_preview, args.motion_manifest, args.goal_frames)
+    print(f"Unannounced cancel / restart goals: {args.cancel_preview_sha256}", flush=True)
+if not args.resume:
+    with open(os.path.join(args.log_dir, "args.json"), "w") as f_args:
+        json.dump(vars(args), f_args, indent=2)
 motion.future_pad_prob = args.future_pad_prob
 motion.kp_perturb_pos = args.kp_perturb_pos
 motion.kp_perturb_ori = args.kp_perturb_ori
@@ -807,6 +813,8 @@ if args.resume:
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
     if ck["args"].get("anchor_only") != args.anchor_only:
         parser.error("--resume requires the original --anchor_only setting")
+    if ck["args"].get("cancel_preview_sha256") != getattr(args, "cancel_preview_sha256", None):
+        parser.error("--resume requires the original --cancel_preview contents")
     if ck["args"].get("paired_reset_sha256") != getattr(args, "paired_reset_sha256", None):
         parser.error("--resume requires the original --paired_reset contents")
     for key in ("root_window", "temporal_loc", "align_reset_xy", "registered_origin_xy"):
