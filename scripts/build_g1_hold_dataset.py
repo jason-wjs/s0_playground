@@ -60,9 +60,16 @@ ROUTE_D_V3_FAMILIES = (
     "rd_v3_long_crouch_rise",
     "rd_v3_turn_stop_reach",
 )
+ROUTE_D_V4_FAMILIES = (
+    "rd_v4_subpelvis_drawer",
+    "rd_v4_high_far_scan",
+    "rd_v4_deep_bimanual_place",
+    "rd_v4_bend_stop_precision",
+)
 CO_TILT_FAMILIES = frozenset({
     "rd_v3_cotilt_reach_release",
     "rd_v3_bimanual_cotilt_place",
+    "rd_v4_deep_bimanual_place",
 })
 FAMILY_SETS = {
     "v5": FAMILIES,
@@ -98,6 +105,10 @@ FAMILY_SETS = {
         + ("rd_v3_long_crouch_rise",) * 3
         + ("rd_v3_turn_stop_reach",) * 2
     ),
+    # Route D v4 workspace-extension supplement (equal 25% mix across 4 targeted procedural families):
+    # sub-pelvis drawer drop-in/lift, high far-forward near-midline scan, deep bimanual place+retract,
+    # and large-bend stop precision.
+    "route_d_wbp_v4": ROUTE_D_V4_FAMILIES,
 }
 SEED_BASES = {
     "v5": 1 << 40,
@@ -106,6 +117,7 @@ SEED_BASES = {
     "route_b_locomanip_v1": 1 << 43,
     "route_d_wbp_v2": 1 << 44,
     "route_d_wbp_v3": 1 << 45,
+    "route_d_wbp_v4": 1 << 46,
 }
 
 
@@ -1028,6 +1040,177 @@ def _sample_route_d_v3(family, rng, side, sign):
     return _sample_route_d("rd_turn_stop_reach", rng, side, sign)
 
 
+def _sample_route_d_v4(family, rng, side, sign):
+    """Route D v4 procedural workspace-extension primitives (seed namespace 1<<46)."""
+    u = rng.uniform
+    other = "right" if side == "left" else "left"
+
+    def reach(x, y, z, ori=None, frame="O", grip="open"):
+        return {
+            "frame": frame,
+            "grip": grip,
+            "waypoints": [{"pos": [float(x), float(y), float(z)], "orientation": _sample_orientation(rng, side) if ori is None else ori}],
+        }
+
+    def multi_reach(pts, ori=None, frame="O", grip="open"):
+        o = _sample_orientation(rng, side) if ori is None else ori
+        return {
+            "frame": frame,
+            "grip": grip,
+            "waypoints": [{"pos": [float(p[0]), float(p[1]), float(p[2])], "orientation": o} for p in pts],
+        }
+
+    def palm_down_tilted(pitch_deg):
+        a = np.deg2rad(pitch_deg)
+        return {"normal": [float(-np.sin(a)), 0.0, float(-np.cos(a))], "fingers": [float(np.cos(a)), 0.0, float(-np.sin(a))]}
+
+    def pitched_inward(deg):
+        a = np.deg2rad(deg)
+        return {"normal": [0.0, float(-sign), 0.0], "fingers": [float(np.cos(a)), 0.0, float(-np.sin(a))]}
+
+    if family == "rd_v4_subpelvis_drawer":
+        # Low crouch with level/slight-pitch torso: deep forward pull -> hover -> sub-pelvis drop-in -> steady lift.
+        pz = float(u(0.61, 0.67))
+        pitch = 0.0 if rng.random() < 0.65 else float(u(2.0, 8.0))
+        y = sign * float(u(0.11, 0.22))
+        x_far = float(u(0.41, 0.49))
+        x_near = float(u(0.16, 0.25))
+        z_handle = float(u(0.65, 0.72))
+        z_sub = float(np.clip(pz - u(0.01, 0.05), 0.57, 0.64))
+        ori_pull = palm_down_tilted(u(5.0, 24.0)) if rng.random() < 0.6 else pitched_inward(u(10.0, 32.0))
+        ori_drop = palm_down_tilted(u(4.0, 20.0))
+        seg1 = {
+            "duration_s": float(u(1.0, 1.5)),
+            "wait_s": float(u(0.15, 0.25)),
+            "pelvis_z": pz,
+            "torso_rpy_deg": [0.0, pitch, 0.0],
+            "hands": {
+                side: multi_reach([[x_far, y, z_handle], [x_near, y, z_handle]], ori=ori_pull, grip="power"),
+                other: {"home": True},
+            },
+        }
+        seg2 = {
+            "duration_s": float(u(1.0, 1.5)),
+            "wait_s": float(u(0.20, 0.35)),
+            "pelvis_z": pz,
+            "torso_rpy_deg": [0.0, pitch, 0.0],
+            "hands": {
+                side: multi_reach([[x_far, y, float(u(0.74, 0.80))], [x_far, y, z_sub]], ori=ori_drop, grip="power"),
+                other: {"home": True},
+            },
+        }
+        seg3 = {
+            "duration_s": float(u(0.9, 1.4)),
+            "wait_s": float(u(0.25, 0.45)),
+            "pelvis_z": float(u(0.73, 0.76)),
+            "torso_rpy_deg": [0.0, 0.0, 0.0],
+            "hands": {
+                side: reach(u(0.26, 0.36), sign * u(0.14, 0.22), u(0.88, 0.96), ori=ori_drop, grip="power"),
+                other: {"home": True},
+            },
+        }
+        return [seg1, seg2, seg3]
+
+    if family == "rd_v4_high_far_scan":
+        # High far-forward near-midline single-arm lateral sweep + wrist pitch/tilt hold.
+        pz = float(u(0.72, 0.76))
+        yaw_t = -sign * float(u(0.0, 10.0)) if rng.random() < 0.5 else 0.0
+        x1 = float(u(0.40, 0.49))
+        x2 = float(u(0.42, 0.52))
+        y1 = sign * float(u(0.04, 0.22))
+        y2 = sign * float(u(0.00, 0.18))
+        z1 = float(u(1.03, 1.15))
+        z2 = float(np.clip(z1 + u(-0.04, 0.04), 1.03, 1.16))
+        ori1 = pitched_inward(u(8.0, 32.0)) if rng.random() < 0.55 else palm_down_tilted(u(2.0, 22.0))
+        ori2 = pitched_inward(u(12.0, 38.0)) if rng.random() < 0.55 else palm_down_tilted(u(5.0, 28.0))
+        return [
+            {
+                "duration_s": float(u(0.9, 1.4)),
+                "wait_s": float(u(0.15, 0.25)),
+                "pelvis_z": pz,
+                "torso_rpy_deg": [0.0, float(u(0.0, 6.0)), yaw_t],
+                "hands": {side: reach(x1, y1, z1, ori=ori1, grip="power"), other: {"home": True}},
+            },
+            {
+                "duration_s": float(u(0.8, 1.3)),
+                "wait_s": float(u(0.20, 0.35)),
+                "pelvis_z": pz,
+                "torso_rpy_deg": [0.0, float(u(0.0, 6.0)), yaw_t],
+                "hands": {side: reach(x2, y2, z2, ori=ori2, grip="power"), other: {"home": True}},
+            },
+        ]
+
+    if family == "rd_v4_deep_bimanual_place":
+        # Bimanual carry -> deep forward placement (x=0.42-0.50m) -> clean vertical lift + backward open-grip retract.
+        pz_carry = float(u(0.74, 0.76))
+        hy = float(u(0.15, 0.21))
+        hx_c, hz_c = float(u(0.30, 0.37)), float(u(0.15, 0.25))
+        ori_bi = "inward" if rng.random() < 0.65 else palm_down_tilted(u(0.0, 14.0))
+        carry = {
+            "left": reach(hx_c, hy, hz_c, ori=ori_bi, frame="pelvis", grip="power"),
+            "right": reach(hx_c, -hy, hz_c, ori=ori_bi, frame="pelvis", grip="power"),
+        }
+        dist = float(u(0.20, 0.70))
+        ang = float(u(-0.9, 0.9))
+        tx, ty = dist * math.cos(ang), dist * math.sin(ang)
+        turn = float(u(-45.0, 45.0))
+        seg1 = {
+            "duration_s": float(np.clip(dist / u(0.22, 0.34) + abs(turn) / 85.0, 1.4, 3.4)),
+            "wait_s": float(u(0.15, 0.30)),
+            "pelvis_z": pz_carry,
+            "torso_rpy_deg": [0.0, 0.0, 0.0],
+            "base_move": {"target_xy": [tx, ty], "turn_deg": turn},
+            "hands": carry,
+        }
+        pz_place = float(u(0.68, 0.74))
+        pitch_place = float(u(4.0, 12.0))
+        hx_p, hz_p = float(u(0.42, 0.50)), float(u(0.79, 0.89))
+        seg2 = {
+            "duration_s": float(u(1.0, 1.5)),
+            "wait_s": float(u(0.25, 0.45)),
+            "pelvis_z": pz_place,
+            "torso_rpy_deg": [0.0, pitch_place, 0.0],
+            "hands": {
+                "left": reach(hx_p, hy, hz_p, ori=ori_bi, grip="power"),
+                "right": reach(hx_p, -hy, hz_p, ori=ori_bi, grip="power"),
+            },
+        }
+        seg3 = {
+            "duration_s": float(u(0.8, 1.3)),
+            "wait_s": float(u(0.25, 0.45)),
+            "pelvis_z": float(min(0.76, pz_place + 0.03)),
+            "torso_rpy_deg": [0.0, float(max(0.0, pitch_place - 5.0)), 0.0],
+            "hands": {
+                "left": multi_reach([[hx_p, hy + 0.01, min(1.04, hz_p + 0.12)], [hx_p - 0.09, hy + 0.02, min(1.04, hz_p + 0.14)]], ori=ori_bi, grip="open"),
+                "right": multi_reach([[hx_p, -(hy + 0.01), min(1.04, hz_p + 0.12)], [hx_p - 0.09, -(hy + 0.02), min(1.04, hz_p + 0.14)]], ori=ori_bi, grip="open"),
+            },
+        }
+        return [seg1, seg2, seg3]
+
+    assert family == "rd_v4_bend_stop_precision"
+    # Curved walk + large turn -> crisp stop -> world-frame precision wrist reach + steady hold.
+    dist = float(u(0.40, 1.00))
+    ang = float(u(-0.70, 0.70))
+    tx, ty = dist * math.cos(ang), dist * math.sin(ang)
+    turn_mag = float(u(40.0, 115.0))
+    turn = turn_mag if rng.random() < 0.5 else -turn_mag
+    seg1 = {
+        "duration_s": float(np.clip(dist / u(0.24, 0.36) + abs(turn) / 75.0, 1.6, 3.8)),
+        "wait_s": float(u(0.25, 0.45)),
+        "pelvis_z": float(u(0.74, 0.78)),
+        "base_move": {"target_xy": [tx, ty], "turn_deg": turn},
+    }
+    rx, ry, rz = float(u(0.34, 0.46)), sign * float(u(0.12, 0.25)), float(u(0.78, 1.06))
+    ori = "inward" if rng.random() < 0.5 else pitched_inward(u(10.0, 40.0))
+    seg2 = {
+        "duration_s": float(u(0.9, 1.4)),
+        "wait_s": float(u(0.25, 0.45)),
+        "pelvis_z": float(u(0.74, 0.78)),
+        "hands": {side: reach(rx, ry, rz, ori=ori), other: {"home": True}},
+    }
+    return [seg1, seg2]
+
+
 def sample_commands(family, rng):
     u = rng.uniform
     side = rng.choice(["left", "right"]).item()
@@ -1041,6 +1224,8 @@ def sample_commands(family, rng):
         return _sample_route_d(family, rng, side, sign)
     if family in ROUTE_D_V3_FAMILIES:
         return _sample_route_d_v3(family, rng, side, sign)
+    if family in ROUTE_D_V4_FAMILIES:
+        return _sample_route_d_v4(family, rng, side, sign)
 
     def hand(x, y, z, s=side, ori=None, frame="O"):
         return {
@@ -1207,13 +1392,13 @@ def compile_task(family, commands, rng, hand_profile="virtual_palm"):
             elif family in ("rd_long_crouch_rise", "rd_v3_long_crouch_rise"):
                 pause = int(rng.integers(10 * FPS, 18 * FPS + 1))
                 parts.append(np.repeat(raw[-1:], pause, axis=0))
-            elif family in ("rd_interrupt_trim_reach", "rd_v3_crouch_level_reach", "rd_v3_cotilt_reach_release"):
+            elif family in ("rd_interrupt_trim_reach", "rd_v3_crouch_level_reach", "rd_v3_cotilt_reach_release", "rd_v4_subpelvis_drawer"):
                 pause = int(rng.integers(2 * FPS, 4 * FPS + 1)) if i == 0 else int(rng.integers(1 * FPS, 2 * FPS + 1))
                 parts.append(np.repeat(raw[-1:], pause, axis=0))
-            elif family in ("rd_turn_stop_reach", "rd_v3_turn_stop_reach", "rd_v3_extended_wrist_ori"):
+            elif family in ("rd_turn_stop_reach", "rd_v3_turn_stop_reach", "rd_v3_extended_wrist_ori", "rd_v4_high_far_scan", "rd_v4_bend_stop_precision"):
                 pause = int(rng.integers(1 * FPS, 3 * FPS + 1))
                 parts.append(np.repeat(raw[-1:], pause, axis=0))
-            elif family in ("rd_bimanual_carry_place", "rd_v3_bimanual_cotilt_place"):
+            elif family in ("rd_bimanual_carry_place", "rd_v3_bimanual_cotilt_place", "rd_v4_deep_bimanual_place"):
                 pause = int(rng.integers(1 * FPS, 2 * FPS + 1))
                 parts.append(np.repeat(raw[-1:], pause, axis=0))
             start = OnlineStartState.from_world(ROBOT, raw[-1, :, :3], raw[-1, :, 3:], hand_spec=hands)
@@ -1239,6 +1424,10 @@ def compile_task(family, commands, rng, hand_profile="virtual_palm"):
             "rd_v3_extended_wrist_ori": (4, 8),
             "rd_v3_long_crouch_rise": (2, 4),
             "rd_v3_turn_stop_reach": (3, 5),
+            "rd_v4_subpelvis_drawer": (4, 7),
+            "rd_v4_high_far_scan": (3, 5),
+            "rd_v4_deep_bimanual_place": (3, 5),
+            "rd_v4_bend_stop_precision": (4, 6),
         }.get(family, (3, 6))
         hold = int(rng.integers(lo * FPS, hi * FPS + 1))
     out = np.concatenate(parts).astype(np.float32)

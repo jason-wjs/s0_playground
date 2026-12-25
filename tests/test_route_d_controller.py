@@ -238,4 +238,39 @@ def test_temporal_loc_rejects_overflow_fake_drift_prob():
         TemporalLocalization(robot=None, kin=None, drop_prob=0.6, fake_drift_prob=0.45)
 
 
+def test_route_d_v4_procedural_families_compile_cleanly():
+    import numpy as np
+    from scripts.build_g1_hold_dataset import (
+        CO_TILT_FAMILIES,
+        FAMILY_SETS,
+        ROUTE_D_V4_FAMILIES,
+        SEED_BASES,
+        compile_task,
+        sample_commands,
+        solve,
+    )
+
+    assert set(FAMILY_SETS["route_d_wbp_v4"]) == set(ROUTE_D_V4_FAMILIES)
+    assert SEED_BASES["route_d_wbp_v4"] == (1 << 46)
+    assert len(set(SEED_BASES.values())) == len(SEED_BASES)
+    for fam in ROUTE_D_V4_FAMILIES:
+        accepted = False
+        for attempt in range(12):
+            rng = np.random.default_rng(SEED_BASES["route_d_wbp_v4"] + attempt * 17)
+            cmds = sample_commands(fam, rng)
+            try:
+                task, hold = compile_task(fam, cmds, rng)
+                q, v, _ = solve(task, crouch_blend=True, co_tilt=(fam in CO_TILT_FAMILIES))
+            except Exception:
+                continue
+            assert np.isfinite(task).all() and np.isfinite(q).all() and np.isfinite(v).all()
+            norms = np.linalg.norm(task[:, :, 3:7], axis=-1)
+            assert np.allclose(norms, 1.0, atol=1e-4)
+            assert hold >= 100
+            accepted = True
+            break
+        assert accepted, f"v4 family {fam} failed to produce a valid IK trajectory in 12 attempts"
+
+
+
 
