@@ -32,8 +32,9 @@ def fields(num_j: int, xi_dim: int, obs_dim: int | None = None, obs_state_dim: i
 
 class ReplayBuffer:
     def __init__(self, T: int, N: int, device: str, num_j: int, xi_dim: int, obs_dim: int | None = None,
-                 obs_state_dim: int | None = None, *, loc_dim: int | None = None):  # fmt: skip
+                 obs_state_dim: int | None = None, *, loc_dim: int | None = None, stance_zero_vxy: bool = False):  # fmt: skip
         self.T, self.N, self.device = T, N, device
+        self.stance_zero_vxy = stance_zero_vxy
         self.fields = fields(num_j, xi_dim, obs_dim, obs_state_dim)
         if loc_dim is not None:
             self.fields["loc_state"] = (loc_dim, torch.float32)
@@ -142,6 +143,8 @@ class ReplayBuffer:
         if "loc_state" in self.data:
             start["loc_state"] = self.data["loc_state"][row, env]
             hist_d["loc_pert"] = self.data["loc_state"][hrows, henv, :9]
+            if self.stance_zero_vxy:
+                hist_d["stance_ticks"] = self.data["loc_state"][hrows, henv, -1:]
         return start, hist_d
 
     def forward_from(self, age: torch.Tensor, env: torch.Tensor, k: int, keys: tuple):

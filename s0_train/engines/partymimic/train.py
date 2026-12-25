@@ -327,7 +327,18 @@ parser.add_argument("--anchor_only", choices=("root", "pose", "motion"),
                     help="start from the deployed policy and fit only Anchor measurement columns")
 parser.add_argument("--consistent_kp_edits", action="store_true",
                     help="Use the imagined goal edits for current and historical Anchor errors, too")
+parser.add_argument("--stance_zero_vxy", action="store_true",
+                    help="Train half of episodes with a causal zero-XY-velocity prior at quiet stance")
+parser.add_argument("--foot_drift_aux", type=float, default=0.,
+                    help="Actor penalty on 1s+ stationary ankle displacement in imagined rollouts")
 args = parser.parse_args()
+if not 0 <= args.foot_drift_aux < float("inf"):
+    parser.error("--foot_drift_aux must be finite and nonnegative")
+if args.stance_zero_vxy or args.foot_drift_aux:
+    if not (args.temporal_loc and args.dual_ref and args.interface == "sparse5" and args.contact_floor):
+        parser.error("stance training requires --temporal_loc --dual_ref --interface sparse5 --contact_floor")
+    if args.foot_drift_aux and (args.buffer_steps < 50 or args.root_window or args.terrain):
+        parser.error("--foot_drift_aux requires flat terrain, 50+ replay rows and absolute root goals")
 if args.anchor_only and (args.global_err != "anchor" or args.grip or args.pi_opt != "adam" or args.pipeline
                          or args.init_reset_wm or not (args.init or args.resume)):
     parser.error("--anchor_only requires --init or matching --resume, --global_err anchor --pi_opt adam "
@@ -649,6 +660,10 @@ pi_avg = torch.optim.swa_utils.AveragedModel(pi_l, multi_avg_fn=torch.optim.swa_
 opt_v = FlatAdam(critic.parameters(), args.lr)
 
 GC_ON = args.v_gcons > 0
+if args.foot_drift_aux and GC_ON:
+    # The same compiled imagined trajectory serves two independent reverse passes.
+    import torch._functorch.config
+    torch._functorch.config.donated_buffer = False
 SIL_DIAG = torch.zeros(2, device=ldev)  # --sil: share of starts with G > V, self-imitation loss
 GC_DIAG = torch.zeros(3, device=ldev)  # --v_gcons: relative squared error of grad_s V, cosine, mean squared target
 GC_DEN_REF = torch.zeros((), device=ldev)  # --gc_den_floor: average of the mean squared target before --gc_den_ref_it
@@ -817,7 +832,9 @@ if args.resume:
         parser.error("--resume requires the original --cancel_preview contents")
     if ck["args"].get("paired_reset_sha256") != getattr(args, "paired_reset_sha256", None):
         parser.error("--resume requires the original --paired_reset contents")
-    for key in ("root_window", "temporal_loc", "align_reset_xy", "registered_origin_xy"):
+    if ck["args"].get("foot_drift_aux", 0.) != args.foot_drift_aux:
+        parser.error("--resume requires the original --foot_drift_aux setting")
+    for key in ("root_window", "temporal_loc", "align_reset_xy", "registered_origin_xy", "stance_zero_vxy"):
         if ck["args"].get(key, False) != getattr(args, key):
             parser.error(f"--resume requires the original --{key} setting")
     for key in ("arm_pd_scale", "waist_pd_scale"):
@@ -952,6 +969,19 @@ mdp.legs = [j for j, n in enumerate(robot.joint_names) if any(k in n for k in ("
 assert args.contact_reward == 0 or FEET, f"--contact_reward needs foot bodies ({_FEET})"
 assert args.foot_stance == 0 or FEET, f"--foot_stance needs foot bodies ({_FEET})"
 motion.set_ref_contact(FEET)
+if args.stance_zero_vxy or args.foot_drift_aux:
+    from s0_train.engines.partymimic import stance
+
+    fixed_stance = stance.FixedStance(motion)
+    STANCE_DIAG = torch.zeros(8, device=dev)
+    if args.foot_drift_aux:
+        if len(FEET) != 2:
+            raise ValueError("foot drift requires both tracked ankles")
+        drift_penalty = torch.compile(stance.drift_penalty)
+
+
+def _prior(prev, packet, f, w, qd, reset=None):
+    return stance.advance_prior(prev, packet, fixed_stance(f), w, qd, reset=reset)
 
 
 def _wm_err(S_hat, s1, mask):
@@ -967,9 +997,13 @@ def _imag_step(S, o_hist, a_prev, f, xi, xi_n, g, z, loc_pert=None, kp_dp=None, 
     S1 = wm.step(S, a, a_prev, xi_n)
     f1 = f + 1
     if args.temporal_loc:
-        loc_state = localization.step(loc_state, S1[0], S1[1], S1[4] - xi[:, 1:1 + J])
+        raw = loc_state[:, :localization.dim] if args.stance_zero_vxy else loc_state
+        packet = localization.step(raw, S1[0], S1[1], S1[4] - xi[:, 1:1 + J])
+        loc_state = _prior(loc_state, packet, f1, S1[3], S1[5]) if args.stance_zero_vxy else packet
         loc_pert = loc_state[:, :9]
     o1 = mdp.add_noise(mdp.obs(S1, a, xi, f1, loc_pert=loc_pert, kp_dp=kp_dp, kp_dR=kp_dR))
+    if args.stance_zero_vxy:
+        o1 = stance.apply_prior(o1, loc_state[:, -1:])
     o_hist = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
     return S1, a, o_hist, f1, loc_state
 
@@ -1358,6 +1392,10 @@ def policy_step():
                          kp_dp=None if dp is None else dp[:, None],
                          kp_dR=None if dR is None else dR[:, None])
     o_hist = mdp.add_noise(o_hist)
+    if args.stance_zero_vxy:
+        o_hist = stance.apply_prior(o_hist, h["stance_ticks"])
+        STANCE_DIAG[3].add_((h["stance_ticks"][:, -1] >= 10).float().mean())
+        imagined_zero = []
     o_hist0 = o_hist
     set_requires_grad(wm, False)
     set_requires_grad(critic, False)
@@ -1376,6 +1414,8 @@ def policy_step():
             XNs.append(xi_n)
         S, a_prev, o_hist, f, loc_state = imag_step(
             S, o_hist, a_prev, f, xi, xi_n, G_all[t], Z_all[t], loc_pert, dp, dR, loc_state)
+        if args.stance_zero_vxy and t + 1 < HZ:
+            imagined_zero.append(loc_state[:, -1])
         if GRIP:
             gst, gc, gzh, gvz, rg = grip_imag(gst, gc, S)
             RG.append(rg)
@@ -1409,6 +1449,18 @@ def policy_step():
     r_sum = (c_t * r).detach().sum(0)
     rews, dones = r.detach(), d.detach()
     loss = -J.mean()
+    if args.stance_zero_vxy or args.foot_drift_aux:
+        STANCE_DIAG[2].add_(1)
+    if args.stance_zero_vxy and HZ > 1:
+        STANCE_DIAG[4].add_((torch.stack(imagined_zero) >= 10).float().mean())
+    if args.foot_drift_aux:
+        drift, active, starts = drift_penalty(mdp, fixed_stance, buffer, s, S_all, f_all, c_t, args.gamma)
+        auxiliary = args.foot_drift_aux * drift
+        if not GC_ON:
+            loss = loss + auxiliary
+        STANCE_DIAG[5].add_(starts)
+        STANCE_DIAG[6].add_(active)
+        STANCE_DIAG[7].add_(drift.detach())
     if args.sil > 0:
         G_rec, rec_ok, a_rec = real_returns(s, xi_n0)
         g0_sil = motion.goal(s["f"], K) if (kp_dp is not None or kp_dR is not None) else g0
@@ -1439,10 +1491,15 @@ def policy_step():
             for x in St:
                 x.retain_grad()
     opt_pi.zero_grad(set_to_none=True)
-    loss.backward()
+    # value_grad_targets consumes retained state gradients from the base objective.
+    # Materialize them before the auxiliary can write any gradients to the trajectory.
+    loss.backward(retain_graph=bool(args.foot_drift_aux and GC_ON))
     if GC_ON:
         gc_T, gc_m = value_grad_targets(Ss, r, d, c_t, v_boot, S_all, f_all, A_flat, Ap_flat, kp_dp_all, kp_dR_all,
                                        root_offset)
+        if args.foot_drift_aux:
+            auxiliary.backward()
+            loss = loss.detach() + auxiliary.detach()
     gn = nn.utils.clip_grad_norm_(pi.parameters(), 1.0)
     if args.pi_clip_value > 0:
         nn.utils.clip_grad_value_(pi.parameters(), args.pi_clip_value)
@@ -1595,10 +1652,13 @@ if args.temporal_loc:
         fake_drift_prob=args.loc_fake_drift_prob,
     )
     collect_loc = torch.compile(localization.step)
-    sensor_state = torch.zeros(args.num_envs, localization.dim, device=dev)
+    if args.stance_zero_vxy:
+        collect_prior = torch.compile(_prior)
+    loc_dim = localization.dim + (stance.PRIOR_DIM if args.stance_zero_vxy else 0)
+    sensor_state = torch.zeros(args.num_envs, loc_dim, device=dev)
     neck_idx = J + robot.auxiliary_joint_names.index("neck_yaw_joint")
 buffer = ReplayBuffer(args.buffer_steps, args.num_envs, dev, J, layout.dim,
-                      loc_dim=localization.dim if localization is not None else None)
+                      loc_dim=loc_dim if localization is not None else None, stance_zero_vxy=args.stance_zero_vxy)
 obs_hist = torch.zeros(args.num_envs, Hh, mdp.obs_dim, device=dev)
 
 
@@ -1611,11 +1671,17 @@ def _collect_core():
     body of the collection graph)."""
     fresh = env.ep_step == 0
     if args.temporal_loc:
-        p, R, _, _, q, _ = env.state()
-        sensor_state.copy_(collect_loc(sensor_state, p, R, q - env.xi[:, 1:1 + J], reset=fresh,
-                                       ref_xy=motion.task_root(env.f)[0][:, :2],
-                                       neck=env.robot.data.joint_pos[:, neck_idx:neck_idx + 1]))
+        p, R, _, w, q, qd = env.state()
+        raw = sensor_state[:, :localization.dim] if args.stance_zero_vxy else sensor_state
+        packet = collect_loc(raw, p, R, q - env.xi[:, 1:1 + J], reset=fresh,
+                             ref_xy=motion.task_root(env.f)[0][:, :2],
+                             neck=env.robot.data.joint_pos[:, neck_idx:neck_idx + 1])
+        sensor_state.copy_(collect_prior(sensor_state, packet, env.f, w, qd, fresh) if args.stance_zero_vxy else packet)
         o = env.observe(loc_pert=sensor_state[:, :9])
+        if args.stance_zero_vxy:
+            o = stance.apply_prior(o, sensor_state[:, -1:])
+            STANCE_DIAG[0].add_(1)
+            STANCE_DIAG[1].add_((sensor_state[:, -1] >= 10).float().mean())
     else:
         o = env.observe()
     oh = CG["obs_hist"]
@@ -2073,7 +2139,18 @@ for it in range(start_it, args.iterations):
         if LOG_ALLOC:
             extra += [AL_DIAG[k] for k in ("ent", "top1", "n_learn", "n_stuck", "noise")]
         log_f.write(",".join(f"{x:.6g}" if isinstance(x, float) else str(x) for x in row + extra) + "\n")
+        stance_metrics = {}
+        if args.stance_zero_vxy or args.foot_drift_aux:
+            nc, nz, npolicy, latest, imagined, starts, active, cost = STANCE_DIAG.tolist()
+            stance_metrics = dict(stance_zero_collection=nz / max(nc, 1),
+                                  stance_zero_replay=latest / max(npolicy, 1),
+                                  stance_zero_imagined=imagined / max(npolicy, 1),
+                                  drift_starts=starts / max(npolicy, 1),
+                                  drift_active=active / max(npolicy, 1),
+                                  drift_cost=cost / max(npolicy, 1))
+            STANCE_DIAG.zero_()
         metrics_f.write(json.dumps({
+            **stance_metrics,
             "iter": it + 1,
             "wall_clock_s": round(wall_clock_s, 3),
             "total_wall_clock_s": round(total_wall_clock_s, 3),
@@ -2104,6 +2181,9 @@ for it in range(start_it, args.iterations):
               f"| sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} term {term_frac:.2f} | {ips:.2f} it/s"
               + (" | G>V {:.2f} sil {:.4f}".format(*SIL_DIAG.tolist()) if args.sil > 0 else "")
               + (" | gcons err {:.3f} cos {:.3f} den {:.3g}".format(*GC_DIAG.tolist()) if GC_ON else "")
+              + (" | stance zero {:.4f} drift {:.4f} cost {:.6f}".format(
+                  stance_metrics["stance_zero_replay"], stance_metrics["drift_active"], stance_metrics["drift_cost"])
+                 if stance_metrics else "")
               + (" | kp_aux rms {:.4f}".format(*KP_DIAG.tolist()) if args.kp_aux > 0 else "")
               + (" | alloc ent {ent:.2f} top {top1:.2f} on {n_learn} cooled {n_stuck}".format(**AL_DIAG)
                  + (" comp {comp_mean:.2f}[{comp_min:.2f},{comp_max:.2f}]".format(**AL_DIAG) if "comp_mean" in AL_DIAG else "")

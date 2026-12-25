@@ -476,3 +476,131 @@ def test_stance_brake_world_gate_detached_and_swing_foot_ignored():
     torch.testing.assert_close(dp, torch.zeros_like(dp), atol=1e-5, rtol=0.)
     assert (dv[:, 0] > 0).all()
     torch.testing.assert_close(dv[:, 1:], torch.zeros_like(dv[:, 1:]), atol=1e-5, rtol=0.)
+
+
+def test_training_stance_velocity_gate_matches_c4d_and_keeps_sensor_history():
+    import numpy as np
+    from s0_bridge.runtime.sparse5_policy import _StanceXYFilter
+    from s0_train.engines.partymimic import stance
+    from s0_train.engines.partymimic.buffer import ReplayBuffer
+
+    prior = _StanceXYFilter("innovation_zero_vxy")
+    state = torch.zeros(2, 9 + stance.PRIOR_DIM)
+    buf = ReplayBuffer(24, 2, "cpu", 4, 1, loc_dim=state.shape[-1], stance_zero_vxy=True)
+    buf.use_device_ptr(device_size=True)
+    last_ref = None
+    enabled = []
+    for t in range(54):
+        ref = np.zeros((6, 7))
+        ref[2, 1] = .001 * t
+        ref[4, 0] = float(t >= 38)
+        gyro, qd = np.zeros(3), np.zeros(29)
+        if t == 12:
+            gyro[0] = .21
+        if t == 25:
+            qd.fill(.50)
+        packet = np.array([.0001 * t, .001, .79, .001, .002, .003, 0., float(t != 26), .4])
+        fixed = last_ref is not None and np.array_equal(last_ref[[0, 1, 4, 5]], ref[[0, 1, 4, 5]])
+        if t in (0, 52):
+            prior.reset()
+        out = prior.step(packet, ref, gyro, qd)
+        last_ref = ref
+        raw = torch.tensor(packet[[0, 1, 2, 6, 7, 8, 3, 4, 5]], dtype=torch.float32).expand(2, 9)
+        state = stance.advance_prior(
+            state, raw, torch.full((2,), fixed), torch.Tensor(gyro).expand(2, -1), torch.Tensor(qd).expand(2, -1),
+            reset=torch.full((2,), t in (0, 52)), enable=torch.tensor([[True], [False]]))
+        assert torch.equal(state[:, :9], raw)
+        o = torch.ones(2, 100)
+        got = stance.apply_prior(o, state[:, -1:])
+        if out[3] == out[4] == 0.:
+            o[0, -17:-15] = 0.
+            enabled.append(t)
+        assert torch.equal(got, o)
+        buf.data["loc_state"][t % buf.T].copy_(state)
+        buf.data["ep_step"][t % buf.T].fill_(t if t < 52 else t - 52)
+        buf.ptr_t.fill_((t + 1) % buf.T)
+        buf.size_t.fill_(min(t + 1, buf.T))
+        if t == 51:
+            _, h = buf.starts_at(torch.tensor([23, 23]), torch.tensor([0, 1]), 10)
+            assert torch.equal(h["loc_pert"][:, -1], raw)
+            assert (h["stance_ticks"] >= 10).sum() == 4
+            assert torch.equal(stance.apply_prior(torch.ones(2, 10, 100), h["stance_ticks"])[:, -1], got)
+    assert enabled == [10, 11, 22, 23, 24, 37, 48, 49, 50, 51]
+
+
+def test_foot_drift_window_is_causal_gated_and_differentiable():
+    from types import SimpleNamespace
+    from s0_train.engines.partymimic import stance
+    from s0_train.engines.partymimic.buffer import ReplayBuffer
+
+    class Motion:
+        clip_id = torch.tensor([0] * 80 + [1] * 80 + [2] * 80)
+        clip_start = torch.tensor([0, 80, 160])
+        _clip_task_offset = torch.tensor([0, 80, -1])
+        _r_task_pos_sparse = torch.zeros(160, 6, 3)
+        _r_task_quat_sparse = torch.zeros(160, 6, 4)
+        ref_contact = torch.ones(240, 2)
+        ref_floor = torch.zeros(240, 2)
+        ref_margin = .015
+
+        def task_lookup(self, f):
+            return None, self._r_task_pos_sparse[f], None
+
+    m = Motion()
+    m._r_task_pos_sparse[15:, 2, 0] = .1  # wrist moves do not release the stance prior
+    m._r_task_quat_sparse[145:, 1, 0] = .1
+    fixed = stance.FixedStance(m)
+    assert fixed(torch.tensor([0, 15, 80, 144, 145, 162])).tolist() == [False, True, False, True, False, False]
+    def ankle_pose(R, q, feet):
+        z = q[..., :2]
+        return torch.stack((z * 0, z * 0, z), -1), None
+
+    mdp = SimpleNamespace(kin=SimpleNamespace(pose=ankle_pose), feet=[0, 1])
+    buf = ReplayBuffer(64, 1, "cpu", 4, 1)
+    buf.use_device_ptr(device_size=True)
+    buf.ptr_t.fill_(26)
+    buf.size_t.fill_(64)
+    rows = buf._row(torch.arange(64))
+    buf.data["f"][rows, 0] = torch.arange(64)
+    buf.data["ep_step"][rows, 0] = torch.arange(64, dtype=torch.int32)
+    buf.data["s"][:, 0, 3] = 1.
+    buf.data["s"][rows[1], 0, 0] = .001
+    buf.data["s"][rows[51:], 0, 0] = 1.  # must never read future replay feet
+    s, _ = buf.starts_at(torch.tensor([50]), torch.tensor([0]), 10)
+    x = torch.tensor([[.003, 0., 0.], [.003, 0., 0.]], requires_grad=True)
+    survival = torch.ones(2, 1, requires_grad=True)
+    states = (x, None, torch.zeros_like(x), torch.zeros_like(x), torch.zeros(2, 4), torch.zeros(2, 4))
+
+    def run(frames=torch.tensor([51, 52])):
+        return stance.drift_penalty(mdp, fixed, buf, s, states, frames, survival, .9)
+
+    loss, fraction, starts = run()
+    assert starts == 1
+    assert fraction == 1. and abs(float(loss.detach()) - .019) < 1.e-7
+    loss.backward()
+    assert (x.grad[:, 0] > 0).all() and torch.equal(x.grad[:, 1:], torch.zeros(2, 2))
+    assert survival.grad is None
+    for field, age, val in (("cut", 1, True), ("cut", 49, True), ("ep_step", 50, 48), ("f", 25, 26)):
+        old = buf.data[field][rows[age], 0].item()
+        buf.data[field][rows[age], 0] = val
+        assert run()[1] == 0
+        buf.data[field][rows[age], 0] = old
+    buf.data["s"][rows[20], 0, 8] = .1
+    assert run()[1] == 0
+    buf.data["s"][rows[20], 0, 8] = 0.
+    for i, col in ((23, 13), (50, 14), (17, 10), (29, 17)):
+        buf.data["s"][rows[i], 0, col] = 1.
+        assert run()[1] == 0
+        buf.data["s"][rows[i], 0, col] = 0.
+    for idx in (3, 4, 5):
+        states[idx][0, 1] = 1.
+        assert run()[1] == 0
+        states[idx][0, 1] = 0.
+    m.ref_contact[52, 1] = 0.
+    assert run()[1] == .5
+    m.ref_contact[52, 1] = 1.
+    states[2][0, 0] = .1
+    assert run()[1] == 0
+    states[2][0, 0] = 0.
+    s["age"].fill_(48)
+    assert run()[1] == 0
