@@ -604,3 +604,29 @@ def test_foot_drift_window_is_causal_gated_and_differentiable():
     states[2][0, 0] = 0.
     s["age"].fill_(48)
     assert run()[1] == 0
+
+
+def test_sparse5_clean_ankles_preserves_other_targets_and_rng():
+    from s0_train.engines.partymimic.motion import sample_sparse5_edits
+    from s0_train.engines.partymimic.rotations import so3_exp
+
+    device = torch.device("cpu")
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(202)
+        state = torch.get_rng_state()
+        pos = torch.randn(7, 4, 3) * 0.012
+        rot = so3_exp(torch.randn(7, 5, 3) * 0.04)
+        expected_state = torch.get_rng_state()
+        for mode in ("none", "position", "orientation", "both"):
+            torch.set_rng_state(state)
+            dp, dR = sample_sparse5_edits(7, device, 0.012, 0.04, mode)
+            want_pos, want_rot = pos.clone(), rot.clone()
+            if mode in ("position", "both"):
+                want_pos[:, 2:] = 0.
+            if mode in ("orientation", "both"):
+                want_rot[:, 3:] = torch.eye(3)
+            assert torch.equal(dp, want_pos) and torch.equal(dR, want_rot)
+            assert torch.equal(torch.get_rng_state(), expected_state)
+        assert sample_sparse5_edits(7, device, 0., 0., "none") == (None, None)
+        assert sample_sparse5_edits(7, device, 0.012, 0., "position")[1] is None
+        assert sample_sparse5_edits(7, device, 0., 0.04, "orientation")[0] is None

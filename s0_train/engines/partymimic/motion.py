@@ -33,7 +33,7 @@ import torch
 import torch.nn.functional as F
 
 from . import terrain
-from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, so3_log, yaw_mat
+from .rotations import mat_to_6d, mm3, mv3, quat_to_mat, so3_exp, so3_log, yaw_mat
 
 if TYPE_CHECKING:
     from .kinematics import Kinematics
@@ -100,6 +100,23 @@ ECHO_G1_ISAACLAB_JOINTS: tuple[str, ...] = (
 )
 
 _G1_NAMES = frozenset(("unitree_g1", "g1", "g1mj", "unitree_g1_plus", "g1_plus", "g1p", "g1_pl"))
+
+
+def sample_sparse5_edits(
+    batch: int, device: torch.device, pos_std: float, ori_std: float, clean_ankle_targets: str,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Keep the full draws and wrist/torso edits when ablating only ankle target noise."""
+    dp = dR = None
+    if pos_std > 0.0:
+        dp = torch.randn(batch, 4, 3, device=device) * pos_std  # wrists, ankles
+        if clean_ankle_targets in ("position", "both"):
+            dp[:, 2:] = 0.
+    if ori_std > 0.0:
+        angles = torch.randn(batch, 5, 3, device=device) * ori_std  # torso, wrists, ankles
+        if clean_ankle_targets in ("orientation", "both"):
+            angles[:, 3:] = 0.
+        dR = so3_exp(angles)
+    return dp, dR
 
 
 def sparse5_bodies(tracked: tuple[str, ...], explicit: tuple[str, ...] | None = None) -> list[int]:

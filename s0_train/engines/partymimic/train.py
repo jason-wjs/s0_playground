@@ -323,6 +323,8 @@ parser.add_argument("--cancel_preview", help="Counterfactual pre-interrupt plans
 parser.add_argument("--future_pad_prob", type=float, default=0.0, help="Training-time future repeat-pad prob")
 parser.add_argument("--kp_perturb_pos", type=float, default=0.0, help="Stage-2 online keypoint pos perturb std (m)")
 parser.add_argument("--kp_perturb_ori", type=float, default=0.0, help="Stage-2 online keypoint ori perturb std (rad)")
+parser.add_argument("--clean_ankle_targets", choices=("none", "position", "orientation", "both"), default="none",
+                    help="Disable selected ankle target edits in imagined Sparse5 rollouts only")
 parser.add_argument("--anchor_only", choices=("root", "pose", "motion"),
                     help="start from the deployed policy and fit only Anchor measurement columns")
 parser.add_argument("--consistent_kp_edits", action="store_true",
@@ -368,6 +370,12 @@ if args.root_window and (args.w_root_xy_fine <= 0 or args.horizon >= 50 or args.
     parser.error("--root_window requires a positive fine kernel, horizon <50, buffer >=50, --no-pipeline and --sil 0")
 if (args.resume_mix or args.rd_mix) and args.grip and args.grip_seed > 0:
     parser.error("--resume_mix/--rd_mix requires --grip_seed 0 when --grip could overwrite sampled reset frames")
+if args.clean_ankle_targets != "none":
+    if not (args.interface == "sparse5" and args.consistent_kp_edits and args.dual_ref):
+        parser.error("--clean_ankle_targets requires --interface sparse5 --consistent_kp_edits --dual_ref")
+    for component, std in (("position", args.kp_perturb_pos), ("orientation", args.kp_perturb_ori)):
+        if args.clean_ankle_targets in (component, "both") and not 0.0 < std < float("inf"):
+            parser.error(f"--clean_ankle_targets requires finite positive {component} perturbation")
 if args.consistent_kp_edits and (args.global_err != "anchor" or args.sil != 0):
     parser.error("--consistent_kp_edits requires --global_err anchor --sil 0 (recorded actions are unedited)")
 if args.max_episode_steps < 1:
@@ -428,7 +436,7 @@ from s0_train.engines.partymimic.dr import XiLayout
 from s0_train.engines.partymimic.env import PHYSICS_DT, TrackingSim, make_sim
 from s0_train.engines.partymimic.kinematics import Kinematics
 from s0_train.engines.partymimic.mdp import MDP, RewardCfg, inv_dim, unflatten_state
-from s0_train.engines.partymimic.motion import CONTROL_DT, MotionLib
+from s0_train.engines.partymimic.motion import CONTROL_DT, MotionLib, sample_sparse5_edits
 import s0_train.engines.partymimic.networks as networks
 import s0_train.engines.partymimic.rotations as rotations
 from s0_train.engines.partymimic.networks import Critic, Policy, WorldModel, check_pruned, policy_kwargs
@@ -532,6 +540,8 @@ print(
 motion.set_interface(
     args.interface, robot.tracked_bodies, args.obs_err, explicit_sparse5=robot.sparse5_bodies, global_err=args.global_err
 )
+if args.clean_ankle_targets != "none" and not motion.dual_ref:
+    parser.error("--clean_ankle_targets requires the dual-reference data sidecar")
 if args.cancel_preview:
     if not args.motion_manifest:
         parser.error("--cancel_preview requires --motion_manifest")
@@ -832,6 +842,12 @@ if args.resume:
         parser.error("--resume requires the original --cancel_preview contents")
     if ck["args"].get("paired_reset_sha256") != getattr(args, "paired_reset_sha256", None):
         parser.error("--resume requires the original --paired_reset contents")
+    if ck["args"].get("clean_ankle_targets", "none") != args.clean_ankle_targets:
+        parser.error("--resume requires the original --clean_ankle_targets setting")
+    if args.clean_ankle_targets != "none":
+        for key in ("kp_perturb_pos", "kp_perturb_ori", "dual_ref", "consistent_kp_edits"):
+            if ck["args"].get(key) != getattr(args, key):
+                parser.error(f"--resume requires the original --{key} setting for clean ankle targets")
     if ck["args"].get("foot_drift_aux", 0.) != args.foot_drift_aux:
         parser.error("--resume requires the original --foot_drift_aux setting")
     for key in ("root_window", "temporal_loc", "align_reset_xy", "registered_origin_xy", "stance_zero_vxy"):
@@ -1018,13 +1034,10 @@ def _imag_goals(f):
     kp_dp_flat = None
     kp_dR_flat = None
     if args.interface == "sparse5" and (args.kp_perturb_pos > 0.0 or args.kp_perturb_ori > 0.0):
-        if args.kp_perturb_pos > 0.0:
-            kp_dp = torch.randn(B, 4, 3, device=f.device) * args.kp_perturb_pos
+        kp_dp, kp_dR = sample_sparse5_edits(B, f.device, args.kp_perturb_pos, args.kp_perturb_ori, args.clean_ankle_targets)
+        if kp_dp is not None:
             kp_dp_flat = kp_dp.unsqueeze(0).expand(HZ + 1, B, 4, 3).reshape((HZ + 1) * B, 4, 3)
-        if args.kp_perturb_ori > 0.0:
-            from .rotations import so3_exp
-
-            kp_dR = so3_exp(torch.randn(B, 5, 3, device=f.device) * args.kp_perturb_ori)
+        if kp_dR is not None:
             kp_dR_flat = kp_dR.unsqueeze(0).expand(HZ + 1, B, 5, 3, 3).reshape((HZ + 1) * B, 5, 3, 3)
     G = motion.goal(fs, K, train_aug=True, kp_dp=kp_dp_flat, kp_dR=kp_dR_flat,
                     consistent_kp_edits=args.consistent_kp_edits).view(HZ + 1, B, -1)
