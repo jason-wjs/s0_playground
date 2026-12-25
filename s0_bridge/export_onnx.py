@@ -22,7 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import yaml
 
-from s0_assets.registry import S0RobotSpec, get_robot_spec
+from s0_assets.registry import S0RobotSpec, get_robot_spec, scale_upper_body_pd
 
 CONTROL_DT = 0.02
 GOAL_Q_OFFSET = 15
@@ -666,7 +666,11 @@ def load_checkpoint(
     ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     args = dict(ck.get("args", {}))
     robot_name = robot_override or args.get("robot", "unitree_g1")
-    spec = get_robot_spec(str(robot_name))
+    spec = scale_upper_body_pd(
+        get_robot_spec(str(robot_name)),
+        arm_pd_scale=float(args.get("arm_pd_scale", 1.0)),
+        waist_pd_scale=float(args.get("waist_pd_scale", 1.0)),
+    )
     interface = str(interface_override or args.get("interface", "sparse5")).lower()
     if interface not in ("sparse5", "joint"):
         raise ValueError(f"Unsupported interface {interface!r}; expected 'sparse5' or 'joint'")
@@ -742,6 +746,8 @@ def build_deploy_yaml(
     grip: bool = False,
     global_err: str = "none",
     action_clip: float = 10.0,
+    arm_pd_scale: float = 1.0,
+    waist_pd_scale: float = 1.0,
 ) -> dict[str, Any]:
     import mujoco
 
@@ -778,6 +784,8 @@ def build_deploy_yaml(
         "action_clip": float(action_clip),
         "grip": bool(grip),
         **({"global_err": str(global_err)} if global_err != "none" else {}),
+        **({"arm_pd_scale": float(arm_pd_scale)} if float(arm_pd_scale) != 1.0 else {}),
+        **({"waist_pd_scale": float(waist_pd_scale)} if float(waist_pd_scale) != 1.0 else {}),
         "standing_pelvis_z_m": float(spec.morphology.standing_pelvis_z_m),
         "arm_reach_m": float(spec.morphology.arm_reach_m),
         "inputs": input_shapes,
@@ -927,6 +935,8 @@ def export_checkpoint(
         grip=grip_on,
         global_err=global_err_mode,
         action_clip=action_clip,
+        arm_pd_scale=float(args.get("arm_pd_scale", 1.0)),
+        waist_pd_scale=float(args.get("waist_pd_scale", 1.0)),
     )
     yaml_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
 

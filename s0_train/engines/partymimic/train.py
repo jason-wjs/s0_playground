@@ -32,6 +32,8 @@ parser.add_argument("--init", type=str, default=None,
                          "optimizers, learning-rate control and reset statistics start fresh")
 parser.add_argument("--init_reset_wm", action="store_true",
                     help="with --init, load only policy and normalizers from last.pt or ckpt_*.pt")
+parser.add_argument("--init_wm_critic", action="store_true",
+                    help="with --init, load WM, critic, kp2q and input normalizers from last.pt while initializing a new policy (e.g. --ref_enc xattn)")
 parser.add_argument("--collect_graph", action=ON, default=True, help="capture collection as a CUDA graph")
 parser.add_argument("--aux_dr", action="store_true", help="randomize auxiliary neck motion independently of the policy")
 parser.add_argument("--iterations", type=int, default=12000)
@@ -68,6 +70,8 @@ parser.add_argument("--temporal_loc", action="store_true",
 parser.add_argument("--registered_origin_xy", action="store_true",
                     help="Temporal localization ablation with simulator-known initial XY registration. "
                          "Training only. Leaves the physical reset and deployed interface unchanged.")
+parser.add_argument("--loc_fake_drift_prob", type=float, default=0.0,
+                    help="With --temporal_loc, probability of slow 10-18mm fake-drift ramp episodes to teach stance drift rejection.")
 parser.add_argument("--align_reset_xy", action="store_true",
                     help="Start the pelvis at command XY on flat ground. Keep all non-XY reset perturbations "
                          "and subsequent disturbances. Used for matched localization ablations.")
@@ -106,6 +110,10 @@ parser.add_argument("--w_action_rate", type=float, default=-0.1,
                     help="action-rate smoothness penalty weight (<= 0; RewardCfg.w_action_rate default -0.1)")
 parser.add_argument("--dr_kp", type=str, default="", help="lo,hi: per-joint PD stiffness scale, once per env ('' = off)")
 parser.add_argument("--dr_kd", type=str, default="", help="lo,hi: per-joint PD damping scale (with --dr_kp; '' = as --dr_kp)")
+parser.add_argument("--arm_pd_scale", type=float, default=1.0,
+                    help="nominal software PD (kp, kd) multiplier on shoulder/elbow/wrist_roll actuators (1.0 = robot.yaml default)")
+parser.add_argument("--waist_pd_scale", type=float, default=1.0,
+                    help="nominal software PD (kp, kd) multiplier on waist_roll/waist_pitch actuators (1.0 = robot.yaml default)")
 parser.add_argument("--dr_solref", type=str, default="0.01,0.03", help="lo,hi: contact solref time constant of the robot geoms, once per env ('' = off)")
 parser.add_argument("--dr_dampratio", type=str, default="1,1", help="lo,hi: its damping ratio (with --dr_solref)")
 parser.add_argument("--dr_armature", type=str, default="0.8,1.2", help="lo,hi: per-joint rotor armature scale, once per env ('' = off)")
@@ -146,6 +154,8 @@ parser.add_argument("--synth_ratio", type=float, default=0.0,
                     help="explicit Stage-2 dual-pool reset share reserved for agent_synth clips (0 = off, e.g. 0.25)")
 parser.add_argument("--resume_mix", type=float, default=0.0,
                     help="fraction of synth resets mixed from uniform rb_crouch_hold_resume bins")
+parser.add_argument("--rd_mix", type=float, default=0.0,
+                    help="fraction of synth resets mixed from Route D WBP-matched (_rd_) bins with early-hold bias")
 # ---- adaptive clip allocation (off by default)
 parser.add_argument("--reset_alloc", type=str, default="none", choices=("none", "lp", "sgs"),
                     help="lp: a share --alloc_lambda of the reset distribution follows the cluster allocation of spot.Cover "
@@ -287,6 +297,11 @@ parser.add_argument("--root_fine_xyz", action="store_true", help="Include comman
 parser.add_argument("--root_window", action="store_true",
                     help="Use 1 s horizontal command displacement for the fine pelvis reward (50 Hz)")
 parser.add_argument("--root_xy_fine_std", type=float, default=0.05, help="Unanchored fine horizontal pelvis kernel std (m)")
+parser.add_argument("--w_root_yaw_fine", type=float, default=0.0, help="Unanchored fine world root yaw kernel weight")
+parser.add_argument("--root_yaw_fine_std", type=float, default=0.05, help="Unanchored fine world root yaw kernel std (rad)")
+parser.add_argument("--w_root_ori_fine", type=float, default=0.0, help="Fine 3D root orientation (roll+pitch+yaw) kernel weight")
+parser.add_argument("--root_ori_fine_std", type=float, default=0.08, help="Fine 3D root orientation kernel std (rad)")
+parser.add_argument("--w_stop_boost", type=float, default=0.0, help="Quiet-reference multiplier boost on fine world root/wrist kernels")
 parser.add_argument("--w_wrist_world", type=float, default=0.0, help="Unanchored world-frame wrist position kernel weight")
 parser.add_argument("--wrist_world_std", type=float, default=0.035, help="Unanchored world-frame wrist position kernel std (m)")
 parser.add_argument("--w_ankle", type=float, default=0.0, help="Stage-2 fine ankle position kernel weight")
@@ -297,7 +312,7 @@ parser.add_argument("--w_torso_ori", type=float, default=0.0, help="Stage-2 fine
 parser.add_argument("--torso_ori_std", type=float, default=0.20, help="Stage-2 torso orientation kernel std (rad)")
 parser.add_argument("--w_foot_slip", type=float, default=0.0, help="Stage-2 stance-foot anti-slip penalty weight")
 parser.add_argument("--w_stillness", type=float, default=0.0, help="Stage-2 tracking-gated stillness damping weight")
-parser.add_argument("--stillness_mode", choices=("legacy", "v2", "v3"), default="legacy")
+parser.add_argument("--stillness_mode", choices=("legacy", "v2", "v3", "v4"), default="legacy")
 parser.add_argument("--stillness_floor", type=float, default=0.20)
 parser.add_argument("--stillness_world_w", type=float, default=0.5)
 parser.add_argument("--stillness_gate_m", type=float, default=0.04, help="Stage-2 stillness damping gate std (m)")
@@ -323,14 +338,22 @@ if args.temporal_loc and (args.global_err != "anchor" or args.robot != "unitree_
     parser.error("--temporal_loc requires G1+, --global_err anchor, --no-pipeline and --sil 0")
 if args.registered_origin_xy and (not args.temporal_loc or args.align_reset_xy):
     parser.error("--registered_origin_xy requires --temporal_loc and excludes --align_reset_xy")
+if not (0.0 <= args.loc_fake_drift_prob <= 0.8):
+    parser.error("--loc_fake_drift_prob must be in [0, 0.8]")
+if args.loc_fake_drift_prob > 0.0 and not args.temporal_loc:
+    parser.error("--loc_fake_drift_prob requires --temporal_loc")
+if args.loc_fake_drift_prob > 0.0 and (args.loc_drop_prob + args.loc_fake_drift_prob >= 1.0):
+    parser.error("--loc_drop_prob + --loc_fake_drift_prob must be < 1.0")
+if args.init_wm_critic and (not args.init or args.init_reset_wm or args.anchor_only):
+    parser.error("--init_wm_critic requires --init without --init_reset_wm or --anchor_only")
 if args.align_reset_xy and (args.global_err != "anchor" or args.robot != "unitree_g1_plus"
                             or args.terrain or args.grip):
     parser.error("--align_reset_xy requires G1+ with --global_err anchor, no terrain or grip")
 if args.root_window and (args.w_root_xy_fine <= 0 or args.horizon >= 50 or args.buffer_steps < 50
                          or args.pipeline or args.sil != 0):
     parser.error("--root_window requires a positive fine kernel, horizon <50, buffer >=50, --no-pipeline and --sil 0")
-if args.resume_mix and args.grip and args.grip_seed > 0:
-    parser.error("--resume_mix requires --grip_seed 0 when --grip could overwrite sampled reset frames")
+if (args.resume_mix or args.rd_mix) and args.grip and args.grip_seed > 0:
+    parser.error("--resume_mix/--rd_mix requires --grip_seed 0 when --grip could overwrite sampled reset frames")
 if args.consistent_kp_edits and (args.global_err != "anchor" or args.sil != 0):
     parser.error("--consistent_kp_edits requires --global_err anchor --sil 0 (recorded actions are unedited)")
 if args.max_episode_steps < 1:
@@ -339,11 +362,11 @@ if args.global_err != "none" and args.interface != "sparse5":
     parser.error("--global_err anchor requires --interface sparse5")
 if not (0.0 <= args.loc_drop_prob <= 1.0):
     parser.error("--loc_drop_prob must be in [0, 1]")
-for name in ("root_pos_std", "root_xy_fine_std", "wrist_world_std", "stillness_gate_m", "stillness_root_gate_m"):
+for name in ("root_pos_std", "root_xy_fine_std", "root_yaw_fine_std", "root_ori_fine_std", "wrist_world_std", "stillness_gate_m", "stillness_root_gate_m", "arm_pd_scale", "waist_pd_scale"):
     value = getattr(args, name)
     if not math.isfinite(value) or value <= 0.0:
         parser.error(f"--{name} must be finite and positive")
-for name in ("w_root_xy_fine", "w_wrist_world", "loc_bias_xy", "loc_bias_z", "loc_bias_yaw"):
+for name in ("w_root_xy_fine", "w_root_yaw_fine", "w_root_ori_fine", "w_stop_boost", "w_wrist_world", "loc_bias_xy", "loc_bias_z", "loc_bias_yaw"):
     value = getattr(args, name)
     if not math.isfinite(value) or value < 0.0:
         parser.error(f"--{name} must be finite and nonnegative")
@@ -355,7 +378,7 @@ if not math.isfinite(args.torso_ori_std) or args.torso_ori_std <= 0.0:
     parser.error("--torso_ori_std must be finite and positive")
 if not math.isfinite(args.w_root_pos) or args.w_root_pos < 0.0:
     parser.error("--w_root_pos must be finite and nonnegative")
-if args.stillness_mode in ("v2", "v3"):
+if args.stillness_mode in ("v2", "v3", "v4"):
     if not 0 <= args.stillness_floor <= 1:
         parser.error("--stillness_floor must be in [0, 1]")
     if not math.isfinite(args.stillness_world_w) or args.stillness_world_w < 0:
@@ -439,7 +462,7 @@ if args.dr_torsion == "auto":
     args.dr_torsion = "0.002,0.02" if args.robot.startswith("rp1") else ""
 os.makedirs(args.log_dir, exist_ok=True)
 
-robot = get_robot(args.robot)
+robot = get_robot(args.robot, arm_pd_scale=args.arm_pd_scale, waist_pd_scale=args.waist_pd_scale)
 if args.wrist_payload is None:
     from s0_assets.registry import get_robot_spec
     args.wrist_payload = float(get_robot_spec(args.robot).morphology.wrist_payload_kg)
@@ -512,6 +535,9 @@ mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev),
                     w_rate_ref=-args.rate_ref, w_foot=args.foot_stance, contact_floor=args.contact_floor,
                     w_body_scale=args.w_body_scale, w_root_pos=args.w_root_pos, w_root_xy_scale=args.w_root_xy_scale,
                     root_fine_xyz=args.root_fine_xyz, w_root_xy_fine=args.w_root_xy_fine, root_xy_fine_std=args.root_xy_fine_std,
+                    w_root_yaw_fine=args.w_root_yaw_fine, root_yaw_fine_std=args.root_yaw_fine_std,
+                    w_root_ori_fine=args.w_root_ori_fine, root_ori_fine_std=args.root_ori_fine_std,
+                    w_stop_boost=args.w_stop_boost,
                     w_wrist_world=args.w_wrist_world, wrist_world_std=args.wrist_world_std,
                     stillness_root_gate_m=args.stillness_root_gate_m,
                     w_ankle=args.w_ankle, ankle_std=args.ankle_std,
@@ -780,6 +806,10 @@ if args.resume:
     for key in ("root_window", "temporal_loc", "align_reset_xy", "registered_origin_xy"):
         if ck["args"].get(key, False) != getattr(args, key):
             parser.error(f"--resume requires the original --{key} setting")
+    for key in ("arm_pd_scale", "waist_pd_scale"):
+        saved_scale = float(ck["args"].get(key, 1.0))
+        if not math.isclose(saved_scale, float(getattr(args, key)), rel_tol=1e-6, abs_tol=1e-6):
+            parser.error(f"--resume requires the original --{key} ({saved_scale}) setting")
     check_pruned(ck.get("args", {}), what=args.resume)
     wm.load_state_dict(ck["wm"]), pi.load_state_dict(ck.get("pi_live", ck["pi"])), critic.load_state_dict(ck["critic"])
     pi_l.load_state_dict(ck.get("pi_live", ck["pi"]))
@@ -811,6 +841,39 @@ elif args.init_reset_wm:
         ck = global_err_surgery(ck)
     networks.init_policy_only(ck, pi, pi_l, pi_avg)
     print(f"--init_reset_wm: policy and normalizers from {args.init}, fresh WM and critic", flush=True)
+    del ck
+elif args.init_wm_critic:
+    ck = torch.load(args.init, map_location=dev, weights_only=False)
+    assert "critic" in ck and "wm" in ck, f"--init_wm_critic {args.init}: need full last.pt with wm & critic"
+    check_pruned(ck.get("args", {}), what=args.init)
+    ck = dr_surgery(ck)
+    wm.load_state_dict(ck["wm"])
+    critic.load_state_dict(ck["critic"])
+    src_pi = ck.get("pi", ck.get("pi_live"))
+    dst_pi = pi.state_dict()
+    loaded = []
+    for k, v in src_pi.items():
+        if k.startswith(("kp2q.", "goal_norm.")) and k in dst_pi and dst_pi[k].shape == v.shape:
+            dst_pi[k] = v.to(dev)
+            loaded.append(k)
+    # Copy matching prefix of obs_norm and seed any new global_err entries with physical scales
+    if "obs_norm.mean" in src_pi:
+        D0 = src_pi["obs_norm.mean"].shape[0]
+        D1 = dst_pi["obs_norm.mean"].shape[0]
+        m = min(D0, D1)
+        dst_pi["obs_norm.mean"][:m] = src_pi["obs_norm.mean"][:m].to(dev)
+        dst_pi["obs_norm.var"][:m] = src_pi["obs_norm.var"][:m].to(dev)
+        dst_pi["obs_norm.count"].copy_(src_pi["obs_norm.count"].to(dev))
+        if D1 - D0 == 20 and args.global_err == "anchor":
+            dst_pi["obs_norm.mean"][D0:] = torch.tensor([0.0] * 18 + [0.5, 0.5], dtype=torch.float32, device=dev)
+            dst_pi["obs_norm.var"][D0:] = torch.tensor([0.05**2] * 3 + [0.50**2] * 3 + [0.05**2] * 12 + [0.50**2, 0.50**2], dtype=torch.float32, device=dev)
+        loaded.append("obs_norm")
+    pi.load_state_dict(dst_pi)
+    pi_l.load_state_dict(dst_pi)
+    if pi_avg is not None:
+        pi_avg.module.load_state_dict(dst_pi)
+        pi_avg.n_averaged.fill_(1)
+    print(f"--init_wm_critic: loaded wm, critic, and {len(loaded)} policy buffers from {args.init} (it {ck['iteration']})", flush=True)
     del ck
 elif args.init:
     ck = torch.load(args.init, map_location=dev, weights_only=False)
@@ -1450,7 +1513,7 @@ mdp.reward, mdp.termination, mdp.obs = torch.compile(mdp.reward), torch.compile(
 motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
                   max_episode_steps=args.max_episode_steps, div_k=args.div_k, div_tau=args.div_tau, synth_ratio=args.synth_ratio,
-                  aux_dr=args.aux_dr, resume_mix=args.resume_mix, align_reset_xy=args.align_reset_xy,
+                  aux_dr=args.aux_dr, resume_mix=args.resume_mix, rd_mix=args.rd_mix, align_reset_xy=args.align_reset_xy,
                   paired_div_p=paired_div_p)
 print(f"robot: {robot.name}, policy={J}, auxiliary={robot.auxiliary_joint_names}, aux_dr={env.aux_dr}", flush=True)
 env.set_act_lag(*ACT_LAG)
@@ -1497,7 +1560,7 @@ if args.reset_alloc != "none" or args.start_alloc != "none":
         ALLOC = Cover(motion, dev, motion.names, prior=args.motion_prior, m=args.cover_m, cap=args.cover_cap,
                       maint=args.cover_maint, decay=args.cover_decay, win=args.cover_win, start=args.cover_start,
                       use_prior=bool(args.cover_prior), seed=args.seed, n_clusters=args.cover_clusters,
-                      seg=args.alloc_seg, r_max=MAX_STEP_REWARD, floor_bins=env.div_p)
+                      seg=args.alloc_seg, r_max=mdp.max_step_reward(), floor_bins=env.div_p)
         top = ALLOC.prior.argsort(descending=True)[:5].tolist()
         ALLOC.use_target_for_starts = args.reset_alloc == "none"
         env.alloc, env.alloc_lambda = ALLOC, (args.alloc_lambda if args.reset_alloc in ("lp", "sgs") else 0.0)
@@ -1512,7 +1575,11 @@ localization = None
 if args.temporal_loc:
     from s0_train.engines.partymimic.localization import TemporalLocalization
 
-    localization = TemporalLocalization(robot, kin, args.loc_drop_prob, registered_origin_xy=args.registered_origin_xy)
+    localization = TemporalLocalization(
+        robot, kin, args.loc_drop_prob,
+        registered_origin_xy=args.registered_origin_xy,
+        fake_drift_prob=args.loc_fake_drift_prob,
+    )
     collect_loc = torch.compile(localization.step)
     sensor_state = torch.zeros(args.num_envs, localization.dim, device=dev)
     neck_idx = J + robot.auxiliary_joint_names.index("neck_yaw_joint")

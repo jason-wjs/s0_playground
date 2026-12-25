@@ -110,6 +110,11 @@ class RewardCfg:
     w_root_xy_fine: float = 0.0
     root_xy_fine_std: float = 0.05
     root_fine_xyz: bool = False
+    w_root_yaw_fine: float = 0.0
+    root_yaw_fine_std: float = 0.05
+    w_root_ori_fine: float = 0.0
+    root_ori_fine_std: float = 0.08
+    w_stop_boost: float = 0.0
     w_wrist_world: float = 0.0
     wrist_world_std: float = 0.035
     stillness_root_gate_m: float = 0.04
@@ -164,11 +169,11 @@ class MDP:
         dev = default_q.device
         J = default_q.shape[0]
         self.num_j = J
-        for name in ("root_pos_std", "root_xy_fine_std", "wrist_world_std", "stillness_gate_m", "stillness_root_gate_m"):
+        for name in ("root_pos_std", "root_xy_fine_std", "root_yaw_fine_std", "root_ori_fine_std", "wrist_world_std", "stillness_gate_m", "stillness_root_gate_m"):
             value = getattr(cfg, name)
             if not math.isfinite(value) or value <= 0.0:
                 raise ValueError(f"{name} must be finite and > 0, got {value}")
-        for name in ("w_root_xy_fine", "w_wrist_world"):
+        for name in ("w_root_xy_fine", "w_root_yaw_fine", "w_root_ori_fine", "w_stop_boost", "w_wrist_world"):
             value = getattr(cfg, name)
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"{name} must be finite and >= 0, got {value}")
@@ -181,7 +186,7 @@ class MDP:
         self._torso_idx: int | None = int(motion.kp[1]) if (motion.kp is not None and len(motion.kp) >= 2) else None
         if cfg.w_torso_ori > 0.0 and self._torso_idx is None:
             raise ValueError("w_torso_ori > 0 requires keypoint indices with a torso entry (e.g. sparse5 or obs_err='kp')")
-        if cfg.stillness_mode in ("v2", "v3") and cfg.w_stillness > 0:
+        if cfg.stillness_mode in ("v2", "v3", "v4") and cfg.w_stillness > 0:
             # Kinematics in older engines exposes joint order through the motion library.
             names = getattr(kin, "joint_names", None) or getattr(motion, "joint_names", None) or ()
             groups = (("hip", "knee", "ankle"), ("waist",), ("shoulder", "elbow", "wrist"))
@@ -398,10 +403,23 @@ class MDP:
             aligned_R = mm3(task_dR, task_R)
         H_ref_yaw = yaw_mat(rR).unsqueeze(-3) if kp_dp is not None else None
         H_rob_yaw = yaw_mat(R).unsqueeze(-3) if kp_dp is not None else None
-        if c.w_root_xy_fine > 0 or c.stillness_mode == "v3":
+        quiet_ref = None
+        if c.w_stillness > 0 or c.w_stop_boost > 0:
+            ref_speed = (m.root_v[f] ** 2).sum(-1) + 0.05 * (m.qd[f] ** 2).mean(-1)
+            if c.stillness_mode in ("v2", "v3", "v4") or c.w_stop_boost > 0:
+                ref_ee_sq = (
+                    mbv.index_select(-2, self._ee_t).square().sum(-1).max(-1).values
+                    if self._ee_t.numel() > 0
+                    else 0.0
+                )
+                quiet_ref = torch.exp(-(ref_speed / 0.05 + ref_ee_sq / 0.0025))
+            else:
+                quiet_ref = torch.exp(-ref_speed / 0.05)
+        stop_scale = (1.0 + c.w_stop_boost * quiet_ref) if c.w_stop_boost > 0 else 1.0
+        if c.w_root_xy_fine > 0 or c.stillness_mode in ("v3", "v4"):
             e_rp_xy_task = (rp[..., :2] - p[..., :2]).square().sum(-1) if m.dual_ref else e_rp_xy
             if c.w_root_xy_fine > 0:
-                # Keep the v3 horizontal stillness gate independent of the precision objective.
+                # Keep the v3/v4 horizontal stillness gate independent of the precision objective.
                 e_fine = e_rp_xy_task
                 if root_offset is not None:
                     # Only the fine XY kernel tracks displacement. The coarse
@@ -409,7 +427,14 @@ class MDP:
                     e_fine = (p[..., :2] - rp[..., :2] - root_offset).square().sum(-1)
                 if c.root_fine_xyz:
                     e_fine = e_fine + (rp[..., 2] - p[..., 2]).square()
-                r_track = r_track + c.w_root_xy_fine * torch.exp(-e_fine / c.root_xy_fine_std**2)
+                r_track = r_track + stop_scale * c.w_root_xy_fine * torch.exp(-e_fine / c.root_xy_fine_std**2)
+        if c.w_root_yaw_fine > 0:
+            e_yaw_fine = rot_angle_sq(yaw_mat(rR), yaw_mat(R))
+            r_track = r_track + stop_scale * c.w_root_yaw_fine * torch.exp(-e_yaw_fine / c.root_yaw_fine_std**2)
+        if c.w_root_ori_fine > 0:
+            e_ori_fine = rot_angle_sq(rR, R)
+            r_track = r_track + stop_scale * c.w_root_ori_fine * torch.exp(-e_ori_fine / c.root_ori_fine_std**2)
+        e_wr_world = None
         if c.w_wrist_world > 0:
             W = self._wrists_t
             w_ref_world = mbp.index_select(-2, W)
@@ -418,7 +443,7 @@ class MDP:
             if kp_dp is not None:
                 w_ref_world = w_ref_world + mv3(H_ref_yaw, kp_dp[..., :2, :])
             e_wr_world = (w_ref_world - bp.index_select(-2, W)).square().sum(-1).mean(-1)
-            r_track = r_track + c.w_wrist_world * torch.exp(-e_wr_world / c.wrist_world_std**2)
+            r_track = r_track + stop_scale * c.w_wrist_world * torch.exp(-e_wr_world / c.wrist_world_std**2)
         if c.w_wrist > 0 or c.w_wrist_ori > 0:
             W = self._wrists_t
             if c.wrist_frame == "pelvis":
@@ -483,25 +508,16 @@ class MDP:
             r = r - c.w_foot_slip * (c_ref_slip * slip_sq).mean(-1) * CONTROL_DT
         if c.w_stillness > 0:
             # Tracking-gated stillness damping (SparseToBody Sec. III-A)
-            ref_speed = (m.root_v[f] ** 2).sum(-1) + 0.05 * (m.qd[f] ** 2).mean(-1)
-            if c.stillness_mode in ("v2", "v3"):
-                # Include end-effector reference speed so active standing-base arm reaches are NOT misclassified as quiet.
-                ref_ee_sq = (
-                    mbv.index_select(-2, self._ee_t).square().sum(-1).max(-1).values
-                    if self._ee_t.numel() > 0
-                    else 0.0
-                )
-                quiet_ref = torch.exp(-(ref_speed / 0.05 + ref_ee_sq / 0.0025))
-            else:
-                quiet_ref = torch.exp(-ref_speed / 0.05)
             if self._ee_t.numel() > 0:
                 ee_err = ((ref_bp.index_select(-2, self._ee_t) - bp.index_select(-2, self._ee_t)) ** 2).sum(-1).mean(-1)
             else:
                 ee_err = e_pos
-            if c.stillness_mode in ("v2", "v3"):
+            if c.stillness_mode in ("v2", "v3", "v4"):
                 err_gate = torch.exp(-ee_err.detach() / (c.stillness_gate_m**2))
-                if c.stillness_mode == "v3":
+                if c.stillness_mode in ("v3", "v4"):
                     err_gate = err_gate * torch.exp(-e_rp_xy_task.detach() / (c.stillness_root_gate_m**2))
+                if c.stillness_mode == "v4" and e_wr_world is not None:
+                    err_gate = err_gate * torch.exp(-e_wr_world.detach() / (c.stillness_gate_m**2))
                 gate = quiet_ref * (c.stillness_floor + (1.0 - c.stillness_floor) * err_gate)
                 energy = qd.square() + (a - a_prev).square()
                 jitter = (energy.index_select(-1, self._still_idx) * self._still_weights).sum(-1)
@@ -511,7 +527,11 @@ class MDP:
                     ee_damp = torch.tanh(bv_ee_sq / 0.04)
                 else:
                     ee_damp = 0.0
-                r = r - c.stillness_world_w * (quiet_ref * pelvis_damp + gate * ee_damp) * CONTROL_DT
+                if c.stillness_mode == "v4":
+                    # Gate pelvis damping by arrival error too so post-turn residuals can close.
+                    r = r - c.stillness_world_w * gate * (pelvis_damp + ee_damp) * CONTROL_DT
+                else:
+                    r = r - c.stillness_world_w * (quiet_ref * pelvis_damp + gate * ee_damp) * CONTROL_DT
             else:
                 gate = quiet_ref * torch.exp(-ee_err / (c.stillness_gate_m**2))
                 jitter = (qd**2).mean(-1) + r_rate / max(self.num_j, 1)
@@ -557,9 +577,13 @@ class MDP:
         if c.w_wrist_ori > 0:
             total += c.w_wrist_ori
         if c.w_root_xy_fine > 0:
-            total += c.w_root_xy_fine
+            total += (1.0 + c.w_stop_boost) * c.w_root_xy_fine
+        if c.w_root_yaw_fine > 0:
+            total += (1.0 + c.w_stop_boost) * c.w_root_yaw_fine
+        if c.w_root_ori_fine > 0:
+            total += (1.0 + c.w_stop_boost) * c.w_root_ori_fine
         if c.w_wrist_world > 0:
-            total += c.w_wrist_world
+            total += (1.0 + c.w_stop_boost) * c.w_wrist_world
         if c.w_torso_ori > 0 and self._torso_idx is not None:
             total += c.w_torso_ori
         if self.feet:

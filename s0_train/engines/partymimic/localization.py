@@ -19,10 +19,19 @@ from .rotations import mv3
 
 
 class TemporalLocalization:
-    def __init__(self, robot, kin, drop_prob, *, registered_origin_xy=False):
+    def __init__(self, robot, kin, drop_prob, *, registered_origin_xy=False, fake_drift_prob=0.0):
         self.kin = kin
-        self.drop_prob = drop_prob
+        self.drop_prob = float(drop_prob)
         self.registered_origin_xy = registered_origin_xy
+        self.fake_drift_prob = float(fake_drift_prob)
+        if not (0.0 <= self.drop_prob <= 1.0):
+            raise ValueError(f"drop_prob must be in [0, 1], got {drop_prob}")
+        if not (0.0 <= self.fake_drift_prob <= 1.0):
+            raise ValueError(f"fake_drift_prob must be in [0, 1], got {fake_drift_prob}")
+        if self.fake_drift_prob > 0.0 and (self.drop_prob + self.fake_drift_prob >= 1.0):
+            raise ValueError(
+                f"drop_prob ({self.drop_prob}) + fake_drift_prob ({self.fake_drift_prob}) must be < 1.0"
+            )
         feet = ("left_ankle_roll_link", "right_ankle_roll_link")
         self.feet = [robot.tracked_bodies.index(b) for b in feet]
         m = mujoco.MjModel.from_xml_path(robot.mjcf_path)
@@ -33,15 +42,17 @@ class TemporalLocalization:
         # OU, packet FIFO, leg position, fused XY, neck yaw, foot up, contact points.
         self.widths = (9, 1, 1, 3, 2, 2, 4, 16, 3, 2, 1, 6, self.soles.numel())
         self.dim = sum(self.widths)
-        # Nominal, stress, blackout, relocalization, oracle, unavailable.
+        # Nominal, stress, blackout, relocalization, oracle, unavailable, slow_fake_drift.
         constants = []
-        for k in range(6):
+        for k in range(7):
             stress = k == 1
+            fake_drift = k == 6
             decay = math.exp(-.02 / (12 if stress else 15))
             scale = math.sqrt(1 - decay**2)
-            sigma = [.006, .006, .0035] if stress else [.0035, .0035, .0018]
+            sigma = [.006, .006, .0035] if stress else ([.002, .002, .001] if fake_drift else [.0035, .0035, .0018])
             sigma.append(math.radians(.12))
-            constants.append([decay, *(v * scale for v in sigma), .015 if stress else .007,
+            bias_xy = .016 if fake_drift else (.015 if stress else .007)
+            constants.append([decay, *(v * scale for v in sigma), bias_xy,
                               math.radians(1 if stress else .5), math.radians(.30 if stress else .15)])
         self.params = torch.tensor(constants, dtype=torch.float32, device=kin.device)
 
@@ -70,10 +81,12 @@ class TemporalLocalization:
         (obs, tick, profile, bias, origin, ref, ou, fifo, leg, fused, yaw_neck, up, contact) = state.split(self.widths, -1)
         first = tick == 0
         if reset is not None:
-            # With 10% complete outage, use 50% nominal and 10% of each other profile.
+            # With 10% complete outage, optionally carve out fake_drift_prob for slow 10-18mm fake-drift ramp episodes.
             u = torch.rand_like(p) if uniform is None else uniform
-            bucket = (u[:, :1] * 9 / max(1. - self.drop_prob, 1e-6)).floor()
-            k = torch.where(u[:, :1] >= 1. - self.drop_prob, 5., (bucket - 4).clamp(0, 4))
+            avail = max(1. - self.drop_prob, 1e-6)
+            fd_cut = max(avail - self.fake_drift_prob, 1e-6)
+            bucket = (u[:, :1] * 9 / fd_cut).floor()
+            k = torch.where(u[:, :1] >= avail, 5., torch.where(u[:, :1] >= fd_cut, 6., (bucket - 4).clamp(0, 4)))
             profile = torch.where(first, k, profile)
             angle = u[:, 1:2] * (2 * math.pi)
             direction = torch.cat((angle.cos(), angle.sin(), torch.where(u[:, 2:3] < .5, -1., 1.)), -1)
@@ -91,7 +104,7 @@ class TemporalLocalization:
         dleg = torch.where(first, 0., leg1 - leg)
         noise = torch.randn_like(ou) if normal is None else normal
         ou = params[:, :1] * ou + params[:, 1:5] * noise
-        ramp = (tick / 50).clamp_max(1)
+        ramp = torch.where(profile == 6, (tick / 100).clamp_max(1), (tick / 50).clamp_max(1))
         jump = (profile == 3) & (tick >= 120)
         xy = p[:, :2] - origin
         z = p[:, 2:3]

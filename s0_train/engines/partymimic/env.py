@@ -123,6 +123,30 @@ def _resume_bins(motion: MotionLib, synth_bins: torch.Tensor | None) -> torch.Te
     return bins.float() / count
 
 
+def _route_d_bins(motion: MotionLib, synth_bins: torch.Tensor | None) -> torch.Tensor:
+    """Route D WBP-matched bin distribution with early-phase bias on long crouch-hold-rise clips."""
+    if synth_bins is None:
+        raise ValueError("rd_mix requires synth_ratio and both reset pools")
+    is_rd = torch.tensor(["_rd_" in name for name in motion.names], device=synth_bins.device, dtype=torch.bool)
+    is_long = torch.tensor([name.endswith("_long_crouch_rise") for name in motion.names],
+                           device=synth_bins.device, dtype=torch.bool)
+    valid = is_rd[motion.bin_clip] & synth_bins & (motion.clip_len[motion.bin_clip] >= 2)
+    count = int(valid.sum().item())
+    if count == 0:
+        raise ValueError("No valid Route D (_rd_) training bins")
+    # Per-clip normalized weights so shorter turn/trim clips aren't drowned out by 20s hold clips,
+    # and bias long_crouch_rise resets toward the first 60% of the clip so episodes traverse the full hold->rise.
+    clip_id = motion.bin_clip
+    rel_pos = (motion.bin_start - motion.clip_start[clip_id]).float() / motion.clip_len[clip_id].clamp(min=1).float()
+    w = torch.where(valid, 1.0, 0.0)
+    w = torch.where(is_long[clip_id] & valid & (rel_pos <= 0.60), w * 3.0, w)
+    # Normalize inversely by per-clip total bin weight so each rd_* clip gets balanced reset share
+    clip_w = torch.zeros(len(motion.names), device=synth_bins.device).index_add_(0, clip_id, w)
+    w = torch.where(valid, w / clip_w[clip_id].clamp(min=1e-8), 0.0)
+    print(f"rd_mix: {count} bins across {int(is_rd.sum().item())} Route D clips", flush=True)
+    return w / w.sum()
+
+
 class TrackingSim:
     """Batched motion-tracking simulator for the robot of ``robot``."""
 
@@ -130,7 +154,7 @@ class TrackingSim:
                  device: str, gamma: float = 0.99, eval_mode: bool = False, max_episode_steps: int = 500,
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, div_k: int = 0,
                  div_tau: float = 0.5, synth_ratio: float = 0.0, aux_dr: bool = False,
-                 resume_mix: float = 0.0, align_reset_xy: bool = False,
+                 resume_mix: float = 0.0, rd_mix: float = 0.0, align_reset_xy: bool = False,
                  paired_div_p: torch.Tensor | None = None):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
@@ -210,7 +234,8 @@ class TrackingSim:
         self.start_bin = torch.zeros(self.N, dtype=torch.long, device=dev)
         self.ep_disc_ret = torch.zeros(self.N, device=dev)
         self.ep_ret = torch.zeros(self.N, device=dev)
-        self.G_max = MAX_STEP_REWARD / (1 - gamma)
+        self.max_step_reward = float(mdp.max_step_reward()) if hasattr(mdp, "max_step_reward") else float(MAX_STEP_REWARD)
+        self.G_max = self.max_step_reward / (1 - gamma)
         self.bin_G = torch.full((motion.num_bins,), 0.0, device=dev)
         self.bin_w_avg = torch.full((motion.num_bins,), 1.0 / motion.num_bins, device=dev)
         # InstantTrack: share of resets sent one bin before recent failure points (per-bin termination rate)
@@ -260,9 +285,14 @@ class TrackingSim:
                 self._nonsynth_uniform = non_bins.float() / non_bins.float().sum()
         if not 0 <= resume_mix <= 1:
             raise ValueError("resume_mix must be in [0, 1]")
+        if not 0 <= rd_mix <= 1 or resume_mix + rd_mix > 1.0 + 1e-8:
+            raise ValueError("rd_mix must be in [0, 1] with resume_mix + rd_mix <= 1")
         self.resume_mix = resume_mix
+        self.rd_mix = rd_mix
         if resume_mix:
             self._resume_p = _resume_bins(motion, self._synth_bin_mask)
+        if rd_mix:
+            self._rd_p = _route_d_bins(motion, self._synth_bin_mask)
         self.done_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
         self.failed_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
         self.loc_pert = torch.zeros(self.N, 6, device=dev)
@@ -319,8 +349,14 @@ class TrackingSim:
             p_syn = torch.where(self._synth_bin_mask, probs, torch.zeros_like(probs))
             p_syn_sum = p_syn.sum()
             p_syn = torch.where(p_syn_sum > 0, p_syn / p_syn_sum.clamp(min=1e-12), self._synth_bin_p)
-            if self.resume_mix:
-                p_syn = (1.0 - self.resume_mix) * p_syn + self.resume_mix * self._resume_p
+            if self.resume_mix or self.rd_mix:
+                rem = max(0.0, 1.0 - self.resume_mix - self.rd_mix)
+                p_mix = rem * p_syn
+                if self.resume_mix:
+                    p_mix = p_mix + self.resume_mix * self._resume_p
+                if self.rd_mix:
+                    p_mix = p_mix + self.rd_mix * self._rd_p
+                p_syn = p_mix
             probs = (1.0 - self.synth_ratio) * p_base + self.synth_ratio * p_syn
         if self.alloc is not None:
             self.alloc.record_mixed(probs)
@@ -531,7 +567,7 @@ class TrackingSim:
             self.bin_fail.copy_(_bin_ema_w(bf, fb, term.float(), dw, 0.9))
         out["n_done"] = dw.sum()
         out["ep_len_sum"] = (T * dw).sum()
-        out["ep_ret_norm_sum"] = (self.ep_ret / (T * MAX_STEP_REWARD) * dw).sum()
+        out["ep_ret_norm_sum"] = (self.ep_ret / (T * self.max_step_reward) * dw).sum()
         self.reset_masked(done)
         return out
 
@@ -705,6 +741,6 @@ class TrackingSim:
                 self.bin_fail.copy_(_bin_ema(self.bin_fail, fb, term[ids].float(), 0.9))
         if len(ids) > 0:
             out["ep_len"] = T
-            out["ep_ret_norm"] = self.ep_ret[ids] / (T * MAX_STEP_REWARD)
+            out["ep_ret_norm"] = self.ep_ret[ids] / (T * self.max_step_reward)
             self.reset(ids)
         return out

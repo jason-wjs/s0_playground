@@ -13,7 +13,7 @@ from typing import Callable
 import numpy as np
 from mjlab.entity import EntityCfg
 
-from s0_assets.registry import get_robot_spec
+from s0_assets.registry import get_robot_spec, scale_upper_body_pd
 
 from .dr import DomainRandCfg
 from .sensing import SensingCfg
@@ -95,9 +95,13 @@ def _load_s0_motion(path: str) -> MotionArrays:
     return p, quat, j, 30.0
 
 
-def get_robot(name: str) -> RobotSpec:
+def get_robot(name: str, *, arm_pd_scale: float = 1.0, waist_pd_scale: float = 1.0) -> RobotSpec:
     """Resolve any robot from ``s0_assets`` into a PartyMimic ``RobotSpec``."""
-    s0 = get_robot_spec(name)
+    s0 = scale_upper_body_pd(
+        get_robot_spec(name),
+        arm_pd_scale=arm_pd_scale,
+        waist_pd_scale=waist_pd_scale,
+    )
     return RobotSpec(
         name=s0.name,
         mjcf_path=str(s0.mjcf_path),

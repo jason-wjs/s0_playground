@@ -40,6 +40,7 @@ import dataclasses
 import re
 
 import numpy as np
+import math
 import torch
 
 import s0_train.engines.partymimic.networks as networks
@@ -80,13 +81,38 @@ def transfer_dr(target: RobotSpec, source: RobotSpec, parts: str = "all") -> Rob
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.manual_seed(args.seed)
 dev = "cuda:0"
-robot = get_robot(args.robot)
+_args_json = os.path.join(os.path.dirname(args.ckpt) if args.ckpt else args.run_dir, "args.json")
+_file_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
+_ckpt_args: dict = {}
+if args.ckpt and os.path.exists(args.ckpt):
+    _ck_meta = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+    _ckpt_args = dict(_ck_meta.get("args", {}))
+    del _ck_meta
+elif args.run_dir:
+    _first_ckpts = sorted(glob.glob(os.path.join(args.run_dir, "ckpt_*.pt")))
+    if _first_ckpts:
+        _ck_meta = torch.load(_first_ckpts[0], map_location="cpu", weights_only=False)
+        _ckpt_args = dict(_ck_meta.get("args", {}))
+        del _ck_meta
+# Checkpoint args take precedence over potentially stale args.json; reject explicit PD scale conflicts.
+for _k in ("arm_pd_scale", "waist_pd_scale"):
+    if _k in _ckpt_args and _k in _file_args:
+        if not math.isclose(float(_ckpt_args[_k]), float(_file_args[_k]), rel_tol=1e-6, abs_tol=1e-6):
+            raise ValueError(
+                f"Conflicting {_k} between checkpoint ({_ckpt_args[_k]}) and {_args_json} ({_file_args[_k]})"
+            )
+_run_args = {**_file_args, **_ckpt_args}
+_eval_arm_pd_scale = float(_run_args.get("arm_pd_scale", 1.0))
+_eval_waist_pd_scale = float(_run_args.get("waist_pd_scale", 1.0))
+robot = get_robot(
+    args.robot,
+    arm_pd_scale=_eval_arm_pd_scale,
+    waist_pd_scale=_eval_waist_pd_scale,
+)
 if args.dr_from:
     robot = transfer_dr(robot, robot if args.dr_from == "self" else get_robot(args.dr_from), args.dr_parts)
     print("pd_gain_scale on this robot:", robot.dr.pd_gain_scale)
 kin = Kinematics(robot, dev)
-_args_json = os.path.join(os.path.dirname(args.ckpt) if args.ckpt else args.run_dir, "args.json")
-_run_args = json.load(open(_args_json)) if os.path.exists(_args_json) else {}
 motion = MotionLib.from_dir(
     args.motion_dir or robot.motion_dir,
     robot,
@@ -127,6 +153,10 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     ckpt_robot = a_.get("robot") or ck.get("robot")
     if ckpt_robot and get_robot(str(ckpt_robot)).name != robot.name:
         raise ValueError(f"Checkpoint robot {ckpt_robot!r} does not match --robot {robot.name!r}")
+    for _k, _exp in (("arm_pd_scale", _eval_arm_pd_scale), ("waist_pd_scale", _eval_waist_pd_scale)):
+        _got = float(a_.get(_k, 1.0))
+        if not math.isclose(_got, _exp, rel_tol=1e-6, abs_tol=1e-6):
+            raise ValueError(f"Checkpoint {_k}={_got} does not match evaluator robot {_k}={_exp}")
     K, Hh = a_["goal_frames"], a_["hist"]
     assert a_.get("interface", "joint") == motion.interface, "checkpoint and the run's args.json differ in --interface"
     networks.AMP_DTYPE = torch.bfloat16 if a_.get("amp", "none") == "bf16" else None
