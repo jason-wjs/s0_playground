@@ -95,12 +95,14 @@ def _load_s0_motion(path: str) -> MotionArrays:
     return p, quat, j, 30.0
 
 
-def get_robot(name: str, *, arm_pd_scale: float = 1.0, waist_pd_scale: float = 1.0) -> RobotSpec:
+def get_robot(name: str, *, arm_pd_scale: float = 1.0, waist_pd_scale: float = 1.0,
+              distal_wrist_pd_scale: float = 1.0) -> RobotSpec:
     """Resolve any robot from ``s0_assets`` into a PartyMimic ``RobotSpec``."""
     s0 = scale_upper_body_pd(
         get_robot_spec(name),
         arm_pd_scale=arm_pd_scale,
         waist_pd_scale=waist_pd_scale,
+        distal_wrist_pd_scale=distal_wrist_pd_scale,
     )
     return RobotSpec(
         name=s0.name,

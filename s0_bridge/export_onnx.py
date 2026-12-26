@@ -670,6 +670,7 @@ def load_checkpoint(
         get_robot_spec(str(robot_name)),
         arm_pd_scale=float(args.get("arm_pd_scale", 1.0)),
         waist_pd_scale=float(args.get("waist_pd_scale", 1.0)),
+        distal_wrist_pd_scale=float(args.get("distal_wrist_pd_scale", 1.0)),
     )
     interface = str(interface_override or args.get("interface", "sparse5")).lower()
     if interface not in ("sparse5", "joint"):
@@ -748,6 +749,7 @@ def build_deploy_yaml(
     action_clip: float = 10.0,
     arm_pd_scale: float = 1.0,
     waist_pd_scale: float = 1.0,
+    distal_wrist_pd_scale: float = 1.0,
 ) -> dict[str, Any]:
     import mujoco
 
@@ -786,6 +788,7 @@ def build_deploy_yaml(
         **({"global_err": str(global_err)} if global_err != "none" else {}),
         **({"arm_pd_scale": float(arm_pd_scale)} if float(arm_pd_scale) != 1.0 else {}),
         **({"waist_pd_scale": float(waist_pd_scale)} if float(waist_pd_scale) != 1.0 else {}),
+        **({"distal_wrist_pd_scale": float(distal_wrist_pd_scale)} if float(distal_wrist_pd_scale) != 1.0 else {}),
         "standing_pelvis_z_m": float(spec.morphology.standing_pelvis_z_m),
         "arm_reach_m": float(spec.morphology.arm_reach_m),
         "inputs": input_shapes,
@@ -937,6 +940,7 @@ def export_checkpoint(
         action_clip=action_clip,
         arm_pd_scale=float(args.get("arm_pd_scale", 1.0)),
         waist_pd_scale=float(args.get("waist_pd_scale", 1.0)),
+        distal_wrist_pd_scale=float(args.get("distal_wrist_pd_scale", 1.0)),
     )
     yaml_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
 

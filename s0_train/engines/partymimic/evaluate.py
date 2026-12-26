@@ -95,7 +95,7 @@ elif args.run_dir:
         _ckpt_args = dict(_ck_meta.get("args", {}))
         del _ck_meta
 # Checkpoint args take precedence over potentially stale args.json; reject explicit PD scale conflicts.
-for _k in ("arm_pd_scale", "waist_pd_scale"):
+for _k in ("arm_pd_scale", "waist_pd_scale", "distal_wrist_pd_scale"):
     if _k in _ckpt_args and _k in _file_args:
         if not math.isclose(float(_ckpt_args[_k]), float(_file_args[_k]), rel_tol=1e-6, abs_tol=1e-6):
             raise ValueError(
@@ -104,10 +104,12 @@ for _k in ("arm_pd_scale", "waist_pd_scale"):
 _run_args = {**_file_args, **_ckpt_args}
 _eval_arm_pd_scale = float(_run_args.get("arm_pd_scale", 1.0))
 _eval_waist_pd_scale = float(_run_args.get("waist_pd_scale", 1.0))
+_eval_distal_wrist_pd_scale = float(_run_args.get("distal_wrist_pd_scale", 1.0))
 robot = get_robot(
     args.robot,
     arm_pd_scale=_eval_arm_pd_scale,
     waist_pd_scale=_eval_waist_pd_scale,
+    distal_wrist_pd_scale=_eval_distal_wrist_pd_scale,
 )
 if args.dr_from:
     robot = transfer_dr(robot, robot if args.dr_from == "self" else get_robot(args.dr_from), args.dr_parts)
@@ -153,7 +155,8 @@ def evaluate(env: TrackingSim, ck: dict, record: str | None = None) -> dict:
     ckpt_robot = a_.get("robot") or ck.get("robot")
     if ckpt_robot and get_robot(str(ckpt_robot)).name != robot.name:
         raise ValueError(f"Checkpoint robot {ckpt_robot!r} does not match --robot {robot.name!r}")
-    for _k, _exp in (("arm_pd_scale", _eval_arm_pd_scale), ("waist_pd_scale", _eval_waist_pd_scale)):
+    for _k, _exp in (("arm_pd_scale", _eval_arm_pd_scale), ("waist_pd_scale", _eval_waist_pd_scale),
+                     ("distal_wrist_pd_scale", _eval_distal_wrist_pd_scale)):
         _got = float(a_.get(_k, 1.0))
         if not math.isclose(_got, _exp, rel_tol=1e-6, abs_tol=1e-6):
             raise ValueError(f"Checkpoint {_k}={_got} does not match evaluator robot {_k}={_exp}")

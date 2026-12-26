@@ -116,6 +116,8 @@ parser.add_argument("--arm_pd_scale", type=float, default=1.0,
                     help="nominal software PD (kp, kd) multiplier on shoulder/elbow/wrist_roll actuators (1.0 = robot.yaml default)")
 parser.add_argument("--waist_pd_scale", type=float, default=1.0,
                     help="nominal software PD (kp, kd) multiplier on waist_roll/waist_pitch actuators (1.0 = robot.yaml default)")
+parser.add_argument("--distal_wrist_pd_scale", type=float, default=1.0,
+                    help="nominal software PD (kp, kd) multiplier on wrist pitch/yaw only (1.0 = robot.yaml default)")
 parser.add_argument("--dr_solref", type=str, default="0.01,0.03", help="lo,hi: contact solref time constant of the robot geoms, once per env ('' = off)")
 parser.add_argument("--dr_dampratio", type=str, default="1,1", help="lo,hi: its damping ratio (with --dr_solref)")
 parser.add_argument("--dr_armature", type=str, default="0.8,1.2", help="lo,hi: per-joint rotor armature scale, once per env ('' = off)")
@@ -390,7 +392,8 @@ if args.global_err != "none" and args.interface != "sparse5":
     parser.error("--global_err anchor requires --interface sparse5")
 if not (0.0 <= args.loc_drop_prob <= 1.0):
     parser.error("--loc_drop_prob must be in [0, 1]")
-for name in ("root_pos_std", "root_xy_fine_std", "root_yaw_fine_std", "root_ori_fine_std", "wrist_world_std", "stillness_gate_m", "stillness_root_gate_m", "arm_pd_scale", "waist_pd_scale"):
+for name in ("root_pos_std", "root_xy_fine_std", "root_yaw_fine_std", "root_ori_fine_std", "wrist_world_std",
+             "stillness_gate_m", "stillness_root_gate_m", "arm_pd_scale", "waist_pd_scale", "distal_wrist_pd_scale"):
     value = getattr(args, name)
     if not math.isfinite(value) or value <= 0.0:
         parser.error(f"--{name} must be finite and positive")
@@ -507,7 +510,8 @@ if args.dr_torsion == "auto":
     args.dr_torsion = "0.002,0.02" if args.robot.startswith("rp1") else ""
 os.makedirs(args.log_dir, exist_ok=True)
 
-robot = get_robot(args.robot, arm_pd_scale=args.arm_pd_scale, waist_pd_scale=args.waist_pd_scale)
+robot = get_robot(args.robot, arm_pd_scale=args.arm_pd_scale, waist_pd_scale=args.waist_pd_scale,
+                  distal_wrist_pd_scale=args.distal_wrist_pd_scale)
 if args.wrist_payload is None:
     from s0_assets.registry import get_robot_spec
     args.wrist_payload = float(get_robot_spec(args.robot).morphology.wrist_payload_kg)
@@ -898,7 +902,7 @@ if args.resume:
     for key in ("root_window", "temporal_loc", "align_reset_xy", "registered_origin_xy", "stance_zero_vxy"):
         if ck["args"].get(key, False) != getattr(args, key):
             parser.error(f"--resume requires the original --{key} setting")
-    for key in ("arm_pd_scale", "waist_pd_scale"):
+    for key in ("arm_pd_scale", "waist_pd_scale", "distal_wrist_pd_scale"):
         saved_scale = float(ck["args"].get(key, 1.0))
         if not math.isclose(saved_scale, float(getattr(args, key)), rel_tol=1e-6, abs_tol=1e-6):
             parser.error(f"--resume requires the original --{key} ({saved_scale}) setting")

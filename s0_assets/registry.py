@@ -299,6 +299,7 @@ def get_robot_spec(name: str) -> S0RobotSpec:
 
 _ARM_COMPLIANCE_RE = re.compile(r".*_(shoulder_pitch|shoulder_roll|shoulder_yaw|elbow|wrist_roll)_joint$")
 _WAIST_COMPLIANCE_RE = re.compile(r"^waist_(roll|pitch)_joint$")
+_DISTAL_WRIST_RE = re.compile(r"(left|right)_wrist_(pitch|yaw)_joint$")
 
 
 def scale_upper_body_pd(
@@ -306,42 +307,52 @@ def scale_upper_body_pd(
     *,
     arm_pd_scale: float = 1.0,
     waist_pd_scale: float = 1.0,
+    distal_wrist_pd_scale: float = 1.0,
 ) -> S0RobotSpec:
-    """Return a copy of ``spec`` with scaled software PD (kp, kd) on arm and/or waist_roll/pitch actuators.
+    """Scale software PD (kp, kd) for arms, waist roll/pitch and distal wrists independently.
 
-    Keeps ``action_scale``, ``effort_limit``, ``velocity_limit``, ``armature``, ``frictionloss``,
-    legs, ``waist_yaw``, ``wrist_pitch/yaw``, and auxiliary/neck joints completely unchanged so
-    policies fine-tuned from standard checkpoints share the exact same action space and physical limits.
+    Wrist roll belongs to the arm group. Only pitch and yaw use the distal
+    multiplier. Preserve actuator ordering, action space and physical limits.
     """
     arm_s = float(arm_pd_scale)
     waist_s = float(waist_pd_scale)
+    wrist_s = float(distal_wrist_pd_scale)
     if not (math.isfinite(arm_s) and arm_s > 0.0):
         raise ValueError(f"arm_pd_scale must be finite and positive, got {arm_pd_scale}")
     if not (math.isfinite(waist_s) and waist_s > 0.0):
         raise ValueError(f"waist_pd_scale must be finite and positive, got {waist_pd_scale}")
-    if arm_s == 1.0 and waist_s == 1.0:
+    if not (math.isfinite(wrist_s) and wrist_s > 0.0):
+        raise ValueError(f"distal_wrist_pd_scale must be finite and positive, got {distal_wrist_pd_scale}")
+    if arm_s == 1.0 and waist_s == 1.0 and wrist_s == 1.0:
         return spec
 
     scaled: list[ActuatorGroup] = []
     match_counts: dict[str, int] = {j: 0 for j in spec.all_joint_names}
     arm_scaled = 0
     waist_scaled = 0
+    wrist_scaled = 0
     for grp in spec.actuators:
         matched = [j for j in spec.all_joint_names if re.fullmatch(grp.pattern, j)]
         for j in matched:
             match_counts[j] += 1
         arm_hits = [j for j in matched if _ARM_COMPLIANCE_RE.fullmatch(j)]
         waist_hits = [j for j in matched if _WAIST_COMPLIANCE_RE.fullmatch(j)]
+        wrist_hits = [j for j in matched if _DISTAL_WRIST_RE.fullmatch(j)] if wrist_s != 1.0 else []
         if arm_hits and (len(arm_hits) != len(matched)):
             raise ValueError(f"Actuator group {grp.pattern!r} mixes arm-compliance and other joints: {matched}")
         if waist_hits and (len(waist_hits) != len(matched)):
             raise ValueError(f"Actuator group {grp.pattern!r} mixes waist-compliance and other joints: {matched}")
+        if wrist_hits and len(wrist_hits) != len(matched):
+            raise ValueError(f"Actuator group {grp.pattern!r} mixes distal wrists and other joints: {matched}")
         if arm_hits:
             arm_scaled += len(arm_hits)
             scaled.append(replace(grp, stiffness=grp.stiffness * arm_s, damping=grp.damping * arm_s))
         elif waist_hits:
             waist_scaled += len(waist_hits)
             scaled.append(replace(grp, stiffness=grp.stiffness * waist_s, damping=grp.damping * waist_s))
+        elif wrist_hits:
+            wrist_scaled += len(wrist_hits)
+            scaled.append(replace(grp, stiffness=grp.stiffness * wrist_s, damping=grp.damping * wrist_s))
         else:
             scaled.append(grp)
     bad_cov = {j: c for j, c in match_counts.items() if c != 1}
@@ -351,4 +362,6 @@ def scale_upper_body_pd(
         raise ValueError(f"[{spec.name}] arm_pd_scale={arm_s} matched 0 arm-compliance joints")
     if waist_s != 1.0 and waist_scaled == 0:
         raise ValueError(f"[{spec.name}] waist_pd_scale={waist_s} matched 0 waist-compliance joints")
+    if wrist_s != 1.0 and wrist_scaled != 4:
+        raise ValueError(f"[{spec.name}] distal_wrist_pd_scale requires pitch and yaw on both wrists")
     return replace(spec, actuators=tuple(scaled))
