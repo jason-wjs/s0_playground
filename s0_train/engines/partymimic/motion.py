@@ -1902,6 +1902,19 @@ class MotionLib:
         fut = f.long().unsqueeze(-1) + torch.arange(1, K + 1, device=f.device, dtype=torch.long)
         return torch.minimum(fut, end.unsqueeze(-1))
 
+    def joint_aux_loss(self, f: torch.Tensor, K: int, predicted: torch.Tensor, q0: torch.Tensor) -> torch.Tensor:
+        """Supervise the auxiliary decoder only on windows consistent with the announced plan."""
+        target = (self.q[self.future_frames(f, K)] - q0).flatten(1)
+        error = (predicted - target).square()
+        if self._cancel_table is None:
+            return error.mean()
+        clip = self.clip_id[f.long()].long()
+        local = f.long() - self.clip_start[clip]
+        cut, resume, _ = self._cancel_table[clip].unbind(-1)
+        # A window ending exactly on either boundary still matches task_lookup.
+        hidden = ((local < cut) & (local + K > cut)) | ((local < resume) & (local + K > resume))
+        return error.mean(-1).masked_fill(hidden, 0.).sum() / (~hidden).sum().clamp_min(1)
+
     def enable_cancel_preview(self, path, manifest, K: int) -> str:
         """Use only announced commands in policy goals. Leave the executed task and reward unchanged."""
         if not self.dual_ref or self.interface != "sparse5" or K != 10 or self._cancel_table is not None:

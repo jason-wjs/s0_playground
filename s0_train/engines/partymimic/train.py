@@ -328,6 +328,8 @@ parser.add_argument("--stillness_world_w", type=float, default=0.5)
 parser.add_argument("--stillness_gate_m", type=float, default=0.04, help="Stage-2 stillness damping gate std (m)")
 parser.add_argument("--stillness_root_gate_m", type=float, default=0.04, help="v3 pelvis XY arrival gate std (m)")
 parser.add_argument("--cancel_preview", help="Counterfactual pre-interrupt plans for Route D training clips")
+parser.add_argument("--cancel_onset_reset", action="store_true",
+                    help="draw half of each hidden V5 clip's Route D resets from its first second")
 parser.add_argument("--future_pad_prob", type=float, default=0.0, help="Training-time future repeat-pad prob")
 parser.add_argument("--kp_perturb_pos", type=float, default=0.0, help="Stage-2 online keypoint pos perturb std (m)")
 parser.add_argument("--kp_perturb_ori", type=float, default=0.0, help="Stage-2 online keypoint ori perturb std (rad)")
@@ -378,6 +380,8 @@ if args.root_window and (args.w_root_xy_fine <= 0 or args.horizon >= 50 or args.
     parser.error("--root_window requires a positive fine kernel, horizon <50, buffer >=50, --no-pipeline and --sil 0")
 if (args.resume_mix or args.rd_mix) and args.grip and args.grip_seed > 0:
     parser.error("--resume_mix/--rd_mix requires --grip_seed 0 when --grip could overwrite sampled reset frames")
+if args.cancel_onset_reset and not (args.cancel_preview and args.rd_mix > 0 and args.synth_ratio > 0):
+    parser.error("--cancel_onset_reset requires --cancel_preview and positive --rd_mix and --synth_ratio")
 if args.clean_ankle_targets != "none":
     if not (args.interface == "sparse5" and args.consistent_kp_edits and args.dual_ref):
         parser.error("--clean_ankle_targets requires --interface sparse5 --consistent_kp_edits --dual_ref")
@@ -885,6 +889,12 @@ if args.resume:
         parser.error("--resume requires the original --anchor_only setting")
     if ck["args"].get("cancel_preview_sha256") != getattr(args, "cancel_preview_sha256", None):
         parser.error("--resume requires the original --cancel_preview contents")
+    if ck["args"].get("cancel_onset_reset", False) != args.cancel_onset_reset:
+        parser.error("--resume requires the original --cancel_onset_reset setting")
+    if args.cancel_preview:
+        for key in ("rd_mix", "resume_mix", "synth_ratio"):
+            if ck["args"].get(key) != getattr(args, key):
+                parser.error(f"--resume requires the original --{key} setting for cancel preview")
     if ck["args"].get("paired_reset_sha256") != getattr(args, "paired_reset_sha256", None):
         parser.error("--resume requires the original --paired_reset contents")
     if ck["args"].get("clean_ankle_targets", "none") != args.clean_ankle_targets:
@@ -1563,7 +1573,7 @@ def policy_step():
         # Joint labels describe the original, unpadded clip only.
         aux_goal = motion.goal(s["f"], K) if args.consistent_kp_edits else G_all[0]
         q_hat = pi.aux(pi.latent(o_hist0, aux_goal))
-        l_kp = ((q_hat - (motion.q[motion.future_frames(s["f"], K)] - Q0).flatten(1)) ** 2).mean()
+        l_kp = motion.joint_aux_loss(s["f"], K, q_hat, Q0)
         loss = loss + args.kp_aux * l_kp
         KP_DIAG[0].copy_(l_kp.detach().sqrt())
     if GRIP:  # the load estimator: regression on the recorded object state (the step into the start state)
@@ -1673,7 +1683,7 @@ motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
                   max_episode_steps=args.max_episode_steps, div_k=args.div_k, div_tau=args.div_tau, synth_ratio=args.synth_ratio,
                   aux_dr=args.aux_dr, resume_mix=args.resume_mix, rd_mix=args.rd_mix, align_reset_xy=args.align_reset_xy,
-                  paired_div_p=paired_div_p, wrist_load=LOAD)
+                  paired_div_p=paired_div_p, wrist_load=LOAD, cancel_onset_reset=args.cancel_onset_reset)
 print(f"robot: {robot.name}, policy={J}, auxiliary={robot.auxiliary_joint_names}, aux_dr={env.aux_dr}", flush=True)
 env.set_act_lag(*ACT_LAG)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}

@@ -124,7 +124,8 @@ def _resume_bins(motion: MotionLib, synth_bins: torch.Tensor | None) -> torch.Te
     return bins.float() / count
 
 
-def _route_d_bins(motion: MotionLib, synth_bins: torch.Tensor | None) -> torch.Tensor:
+def _route_d_bins(motion: MotionLib, synth_bins: torch.Tensor | None, *,
+                  cancel_onset_reset: bool = False) -> torch.Tensor:
     """Route D WBP-matched bin distribution with early-phase bias on long crouch-hold-rise clips."""
     if synth_bins is None:
         raise ValueError("rd_mix requires synth_ratio and both reset pools")
@@ -144,6 +145,14 @@ def _route_d_bins(motion: MotionLib, synth_bins: torch.Tensor | None) -> torch.T
     # Normalize inversely by per-clip total bin weight so each rd_* clip gets balanced reset share
     clip_w = torch.zeros(len(motion.names), device=synth_bins.device).index_add_(0, clip_id, w)
     w = torch.where(valid, w / clip_w[clip_id].clamp(min=1e-8), 0.0)
+    if cancel_onset_reset:
+        # Preserve every clip's sampling mass. Half the V5 resets still cover the full wait and restart.
+        cancel = torch.tensor([name.endswith("_rd_v5_cancel_step") for name in motion.names],
+                              device=synth_bins.device, dtype=torch.bool)
+        first = valid & cancel[clip_id] & (motion.bin_start == motion.clip_start[clip_id])
+        if not cancel.any() or not torch.equal(torch.bincount(clip_id[first], minlength=len(cancel)), cancel.long()):
+            raise ValueError("cancel_onset_reset requires one valid first bin per V5 cancel clip")
+        w = torch.where(cancel[clip_id], 0.5 * (w + first.float()), w)
     print(f"rd_mix: {count} bins across {int(is_rd.sum().item())} Route D clips", flush=True)
     return w / w.sum()
 
@@ -156,7 +165,8 @@ class TrackingSim:
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, div_k: int = 0,
                  div_tau: float = 0.5, synth_ratio: float = 0.0, aux_dr: bool = False,
                  resume_mix: float = 0.0, rd_mix: float = 0.0, align_reset_xy: bool = False,
-                 paired_div_p: torch.Tensor | None = None, wrist_load: WristLoad | None = None):  # fmt: skip
+                 paired_div_p: torch.Tensor | None = None, wrist_load: WristLoad | None = None,
+                 cancel_onset_reset: bool = False):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
@@ -294,10 +304,12 @@ class TrackingSim:
             raise ValueError("rd_mix must be in [0, 1] with resume_mix + rd_mix <= 1")
         self.resume_mix = resume_mix
         self.rd_mix = rd_mix
+        if cancel_onset_reset and not rd_mix:
+            raise ValueError("cancel_onset_reset requires rd_mix")
         if resume_mix:
             self._resume_p = _resume_bins(motion, self._synth_bin_mask)
         if rd_mix:
-            self._rd_p = _route_d_bins(motion, self._synth_bin_mask)
+            self._rd_p = _route_d_bins(motion, self._synth_bin_mask, cancel_onset_reset=cancel_onset_reset)
         self.done_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
         self.failed_eval = torch.zeros(self.N, dtype=torch.bool, device=dev)
         self.loc_pert = torch.zeros(self.N, 6, device=dev)
