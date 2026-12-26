@@ -104,6 +104,8 @@ parser.add_argument("--contact_floor", action="store_true",
 parser.add_argument("--wrist_payload", type=float, default=None,
                     help="hidden payload randomization: up to this many kg at each wrist, once per env (None = robot.yaml morphology default, 0 = off)")
 parser.add_argument("--payload_p0", type=float, default=0.25, help="--wrist_payload: share of envs without payload")
+parser.add_argument("--wrist_force", type=float, default=0.,
+                    help="Training-only time-varying wrist pulls, maximum N per wrist (0 disables)")
 parser.add_argument("--wrist_payload_offset", type=float, default=0.0,
                     help="--wrist_payload: distal +X COM offset (m) in wrist frame for mounted-hand/object Steiner inertia DR (0 = legacy point mass)")
 parser.add_argument("--w_action_rate", type=float, default=-0.1,
@@ -424,6 +426,11 @@ if not math.isfinite(args.w_action_rate) or args.w_action_rate > 0.0:
     parser.error(f"--w_action_rate must be finite and <= 0, got {args.w_action_rate}")
 if not math.isfinite(args.wrist_payload_offset) or args.wrist_payload_offset < 0.0:
     parser.error(f"--wrist_payload_offset must be finite and >= 0, got {args.wrist_payload_offset}")
+if not 0. <= args.wrist_force <= 8.:
+    parser.error("--wrist_force must be in [0, 8] N")
+if args.wrist_force and not (args.robot == "unitree_g1_plus" and args.interface == "sparse5"
+                              and args.temporal_loc and not (args.pipeline or args.terrain or args.grip or args.sil)):
+    parser.error("--wrist_force requires G1+ sparse5, --temporal_loc, flat ground, --no-pipeline, no grip and --sil 0")
 if args.kp_skip is None:
     args.kp_skip = args.interface == "sparse5"
 if args.kp_aux is None:
@@ -444,6 +451,7 @@ import torch.nn as nn
 
 from s0_train.engines.partymimic.buffer import ReplayBuffer
 from s0_train.engines.partymimic.dr import XiLayout
+from s0_train.engines.partymimic.wrist_load import WristLoad
 from s0_train.engines.partymimic.env import PHYSICS_DT, TrackingSim, make_sim
 from s0_train.engines.partymimic.kinematics import Kinematics
 from s0_train.engines.partymimic.mdp import MDP, RewardCfg, inv_dim, unflatten_state
@@ -503,10 +511,14 @@ robot = get_robot(args.robot, arm_pd_scale=args.arm_pd_scale, waist_pd_scale=arg
 if args.wrist_payload is None:
     from s0_assets.registry import get_robot_spec
     args.wrist_payload = float(get_robot_spec(args.robot).morphology.wrist_payload_kg)
+if args.wrist_force and not (0. <= args.wrist_payload <= WristLoad.PAYLOAD_CAP_KG and 0. <= args.payload_p0 <= 1.):
+    parser.error("--wrist_force requires --wrist_payload in [0, 1.5] kg and --payload_p0 in [0, 1]")
 if args.wrist_payload > 0:
     robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, wrist_payload=args.wrist_payload,
                                                               payload_p0=args.payload_p0,
                                                               wrist_payload_offset=args.wrist_payload_offset))
+if args.wrist_force:
+    robot = dataclasses.replace(robot, dr=dataclasses.replace(robot.dr, wrist_force=args.wrist_force))
 _rng = lambda s: tuple(float(x) for x in s.split(","))  # noqa: E731
 _dr = {}
 if args.dr_kp:
@@ -572,6 +584,7 @@ if args.terrain:
     print(f"terrain: {motion.set_terrain(_motion_src_dir)} of {len(motion.names)} clips", flush=True)
 layout = XiLayout(robot, dev)
 normalize_xi = layout.normalize
+LOAD = WristLoad(args.wrist_force, args.seed, dev) if args.wrist_force else None
 _rc, _s = RewardCfg(), args.std_scale
 mdp = MDP(kin, motion, torch.tensor(robot.default_joint_pos_list(), device=dev), layout.dim, robot.sensing,
           RewardCfg(body_pos_std=_rc.body_pos_std * _s, body_ori_std=_rc.body_ori_std * _s,
@@ -777,17 +790,26 @@ def grip_surgery(ck: dict) -> dict:
 
 INIT_BINS = None  # --resume: reset-sampler statistics, copied into the simulator once it exists
 RESUME_CTRL = None  # --resume: the control state of last.pt, applied once the objects exist
-DR_SLICES = ("solref", "kp", "kd", "armature", "damping", "torsion")
+DR_SLICES = ("solref", "kp", "kd", "armature", "damping", "torsion", "wrist_force")
 
 
 _DR_ARG = {"solref": "dr_solref", "kp": "dr_kp", "kd": "dr_kp", "armature": "dr_armature", "damping": "dr_damping",
-           "torsion": "dr_torsion"}
+           "torsion": "dr_torsion", "wrist_force": "wrist_force"}
+
+
+def check_load_context(saved: dict) -> None:
+    old_limit = saved.get("wrist_force", 0.)
+    if old_limit and old_limit != args.wrist_force:
+        parser.error("reusing a load-trained world model requires the original --wrist_force scale")
+    if args.wrist_force and saved.get("wrist_payload", 0.) != args.wrist_payload:
+        parser.error("keep the original --wrist_payload layout and scale; use --payload_p0 1 to disable the mass")
 
 
 def dr_surgery(ck: dict) -> dict:
     """--init --dr_* from a run without some of them (checkpoints before the static DR defaults, or before
     --dr_torsion): their xi slices in the world model's and the critic's input, zero weights at first; the policy does
     not see xi."""
+    check_load_context(ck.get("args", {}))
     new = [n for n in DR_SLICES if n in layout.slices and not ck.get("args", {}).get(_DR_ARG[n])]
     if not new:
         return ck
@@ -852,6 +874,9 @@ if args.resume:
     # live policy comes from "pi_live" and the average from "pi_avg"
     ck = torch.load(args.resume, map_location=dev, weights_only=False)
     assert "opt_pi" in ck, f"--resume {args.resume}: no optimizer state (use last.pt)"
+    check_load_context(ck["args"])
+    if ck["args"].get("wrist_force", 0.) != args.wrist_force or (args.wrist_force and ck["args"]["seed"] != args.seed):
+        parser.error("--resume requires the same --wrist_force and load schedule seed")
     if ck["args"].get("anchor_only") != args.anchor_only:
         parser.error("--resume requires the original --anchor_only setting")
     if ck["args"].get("cancel_preview_sha256") != getattr(args, "cancel_preview_sha256", None):
@@ -1452,8 +1477,18 @@ def policy_step():
     if GRIP:  # the object follows the imagined hands; its state enters the world model's (and critic's) context
         gst, gc, gzh, gvz = grip_start(S, xi)
         XNs, RG = [], []
+    if LOAD is not None:
+        # Match the simulator's pulse clock, even across a load/unload edge.
+        # Only the dynamics and value models use this privileged context.
+        step = buffer.data["ep_step"][buffer._row(s["age"]), s["env"]].long()
+        payload = layout.get(xi, "payload") if "payload" in layout.slices else None
+        contexts = xi.expand(HZ + 1, -1, -1).clone()
+        contexts[..., layout.slices["wrist_force"]] = LOAD.rollout(s["env"], f, step, payload, HZ)
+        load_n = normalize_xi(contexts)
     for t in range(HZ):
         Aps.append(a_prev)
+        if LOAD is not None:
+            xi_n = load_n[t]
         if GRIP:
             xi_n = normalize_xi(grip_xi(xi, gst, gzh, gvz))
             XNs.append(xi_n)
@@ -1483,10 +1518,14 @@ def policy_step():
         GRIP_DIAG[1].copy_(r_g.detach().sum(0).mean() / HZ / 0.1)
         xi_n = normalize_xi(grip_xi(xi, gst, gzh, gvz))
         XNs.append(xi_n)
+    if LOAD is not None:
+        xi_n = load_n[HZ]
     v_boot = V(critic_input_c(S, f, xi_n, g))
     if GRIP:
         xi_n = torch.stack(XNs)  # (H + 1, B, D) for the critic fit; the start context for --sil
         xi_n0 = XNs[0]
+    elif LOAD is not None:
+        xi_n, xi_n0 = load_n, load_n[0]
     else:
         xi_n0 = xi_n
     # survival products as a loop (cumprod's backward reads the host)
@@ -1630,7 +1669,7 @@ motion.goal = torch.compile(motion.goal)
 env = TrackingSim(sim_cfg, args.num_envs, robot, motion, mdp, dev, gamma=args.gamma, fail_reset=args.fail_reset,
                   max_episode_steps=args.max_episode_steps, div_k=args.div_k, div_tau=args.div_tau, synth_ratio=args.synth_ratio,
                   aux_dr=args.aux_dr, resume_mix=args.resume_mix, rd_mix=args.rd_mix, align_reset_xy=args.align_reset_xy,
-                  paired_div_p=paired_div_p)
+                  paired_div_p=paired_div_p, wrist_load=LOAD)
 print(f"robot: {robot.name}, policy={J}, auxiliary={robot.auxiliary_joint_names}, aux_dr={env.aux_dr}", flush=True)
 env.set_act_lag(*ACT_LAG)
 CKPT_AT = {int(x) for x in args.ckpt_at.split(",") if x}

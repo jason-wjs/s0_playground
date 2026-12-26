@@ -24,6 +24,7 @@ from .motion import CONTROL_DT, MotionLib
 from .robot import RobotSpec
 from .rotations import mat_to_quat, quat_to_mat, so3_exp
 from .sensing import ObsPipeline
+from .wrist_load import WristLoad
 
 
 # A python scalar written through a tensor index (x[ids] = 0.0) is copied host-to-device from pageable memory, which
@@ -155,7 +156,7 @@ class TrackingSim:
                  reset_noise: bool = True, randomize: bool | None = None, fail_reset: float = 0.0, div_k: int = 0,
                  div_tau: float = 0.5, synth_ratio: float = 0.0, aux_dr: bool = False,
                  resume_mix: float = 0.0, rd_mix: float = 0.0, align_reset_xy: bool = False,
-                 paired_div_p: torch.Tensor | None = None):  # fmt: skip
+                 paired_div_p: torch.Tensor | None = None, wrist_load: WristLoad | None = None):  # fmt: skip
         """``randomize`` (default: not eval_mode) switches domain randomization, observation noise and
         delay, and pushes; ``eval_mode`` switches evaluation bookkeeping (no auto-reset, episode starts
         exactly on the reference)."""
@@ -203,6 +204,10 @@ class TrackingSim:
         if terrain.enabled:
             self.randomizer.ground_geoms = torch.cat((self.randomizer.ground_geoms, self.terrain_geom))
         self.randomizer.startup(self.xi)
+        self.wrist_load = wrist_load
+        if wrist_load is not None:
+            self.load_env = torch.arange(self.N, device=dev)
+            self.load_bid = torch.tensor([self.sim.mj_model.body(f"robot/{b}").id for b in robot.wrist_bodies], device=dev)
         self.grip = None
         if grip.enabled:
             if robot.wrist_bodies is not None:
@@ -662,6 +667,13 @@ class TrackingSim:
         xi = self.xi.clone()
         a_prev = self.a_prev.clone()
         ep_step = self.ep_step.clone()
+        if self.wrist_load is not None:
+            # Write only the context paired with this transition. The sensor
+            # pipeline and controller never receive the applied wrench.
+            payload = self.layout.get(xi, "payload") if "payload" in self.layout.slices else None
+            force = self.wrist_load.sample(self.load_env, f - ep_step, ep_step, payload)
+            xi[:, self.layout.slices["wrist_force"]] = force
+            wrench = self.wrist_load.wrench(force, S[1])
         target = self.default_q + xi[:, 1 : 1 + self.J] + self.alpha * a
         if self.spec.auxiliary_joint_names:
             if self.aux_dr:
@@ -677,6 +689,8 @@ class TrackingSim:
             if lagged:
                 self.robot.set_joint_position_target(torch.where(k < lag, self.prev_target, target), joint_ids=self.pol_idx)
             self.scene.write_data_to_sim()
+            if self.wrist_load is not None:
+                self.sim.data.xfrc_applied[:, self.load_bid] = wrench
             if self.grip is not None:
                 self.grip.substep(PHYSICS_DT)
             self.sim.step()

@@ -128,6 +128,7 @@ class DomainRandCfg:
     push_velocity: tuple[float, ...] = (0.0,) * 6
     """Root velocity kick (x, y, z, roll, pitch, yaw half-ranges) every push_interval_s."""
     wrist_payload: float = 0.0
+    wrist_force: float = 0.0
     payload_p0: float = 0.25
     wrist_payload_offset: float = 0.0
     """--wrist_payload: mass (kg) added at each wrist link, once per env: none with probability payload_p0,
@@ -211,6 +212,10 @@ class XiLayout:
         if s.joint_vel_filter is not None:
             lo, hi = s.joint_vel_filter.tau_scale_range
             add("qd_tau_scale", [(lo + hi) / 2], [max((hi - lo) / 2, 1e-6)])
+        if c.wrist_force:
+            # Loaded running norms can already be frozen. Scale the rarer
+            # sideways component separately, with zero meaning no load.
+            add("wrist_force", [0.0] * 4, [.125 * c.wrist_force, .35 * c.wrist_force] * 2)
         if grip.enabled:  # the held object (grip.FIELDS), written by the simulator / imagination every step
             add("grip", list(grip.CENTER), list(grip.SCALE))
             grip.XI_ON = self.slices["grip"].start

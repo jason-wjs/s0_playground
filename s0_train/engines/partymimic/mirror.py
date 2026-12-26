@@ -29,7 +29,7 @@ class Mirror:
         self.M = torch.diag(torch.tensor([1.0, -1.0, 1.0], device=device))
         self.xi_slices = xi_slices
         # grip: scalars of the object between both hands, unchanged by the reflection
-        known = {"friction", "joint_offset", "com", "payload", "grip", "terrain", "solref", "torsion", *_PER_JOINT}
+        known = {"friction", "joint_offset", "com", "payload", "wrist_force", "grip", "terrain", "solref", "torsion", *_PER_JOINT}
         unknown = set(xi_slices) - known
         assert not unknown, f"mirror of sim-context entries {unknown} not defined"
 
@@ -52,6 +52,10 @@ class Mirror:
                 out[..., self.xi_slices[n]] = xi[..., self.xi_slices[n]][..., self.perm]
         if "payload" in self.xi_slices:  # left / right wrist
             out[..., self.xi_slices["payload"]] = xi[..., self.xi_slices["payload"]].flip(-1)
+        if "wrist_force" in self.xi_slices:
+            sl = self.xi_slices["wrist_force"]
+            ly, lz, ry, rz = xi[..., sl].unbind(-1)
+            out[..., sl] = torch.stack((-ry, rz, -ly, lz), -1)
         if "terrain" in self.xi_slices:
             out[..., self.xi_slices["terrain"]] = terrain.mirror(xi[..., self.xi_slices["terrain"]])
         return out
